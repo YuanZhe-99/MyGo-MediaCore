@@ -1,5 +1,11 @@
 # Version history
 
+## v0.1.2
+
+Library queries now combine search, browse grants, filters and ordering before pagination. The optional authenticated metadata browse route supplies sort keys and facet choices. Existing summaries gain an optional release date. Neither catalog synchronization nor database schemas change.
+
+Android hosts can adjust the current player's volume and the activity's brightness independently of device settings. Regenerate native bindings and implement the new methods if you supply your own host or player. Go 1.27.5 and MyGo v1.0.0-beta.14 were checked and remain unchanged.
+
 ## v0.1.1
 
 Hosts can place the download queue and device preferences on separate screens. A window-local draft preserves edits through navigation to settings. Queue filters leave task state and server permissions intact. The original combined view remains available. No schema, service or protocol changed. Checked Go 1.27.5 and MyGo v1.0.0-beta.14, unchanged.

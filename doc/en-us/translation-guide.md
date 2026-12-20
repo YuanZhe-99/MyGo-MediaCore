@@ -15,3 +15,7 @@ The host supplies localized copy. Check all four application catalogs with `go t
 | Seeding | 做种 |
 | Archive folder | 归档文件夹 |
 | Download draft | 下载草稿 |
+| Window brightness | 窗口亮度 |
+| Player volume | 播放器音量 |
+| Sort key | 排序字段 |
+| Facet | 筛选项 |

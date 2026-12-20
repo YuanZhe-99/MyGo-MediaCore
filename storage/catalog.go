@@ -53,12 +53,18 @@ type GlobalCatalogItem struct {
 
 // CatalogQuery configures a paginated global catalog lookup.
 type CatalogQuery struct {
-	Scope     string             // "", "all", "local", "remote"
-	NodeID    identity.NodeID    // optional filter for a specific node
-	LibraryID identity.LibraryID // optional filter for a specific library
-	Query     string             // normalized code or prefix filter
-	Page      int                // 1-based
-	PageSize  int                // capped at 100
+	Scope        string             // "", "all", "local", "remote"
+	NodeID       identity.NodeID    // optional filter for a specific node
+	LibraryID    identity.LibraryID // optional filter for a specific library
+	Query        string             // normalized code or prefix filter
+	Page         int                // 1-based
+	PageSize     int                // capped at 100
+	PlayableOnly bool
+	Sort         string // empty for the usual newest-first catalog, or updated, name, year, random
+	Descending   bool
+	Seed         uint64
+	Keys         map[identity.MediaID]string `json:"-"` // transient matching IDs and sort values
+	RequireMatch bool                        `json:"-"`
 }
 
 // CatalogPage holds one page of deduplicated works and the total matching count.
@@ -844,6 +850,12 @@ func (s *Store) QueryGlobalCatalog(ctx context.Context, q CatalogQuery) (Catalog
 	case "remote":
 		having = "HAVING local_avail = 0 AND (online_peers > 0 OR offline_peers > 0)"
 	}
+	if q.PlayableOnly {
+		if having == "" {
+			having = "HAVING 1"
+		}
+		having += " AND (local_avail > 0 OR online_peers > 0)"
+	}
 
 	baseCTE := fmt.Sprintf(`
 		WITH agg AS (
@@ -866,16 +878,27 @@ func (s *Store) QueryGlobalCatalog(ctx context.Context, q CatalogQuery) (Catalog
 	fullArgs := append([]any{string(s.localNode), string(s.localNode), string(s.localNode)}, args...)
 
 	var total int
-	if err := s.catalogDB.QueryRowContext(ctx, baseCTE+` SELECT COUNT(*) FROM agg`, fullArgs...).Scan(&total); err != nil {
+	order := ` ORDER BY updated_at DESC, code ASC, media_id ASC LIMIT ? OFFSET ?`
+	pageArgs := append(append([]any{}, fullArgs...), size, offset)
+	if q.RequireMatch || q.Sort != "" {
+		ids, count, err := s.libraryWindow(ctx, baseCTE, fullArgs, q, offset, size)
+		if err != nil {
+			return CatalogPage{}, err
+		}
+		total = count
+		if len(ids) == 0 {
+			return CatalogPage{Page: page, Size: size, Total: total}, nil
+		}
+		window, _ := json.Marshal(ids)
+		order = ` JOIN json_each(?) AS page ON page.value=agg.media_id ORDER BY page.key`
+		pageArgs = append(fullArgs, string(window))
+	} else if err := s.catalogDB.QueryRowContext(ctx, baseCTE+` SELECT COUNT(*) FROM agg`, fullArgs...).Scan(&total); err != nil {
 		return CatalogPage{}, err
 	}
 
-	pageArgs := append(append([]any{}, fullArgs...), size, offset)
 	rows, err := s.catalogDB.QueryContext(ctx, baseCTE+`
 		SELECT media_id, namespace, code, local_avail, online_peers, offline_peers, metadata_revision, updated_at
-		FROM agg
-		ORDER BY updated_at DESC, code ASC, media_id ASC
-		LIMIT ? OFFSET ?`, pageArgs...)
+		FROM agg`+order, pageArgs...)
 	if err != nil {
 		return CatalogPage{}, err
 	}

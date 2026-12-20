@@ -20,8 +20,12 @@ Hold the application data lock during upgrades. `db/.schema-upgrading` marks an 
 
 ## Scanning, sync and playback
 
+`Node.QueryLibrary` applies device, library, availability, codec, text and entity filters before pagination. It orders the deduplicated results by update time, name, release year or a stable shuffle seed. Missing years come last. Only the visible page needs full summaries. On demand, `POST /peer/v1/metadata/browse` returns IDs with the requested sort field in bounded batches or a searchable page of facet choices. The server intersects the request with current browse grants, including for empty searches. The client keeps these keys out of the index. Offline entries fall back to codes and unknown years when metadata is unavailable.
+
 `watcher.Poll` requires consecutive matching changed signatures. A return to the baseline resets that run. A file recorded or forgotten during a walk takes precedence over the older observation. An unreadable or missing root cannot justify a deletion. Keep guarded libraries paused until an explicit resume. Organize and sync reuse verified files locally, journal moves and preserve originals on failed cross-volume commits.
 
 `Store.ApplyPeerUserdataOps` orders the resume point by rewatch epoch, revision and device. An independent event ID lets late history arrive without rewinding playback. Replaying an unchanged operation adds no new log entry. `peer.ServeLiveStream` owns the FFmpeg child for both local and peer requests. It cancels the process, closes the pipe and waits on disconnect. Permanent encodes have separate quality, integrity and recovery checks.
 
 `mediagui` groups task snapshots, draws progress and redacted logs, and derives sync warnings and permissions. Hosts provide localized text, colors, actions and window-owned scroll state. `androidhost` exposes playback, posture, QR and secure storage bindings. Keep application permissions, key aliases and filenames in the host.
+
+`Host.SystemBrightness` reads the device brightness as a percentage. `Host.SetWindowBrightness` limits the current activity to 1–100 percent and accepts a negative value to follow the system again. `ExoPlayerView.SetVolume` changes only this player's gain from 0 to 100 percent. Both writes run on the Android main thread. Hosts decide when to apply, remember and reset playback levels. Neither control writes system settings or requires extra permissions.

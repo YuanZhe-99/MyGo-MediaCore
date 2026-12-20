@@ -1,5 +1,9 @@
 # Platform notes
 
+## Library browsing and Android levels
+
+Two paired Windows ARM64 nodes exercised name and year ordering, unknown years, repeatable random pages, combined AV1, library, search and studio filters, a denied library and a 26-work local page boundary. An Android 16 ARM64 emulator browsed two libraries on a Windows node, selected a studio and played a 150-second AVC/AAC test pattern. The window reached 82% brightness and returned to its previous system value on exit. At 56% player volume Android reported −5 dB on both channels. Full and store debug APKs and AABs passed native checks, with the previously verified engine reused for full. Physical hardware was not tested.
+
 ## Separate download views
 
 On Windows ARM64, `TestSeparateDownloads` first found the inline settings switch on the queue. With separate mounts, the unfinished link survived a settings visit and created one task. Filtering the paused task left the stored state unchanged. `TestMobilePreferences` saved a Wi-Fi preference and reopened the file on a simulated direct-only device. The old combined panel still passed the background, resume, cancel and clear checks.

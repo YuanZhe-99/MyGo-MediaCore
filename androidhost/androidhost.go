@@ -119,6 +119,10 @@ type Host interface {
 	// SetImmersive toggles fullscreen system-bar hiding and display-cutout
 	// extension so playback can render across the entire physical screen.
 	SetImmersive(enabled bool)
+	// SystemBrightness returns the device brightness as a percentage for starting a gesture.
+	SystemBrightness() int
+	// SetWindowBrightness sets the activity brightness in percent or follows the system for negative values.
+	SetWindowBrightness(percent int)
 }
 
 // ExoPlayerView embeds an AndroidX Media3 PlayerView backed by ExoPlayer
@@ -139,6 +143,8 @@ type ExoPlayerView interface {
 	SeekTo(posMs int64)
 	// SetSpeed updates playback speed (e.g. 0.75, 1.0, 1.5, 2.0).
 	SetSpeed(speed float64)
+	// SetVolume sets this player's gain in percent without changing other apps or the device volume.
+	SetVolume(percent int)
 	// Tracks lists available audio and subtitle tracks for the active item.
 	Tracks() []TrackInfo
 	// SelectTrack picks a track by kind ("audio"/"subtitle") and index (-1 disables subtitles).

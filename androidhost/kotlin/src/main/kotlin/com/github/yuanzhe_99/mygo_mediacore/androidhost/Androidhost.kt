@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -303,6 +304,24 @@ private class AndroidHost : Host {
         }
     }
 
+    override fun systemBrightness(): Long {
+        val raw = Settings.System.getInt(Native.context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+        return ((raw.coerceIn(0, 255) * 100L + 127) / 255).coerceAtLeast(1L)
+    }
+
+    override fun setWindowBrightness(percent: Long) {
+        mainHandler.post {
+            val window = Native.activity?.window ?: return@post
+            val params = window.attributes
+            params.screenBrightness = if (percent < 0) {
+                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            } else {
+                percent.coerceIn(1L, 100L) / 100f
+            }
+            window.attributes = params
+        }
+    }
+
     override fun setImmersive(enabled: Boolean) {
         mainHandler.post {
             val window = Native.activity?.window ?: return@post
@@ -478,6 +497,12 @@ private class AndroidExoPlayerView(context: Context) : FrameLayout(context), Exo
             if (closed) return@runOnMain
             val f = speed.toFloat().coerceIn(0.25f, 4.0f)
             player.playbackParameters = PlaybackParameters(f)
+        }
+    }
+
+    override fun setVolume(percent: Long) {
+        runOnMain {
+            if (!closed) player.volume = percent.coerceIn(0L, 100L) / 100f
         }
     }
 

@@ -165,6 +165,7 @@ type CatalogSummary struct {
 	Namespace        string           `json:"namespace"`
 	Code             string           `json:"code"`
 	Title            string           `json:"title"`
+	ReleaseDate      string           `json:"releaseDate,omitempty"`
 	StudioName       string           `json:"studioName"`
 	CoverAsset       string           `json:"coverAsset"`
 	LocalAvailable   bool             `json:"localAvailable"`
@@ -725,6 +726,9 @@ func (n *Node) ListCatalogPage(ctx context.Context, q storage.CatalogQuery) (Cat
 		}
 		if !hasLocal || title == "" {
 			if cached, ok := n.lookupCachedRemoteSummary(ctx, it.MediaID, it.MetadataRevision); ok {
+				if w.ReleaseDate == "" {
+					w.ReleaseDate = cached.ReleaseDate
+				}
 				if title == "" {
 					title = cached.Title
 				}
@@ -745,6 +749,10 @@ func (n *Node) ListCatalogPage(ctx context.Context, q storage.CatalogQuery) (Cat
 			}
 		}
 		code := it.Code
+		// An otherwise valid summary cached by an older client has no release date.
+		if q.Sort == "year" && w.ReleaseDate == "" {
+			w.ReleaseDate = q.Keys[it.MediaID]
+		}
 		if code == "" && hasLocal {
 			code = w.Code
 		}
@@ -756,6 +764,7 @@ func (n *Node) ListCatalogPage(ctx context.Context, q storage.CatalogQuery) (Cat
 			Namespace:        it.Namespace,
 			Code:             code,
 			Title:            title,
+			ReleaseDate:      w.ReleaseDate,
 			StudioName:       studio,
 			CoverAsset:       w.CoverAsset,
 			LocalAvailable:   it.LocalAvailable,

@@ -7,14 +7,14 @@
 | `domain` | Install one immutable process policy for naming, identifiers and parsing · `Install` |
 | `identity` | Generate identifiers and compare timelines using host rules · `MediaIDForCode` |
 | `config` | Load node identity and device settings · `LoadOrCreate` |
-| `storage` | Upgrade the three databases, protect edits and replay user operations · `Open` |
+| `storage` | Upgrade the three databases, protect edits, replay user operations and order library pages · `Open`, `LibraryKeys`, `LibraryFacets`, `QueryGlobalCatalog` |
 | `safefs` | Check mounts, enforce path boundaries and avoid overwrites · `CheckRootHealth` |
 | `nfo` | Read and atomically publish XML sidecars · `ReadFile` |
 | `probe` | Inspect containers, codecs and content digests · `Analyze` |
 | `scanner` | Scan incrementally, preserve associations and guard missing roots · `ScanLibraryWithOptions` |
 | `watcher` | Wait for consecutive stable observations · `Watcher.Poll` |
 | `organize` | Apply a previewed plan and journal reversible moves · `ApplyPlanWithProgress` |
-| `peer` | Pair devices, discover peers and authenticate mutual TLS requests · `Server.HandleAuthenticated` |
+| `peer` | Pair devices, discover peers and authenticate mutual TLS requests · `Server.HandleAuthenticated`, `BrowseMetadata` |
 | `peersync` | Match files, resolve conflicts and synchronize mutually enabled libraries · `MatchManifests` |
 | `backup` | Export scoped backups, restore copies and relay private operations · `ExportMetadataBundle` |
 | `resolver` | Rank authorized playback sources by device capabilities · `ResolveCandidatesWithCaps` |
@@ -24,9 +24,9 @@
 | `platform` | Handle OS credential storage, startup and instance locks · `NewSecretStore` |
 | `privacy` | Enforce app locking and protect notification details · `LockState.VerifyPIN` |
 | `updater` | Verify releases and prepare recovery snapshots · `PrepareSafeUpgrade` |
-| `androidhost` | Connect Android playback, key storage, posture and camera APIs · `NewExoPlayerView` |
+| `androidhost` | Connect Android playback, window brightness, key storage, posture and camera APIs · `NewExoPlayerView`, `ExoPlayerView.SetVolume`, `Host.SystemBrightness`, `Host.SetWindowBrightness` |
 | `download` | Install and run the private engine, reconcile requests, verify staging ownership and publish files · `Install`, `Queue.Dispatch`, `Queue.Run`, `Queue.openStage`, `Center.Snapshot` |
 | `download/transferhost` | Observe Wi-Fi, own the foreground service and copy to a granted folder · `Host.Watch`, `Host.Foreground`, `Host.Archive` |
-| `core` | Coordinate a node, its jobs, granted peer services and local playback · `Open` |
+| `core` | Coordinate a node, its jobs, granted peer services, library browsing and local playback · `Open`, `Node.QueryLibrary`, `Node.LibraryFacets` |
 | `server` | Protect the local HTTP API and host route extensions · `NewWithToken` |
 | `mediagui` | Render transfers, preferences, task progress and logs, derive permission and warning views · `DownloadPanel.Transfers`, `DownloadDraft`, `DownloadPanel.Preferences`, `DownloadPanel.View`, `GroupTasks` |

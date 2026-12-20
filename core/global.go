@@ -275,6 +275,9 @@ func (n *Node) hydrateRemoteSummaries(ctx context.Context, mediaIDs []identity.M
 			raw, _ := json.Marshal(rs)
 			_ = n.store.CachePeerMetadata(ctx, p.NodeID, rs.MediaID, rs.MetadataRevision, string(raw), 24*time.Hour)
 			if idx, ok := byID[rs.MediaID]; ok {
+				if out[idx].ReleaseDate == "" {
+					out[idx].ReleaseDate = rs.ReleaseDate
+				}
 				if !out[idx].LocalAvailable || out[idx].Title == "" || out[idx].Title == out[idx].Code {
 					out[idx].Title = rs.Title
 				}

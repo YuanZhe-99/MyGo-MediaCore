@@ -26,6 +26,7 @@ type RemoteSummary struct {
 	Namespace        string           `json:"namespace"`
 	Code             string           `json:"code"`
 	Title            string           `json:"title"`
+	ReleaseDate      string           `json:"releaseDate,omitempty"`
 	StudioName       string           `json:"studioName"`
 	EditionCount     int              `json:"editionCount"`
 	HasCover         bool             `json:"hasCover"`
@@ -121,6 +122,7 @@ func (s *Server) RegisterCatalogRoutes(coverPathFn func(string) (string, error))
 	s.HandleAuthenticated("GET /peer/v1/catalog/snapshot", s.handleCatalogSnapshot)
 	s.HandleAuthenticated("GET /peer/v1/catalog/changes", s.handleCatalogChanges)
 	s.HandleAuthenticated("POST /peer/v1/metadata/summaries", s.handleMetadataSummaries)
+	s.HandleAuthenticated("POST /peer/v1/metadata/browse", s.handleBrowse)
 	s.HandleAuthenticated("GET /peer/v1/works/{mediaID}", s.handleRemoteWorkDetail)
 	s.HandleAuthenticated("GET /peer/v1/works/{mediaID}/cover", s.handleRemoteCover(coverPathFn))
 	s.HandleAuthenticated("GET /peer/v1/search", s.handleRemoteSearch)
@@ -297,6 +299,7 @@ func (s *Server) handleMetadataSummaries(w http.ResponseWriter, r *http.Request)
 			Namespace:        wk.Namespace,
 			Code:             wk.Code,
 			Title:            wk.Title,
+			ReleaseDate:      wk.ReleaseDate,
 			StudioName:       rel.StudioName,
 			EditionCount:     len(eds),
 			HasCover:         wk.CoverAsset != "",
@@ -460,6 +463,7 @@ func (s *Server) handleRemoteSearch(w http.ResponseWriter, r *http.Request) {
 			Namespace:        wk.Namespace,
 			Code:             wk.Code,
 			Title:            wk.Title,
+			ReleaseDate:      wk.ReleaseDate,
 			StudioName:       rel.StudioName,
 			EditionCount:     len(eds),
 			HasCover:         wk.CoverAsset != "",

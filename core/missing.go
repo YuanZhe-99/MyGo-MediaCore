@@ -177,30 +177,9 @@ func (n *Node) ListMissingWorksPageForLibrary(ctx context.Context, libraryID ide
 	if pageSize <= 0 || pageSize > 100 {
 		pageSize = 24
 	}
-	roots, userLibs := n.loadLibraryRootMap(ctx)
-	var ids []identity.MediaID
-	if libraryID == "" {
-		sum, err := n.OfflineFilesSummary(ctx)
-		if err != nil {
-			return CatalogSummaryPage{}, err
-		}
-		ids = sum.MissingMediaIDs
-	} else {
-		files, err := n.store.ListUnavailableMediaFiles(ctx, libraryID)
-		if err != nil {
-			return CatalogSummaryPage{}, err
-		}
-		seen := map[identity.MediaID]bool{}
-		for _, mf := range files {
-			if !userLibs[mf.LibraryID] || seen[mf.MediaID] {
-				continue
-			}
-			if classifyLocalFileUnavailable(mf.Available, mf.FileRole, mf.LibraryID, mf.RootPath, roots) == UnavailableReasonMissing {
-				seen[mf.MediaID] = true
-				ids = append(ids, mf.MediaID)
-			}
-		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	ids, err := n.missingWorkIDs(ctx, libraryID)
+	if err != nil {
+		return CatalogSummaryPage{}, err
 	}
 	total := len(ids)
 	start := (page - 1) * pageSize
@@ -211,6 +190,7 @@ func (n *Node) ListMissingWorksPageForLibrary(ctx context.Context, libraryID ide
 	if end > total {
 		end = total
 	}
+	roots, _ := n.loadLibraryRootMap(ctx)
 	items, err := n.hydrateLocalWorkSummaries(ctx, ids[start:end], roots)
 	if err != nil {
 		return CatalogSummaryPage{}, err
@@ -223,6 +203,33 @@ func (n *Node) ListMissingWorksPageForLibrary(ctx context.Context, libraryID ide
 	}, nil
 }
 
+// missingWorkIDs excludes unavailable mounts before library filtering and pagination.
+func (n *Node) missingWorkIDs(ctx context.Context, libraryID identity.LibraryID) ([]identity.MediaID, error) {
+	if libraryID == "" {
+		sum, err := n.OfflineFilesSummary(ctx)
+		return sum.MissingMediaIDs, err
+	}
+	roots, userLibs := n.loadLibraryRootMap(ctx)
+	files, err := n.store.ListUnavailableMediaFiles(ctx, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[identity.MediaID]bool{}
+	var ids []identity.MediaID
+	for _, mf := range files {
+		if !userLibs[mf.LibraryID] || seen[mf.MediaID] {
+			continue
+		}
+		if classifyLocalFileUnavailable(mf.Available, mf.FileRole, mf.LibraryID, mf.RootPath, roots) == UnavailableReasonMissing {
+			seen[mf.MediaID] = true
+			ids = append(ids, mf.MediaID)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
+}
+
+// hydrateLocalWorkSummaries loads only the requested works from local storage.
 func (n *Node) hydrateLocalWorkSummaries(ctx context.Context, ids []identity.MediaID, roots map[libraryRootKey]storage.LibraryRoot) ([]CatalogSummary, error) {
 	if len(ids) == 0 {
 		return []CatalogSummary{}, nil
