@@ -29,4 +29,4 @@
 | `download/transferhost` | 监听 Wi-Fi、管理前台服务并复制到授权文件夹 · `Host.Watch`、`Host.Foreground`、`Host.Archive` |
 | `core` | 协调节点、任务、授权的对端服务和本地播放 · `Open` |
 | `server` | 保护本机 HTTP API 及宿主扩展路由 · `NewWithToken` |
-| `mediagui` | 绘制下载、任务进度与日志，生成权限和告警视图 · `DownloadPanel.View`、`GroupTasks` |
+| `mediagui` | 绘制下载、设置、任务进度与日志，生成权限和告警视图 · `DownloadPanel.Transfers`、`DownloadDraft`、`DownloadPanel.Preferences`、`DownloadPanel.View`、`GroupTasks` |

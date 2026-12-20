@@ -1,5 +1,9 @@
 # Platform notes
 
+## Separate download views
+
+On Windows ARM64, `TestSeparateDownloads` first found the inline settings switch on the queue. With separate mounts, the unfinished link survived a settings visit and created one task. Filtering the paused task left the stored state unchanged. `TestMobilePreferences` saved a Wi-Fi preference and reopened the file on a simulated direct-only device. The old combined panel still passed the background, resume, cancel and clear checks.
+
 ## Module integration · 2026-12-19
 
 Windows and Linux ARM64 exercised private installation, RPC authentication, an independent external engine and retry after a managed process died. Two paired nodes verified library grants, online transfer, offline replay and a protected range read. On Linux, two aria2 processes in an isolated namespace transferred a 4,372,373-byte fixture by magnet. The library file shared its inode with staging while seeding. A 4,096-byte remote read returned HTTP 206 and matched the source. Both nodes ran on one host.

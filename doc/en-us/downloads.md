@@ -2,6 +2,12 @@
 
 The host supplies the authenticated caller, current library grants, root health, staging directory name, local indexer and device credentials. A peer supplies a library ID, client request ID and one source. File paths, executable names, engine arguments and RPC secrets never come from a peer. `can_download` starts disabled and does not imply browse, play, edit or delete access.
 
+## Window integration
+
+Mount `DownloadPanel.Transfers` in the download destination and `DownloadPanel.Preferences` in the host's settings list. The host owns the scrolling regions and supplies translated labels. Pass one `DownloadDraft` per window to keep an unfinished link and destination through a view rebuild. Discard it on lock or leaving the workflow. The draft stays in memory. RPC credentials belong only to the mounted settings editor. `DownloadPanel.View` retains the original combined interface for existing applications.
+
+The queue filters separate active transfers, items needing attention and finished records. Paused transfers and waiting requests stay visible. A request awaiting acknowledgement retains its original ID. Filtering changes only which records are shown. While the initial read is pending or a refresh has failed, the view withholds counts and empty-state messages. A failed read discards obsolete actions until a successful refresh.
+
 ## Protocol and delivery
 
 Only `SetDownloadGrant` and the dedicated `downloads` permission route change the download bit. Original `permissions` requests echo the saved grant and cannot change it, even if an older editor sends a stale copy. Changing playback leaves queued jobs intact.

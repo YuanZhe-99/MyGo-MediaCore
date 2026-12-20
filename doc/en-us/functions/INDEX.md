@@ -29,4 +29,4 @@
 | `download/transferhost` | Observe Wi-Fi, own the foreground service and copy to a granted folder · `Host.Watch`, `Host.Foreground`, `Host.Archive` |
 | `core` | Coordinate a node, its jobs, granted peer services and local playback · `Open` |
 | `server` | Protect the local HTTP API and host route extensions · `NewWithToken` |
-| `mediagui` | Render transfers, task progress and logs, derive permission and warning views · `DownloadPanel.View`, `GroupTasks` |
+| `mediagui` | Render transfers, preferences, task progress and logs, derive permission and warning views · `DownloadPanel.Transfers`, `DownloadDraft`, `DownloadPanel.Preferences`, `DownloadPanel.View`, `GroupTasks` |

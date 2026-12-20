@@ -14,3 +14,4 @@
 | Outbox | 待发队列 |
 | Seeding | 做种 |
 | Archive folder | 归档文件夹 |
+| Download draft | 下载草稿 |

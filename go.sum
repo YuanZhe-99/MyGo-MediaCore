@@ -1,7 +1,7 @@
 github.com/ProtonMail/go-crypto v1.4.1 h1:9RfcZHqEQUvP8RzecWEUafnZVtEvrBVL9BiF67IQOfM=
 github.com/ProtonMail/go-crypto v1.4.1/go.mod h1:e1OaTyu5SYVrO9gKOEhTc+5UcXtTUa+P3uLudwcgPqo=
-github.com/YuanZhe-99/MyGo-UI v0.1.0 h1:oF23LFSGt0yx5szmXJR4GRiXZKAHdKswxj6iXtdhieU=
-github.com/YuanZhe-99/MyGo-UI v0.1.0/go.mod h1:825Hi02CTrP1ArJr3RshXX9jr+MxCaO+x+3JqA8Qj9E=
+github.com/YuanZhe-99/MyGo-UI v0.1.1 h1:pTS7VrBz5PDdn372KEPUWag3qHONBiX1FMT4CVEvqD8=
+github.com/YuanZhe-99/MyGo-UI v0.1.1/go.mod h1:825Hi02CTrP1ArJr3RshXX9jr+MxCaO+x+3JqA8Qj9E=
 github.com/cloudflare/circl v1.6.2 h1:hL7VBpHHKzrV5WTfHCaBsgx/HGbBYlgrwvNXEVDYYsQ=
 github.com/cloudflare/circl v1.6.2/go.mod h1:2eXP6Qfat4O/Yhh8BznvKnJ+uzEoTQ6jVKJRn81BiS4=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=

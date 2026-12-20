@@ -27,37 +27,66 @@ type DownloadPanel struct {
 	Open     func(task string)
 }
 
+// DownloadDraft retains one window's unfinished submission across view changes.
+// Notes: the zero value is ready to use. Keep it in memory and discard it on lock.
+type DownloadDraft struct {
+	selected, uri, filter, notice *ui.Signal[string]
+	busy                          *ui.Signal[bool]
+	defaultChosen                 bool
+}
+
 // transferView keeps edits independent of refreshes and owns timers until the view unmounts.
 type transferView struct {
 	DownloadPanel
-	ctx                                context.Context
-	window                             *ui.Context
-	targets                            *ui.Signal[[]download.Destination]
-	tasks                              *ui.Signal[[]download.Item]
-	selected, uri, notice, unavailable *ui.Signal[string]
-	busy, advanced                     *ui.Signal[bool]
-	refreshID                          uint64
-	cancelRefresh                      context.CancelFunc
-	timer                              func()
-	defaultChosen                      bool
+	*DownloadDraft
+	ctx           context.Context
+	window        *ui.Context
+	targets       *ui.Signal[[]download.Destination]
+	tasks         *ui.Signal[[]download.Item]
+	readNotice    *ui.Signal[string]
+	unavailable   *ui.Signal[string]
+	advanced      *ui.Signal[bool]
+	refreshID     uint64
+	cancelRefresh context.CancelFunc
+	timer         func()
 }
 
-// View mounts the controls inside a host-provided scrolling region, on desktop or mobile.
-func (p DownloadPanel) View() {
+// mount attaches a draft to the current window and retires outstanding reads on unmount.
+func (p DownloadPanel) mount(draft *DownloadDraft) *transferView {
 	if p.Center == nil || p.Text == nil {
-		return
+		return nil
 	}
 	if p.Lifetime == nil {
 		p.Lifetime = context.Background()
 	}
+	if draft == nil {
+		draft = &DownloadDraft{}
+	}
+	if draft.uri == nil {
+		draft.uri, draft.selected = ui.NewSignal(""), ui.NewSignal("")
+		draft.filter, draft.notice = ui.NewSignal("all"), ui.NewSignal("")
+		draft.busy = ui.NewSignal(false)
+	}
 	ctx, cancel := context.WithCancel(p.Lifetime)
-	v := &transferView{DownloadPanel: p, ctx: ctx, window: ui.Current(), targets: ui.NewSignalFunc([]download.Destination{}, slices.Equal[[]download.Destination]), tasks: ui.NewSignalFunc([]download.Item{}, slices.Equal[[]download.Item]), selected: ui.NewSignal(""), uri: ui.NewSignal(""), notice: ui.NewSignal(""), unavailable: ui.NewSignal(""), busy: ui.NewSignal(false), advanced: ui.NewSignal(false)}
+	v := &transferView{DownloadPanel: p, DownloadDraft: draft, ctx: ctx, window: ui.Current(),
+		targets:    ui.NewSignalFunc([]download.Destination{}, slices.Equal[[]download.Destination]),
+		tasks:      ui.NewSignalFunc([]download.Item{}, slices.Equal[[]download.Item]),
+		readNotice: ui.NewSignal("working"), unavailable: ui.NewSignal(""), advanced: ui.NewSignal(false)}
 	ui.OnCleanup(func() {
 		cancel()
 		if v.timer != nil {
 			v.timer()
 		}
 	})
+	return v
+}
+
+// View retains the combined download and options panel for existing hosts.
+func (p DownloadPanel) View() {
+	v := p.mount(nil)
+	if v == nil {
+		return
+	}
 	ui.Column().Key("downloads").Style(s.Width(s.Fill), s.Gap(12), s.Padding(16), s.Radius(16), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 			ui.Text(p.Text("title")).Style(s.FontSize(17), s.FontWeight(600), s.Grow(1))
@@ -66,10 +95,49 @@ func (p DownloadPanel) View() {
 		})
 		ui.Dynamic(func() {
 			if v.advanced.Get() {
-				v.settings()
+				v.settings(false)
 			}
 		})
-		ui.Text(p.Text("destination")).Style(s.FontWeight(600))
+		v.form(false)
+		v.rows(false)
+	})
+	v.watchTransfers()
+}
+
+// Transfers mounts the new download form and filterable queue inside a host scroll view.
+// Inputs: reuse draft only for the same device and window. Nil starts with a fresh form.
+func (p DownloadPanel) Transfers(draft *DownloadDraft) {
+	v := p.mount(draft)
+	if v == nil {
+		return
+	}
+	ui.Column().Key("downloads").Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
+		downloadCard("new-transfer").Children(func() {
+			ui.Text(p.Text("new")).Style(s.FontSize(16), s.FontWeight(600)).Role(ui.RoleHeading).Level(2)
+			v.form(true)
+		})
+		ui.Column().Key("queue").Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(p.Text("queue")).Style(s.FontSize(16), s.FontWeight(600), s.Grow(1)).Role(ui.RoleHeading).Level(2)
+				ui.Button(p.Text("refresh")).Key("downloads-refresh").Disabled(v.busy).OnClick(v.refresh)
+			})
+			ui.Show(func() bool { return v.readNotice.Get() == "" }, v.filters)
+			v.rows(true)
+		})
+	})
+	v.watchTransfers()
+}
+
+// downloadCard groups related fields inside the available content width.
+func downloadCard(key string) ui.Element {
+	return ui.Column().Key(key).Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(12), s.Padding(16), s.Radius(12), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
+}
+
+// form builds the editor once so a task update cannot replace the focused link field.
+func (v *transferView) form(separate bool) {
+	p := v.DownloadPanel
+	ui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
+		ui.Text(p.Text("destination")).Style(s.FontWeight(600), s.FontSize(13))
 		ui.SelectNamed(v.selected, func() []string {
 			var out []string
 			for _, d := range v.targets.Get() {
@@ -88,7 +156,7 @@ func (p DownloadPanel) View() {
 		}).Key("downloads-target").Label(p.Text("destination")).Style(s.Width(s.Fill))
 		ui.Dynamic(func() {
 			all := v.targets.Get()
-			if len(all) == 0 {
+			if len(all) == 0 && v.readNotice.Get() == "" {
 				ui.Text(p.Text("noTarget")).Style(s.TextColor(s.Palette.TextMuted))
 			}
 			for _, d := range all {
@@ -100,7 +168,12 @@ func (p DownloadPanel) View() {
 				ui.Text(msg).Style(s.TextColor(s.Palette.TextMuted))
 			}
 		})
-		ui.TextInput(v.uri).Placeholder(p.Text("link")).OnSubmit(func() { v.submit(false) }).Key("downloads-uri").Label(p.Text("link")).Style(s.Width(s.Fill))
+	})
+	ui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
+		if separate {
+			ui.Text(p.Text("source")).Style(s.FontWeight(600), s.FontSize(13))
+		}
+		ui.TextInput(v.uri).Placeholder(p.Text("link")).OnSubmit(func() { v.submit(false) }).Key("downloads-uri").Label(p.Text("link")).Style(s.Width(s.Fill), s.MinWidth(0))
 		directOnly := func() bool {
 			return v.Center.Engine.Mobile && v.Center.Engine.NativeBinary == nil && strings.HasPrefix(v.selected.Get(), "/")
 		}
@@ -111,27 +184,108 @@ func (p DownloadPanel) View() {
 				}
 			})
 		}
-		ui.Row().Style(s.Gap(10), s.Width(s.Fill), s.Wrap(true)).Children(func() {
-			ui.Button(p.Text("add")).Key("downloads-add").Disabled(func() bool { return v.busy.Get() || v.selected.Get() == "" || strings.TrimSpace(v.uri.Get()) == "" }).OnClick(func() { v.submit(false) })
-			ui.Button(p.Text("torrent")).Key("downloads-torrent").Disabled(func() bool { return v.busy.Get() || v.selected.Get() == "" || directOnly() }).OnClick(func() { v.submit(true) })
+		ui.Row().Style(s.Gap(8), s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.PaddingTop(5)).Children(func() {
+			blocked := func() bool { return v.busy.Get() || len(v.targets.Get()) == 0 || v.selected.Get() == "" }
+			ui.PrimaryButton(p.Text("add")).Key("downloads-add").Disabled(func() bool { return blocked() || strings.TrimSpace(v.uri.Get()) == "" }).OnClick(func() { v.submit(false) })
+			ui.Button(p.Text("torrent")).Key("downloads-torrent").Disabled(func() bool { return blocked() || directOnly() }).OnClick(func() { v.submit(true) })
 		})
-		ui.Dynamic(func() {
-			if text := v.notice.Get(); text != "" {
-				ui.Text(text).Key("downloads-notice")
+		v.feedback()
+	})
+}
+
+// feedback presents only the current operation's localized outcome.
+func (v *transferView) feedback() {
+	ui.Dynamic(func() {
+		if text := v.notice.Get(); text != "" {
+			ui.Text(text).Key("downloads-notice").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+		}
+	})
+}
+
+// transferGroup assigns every visible state to one queue filter.
+func transferGroup(state string) string {
+	switch state {
+	case download.Completed, download.Cancelled:
+		return "finished"
+	case download.Queued, download.Running, download.Publishing, download.Seeding, download.Waiting, download.WaitingWiFi:
+		return "active"
+	default:
+		return "attention"
+	}
+}
+
+// filters keeps the buttons mounted when progress changes and counts each task once.
+func (v *transferView) filters() {
+	counts := ui.NewMemo(func() [4]int {
+		var n [4]int
+		for _, t := range v.tasks.Get() {
+			n[0]++
+			switch transferGroup(t.State) {
+			case "active":
+				n[1]++
+			case "attention":
+				n[2]++
+			case "finished":
+				n[3]++
 			}
-		})
-		ui.Dynamic(func() {
-			rows := v.tasks.Get()
-			if len(rows) == 0 {
-				ui.Text(p.Text("empty")).Style(s.TextColor(s.Palette.TextMuted))
-				return
-			}
-			for _, row := range rows {
+		}
+		return n
+	})
+	ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+		for i, key := range []string{"all", "active", "attention", "finished"} {
+			label := v.Text(key)
+			active := func() bool { return v.filter.Get() == key }
+			ui.ButtonBase().Key("filter-"+key).Label(label).Checked(active).Style(
+				s.Align(s.Center), s.Gap(6), s.Padding(7, 11), s.Radius(16), s.NoShrink(true),
+				s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+				s.When(active, s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText), s.BorderColor(s.Palette.Accent)),
+				s.Hover(s.BorderColor(s.Palette.Accent)),
+			).OnClick(func() { v.filter.Set(key) }).Children(func() {
+				ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(500), s.NoWrap(true))
+				ui.Text(func() string { return strconv.Itoa(counts.Get()[i]) }).Style(s.FontSize(12), s.FontFeatures("tnum"))
+			})
+		}
+	})
+}
+
+// rows limits the rendered tasks without changing the queue or the action targets.
+func (v *transferView) rows(separate bool) {
+	ui.Dynamic(func() {
+		if key := v.readNotice.Get(); key != "" {
+			ui.Text(v.Text(key)).Style(s.TextColor(s.Palette.TextMuted))
+			return
+		}
+		rows, filter := v.tasks.Get(), v.filter.Get()
+		visible := false
+		for _, row := range rows {
+			if filter == "all" || transferGroup(row.State) == filter {
 				v.task(row)
+				visible = true
+			}
+		}
+		if visible {
+			return
+		}
+		key := "empty"
+		if filter != "all" {
+			key = "noMatches"
+		}
+		if !separate {
+			ui.Text(v.Text(key)).Style(s.TextColor(s.Palette.TextMuted))
+			return
+		}
+		downloadCard("empty-queue").Style(s.Align(s.Center), s.Padding(30, 16), s.Gap(6)).Children(func() {
+			ui.Text(v.Text(key)).Style(s.FontWeight(600))
+			if filter == "all" {
+				ui.Text(v.Text("emptyHint")).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
 			}
 		})
 	})
-	ui.Watch(v.window.WindowActive().Get, func(active, _ bool) {
+}
+
+// watchTransfers refreshes when the foreground queue becomes idle, including after a remount.
+func (v *transferView) watchTransfers() {
+	ui.Watch(func() bool { return v.window.WindowActive().Get() && !v.busy.Get() }, func(active, _ bool) {
 		if active {
 			v.refresh()
 			return
@@ -177,6 +331,9 @@ func (v *transferView) refresh() {
 	}
 	ctx, stop := context.WithCancel(v.ctx)
 	v.cancelRefresh = stop
+	if v.readNotice.Peek() != "" {
+		v.readNotice.Set("working")
+	}
 	v.refreshID++
 	id := v.refreshID
 	go func() {
@@ -189,9 +346,13 @@ func (v *transferView) refresh() {
 				return
 			}
 			if err != nil {
-				v.notice.Set(v.Text("failed"))
+				v.readNotice.Set("failed")
+				v.targets.Set(nil)
+				v.tasks.Set(nil)
+				v.unavailable.Set("")
 				return
 			}
+			v.readNotice.Set("")
 			prev := v.selected.Peek()
 			v.targets.Set(snap.Targets)
 			v.tasks.Set(snap.Tasks)
@@ -225,7 +386,7 @@ func (v *transferView) refresh() {
 	}()
 }
 
-// perform runs UI actions off the main thread, returning only localized outcomes to this mount.
+// perform runs actions off the UI thread and reports the outcome to the initiating window's draft.
 func (v *transferView) perform(work func(context.Context) error, success func()) {
 	if v.busy.Peek() {
 		return
@@ -234,11 +395,12 @@ func (v *transferView) perform(work func(context.Context) error, success func())
 	v.notice.Set(v.Text("working"))
 	go func() {
 		err := work(v.Lifetime)
-		if v.ctx.Err() != nil {
+		if v.Lifetime.Err() != nil {
 			return
 		}
 		v.window.Post(func() {
-			if v.ctx.Err() != nil {
+			// A host may have remounted the same draft while this action ran.
+			if v.Lifetime.Err() != nil {
 				return
 			}
 			v.busy.Set(false)
@@ -275,7 +437,6 @@ func (v *transferView) perform(work func(context.Context) error, success func())
 				key = "failed"
 			}
 			v.notice.Set(v.Text(key))
-			v.refresh()
 		})
 	}()
 }
@@ -326,6 +487,7 @@ func (v *transferView) submit(torrent bool) {
 		_, e := v.Center.Queue.Dispatch(ctx, d.Peer, r)
 		return e
 	}, func() {
+		v.filter.Set("all")
 		if !torrent && v.uri.Peek() == uri {
 			v.uri.Set("")
 		}
@@ -334,22 +496,33 @@ func (v *transferView) submit(torrent bool) {
 
 // task presents scoped actions for the current transition, including the safe local fallback.
 func (v *transferView) task(t download.Item) {
-	ui.Column().Key("transfer-"+t.Peer+"-"+t.ID).Style(s.Width(s.Fill), s.Gap(6), s.Padding(10), s.Radius(10), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+	ui.Column().Key("transfer-"+t.Peer+"-"+t.ID).Style(s.Width(s.Fill), s.Gap(9), s.Padding(14, 16), s.Radius(12), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
 		device := t.Device
 		if t.Peer == "" {
 			device = v.Text("localDevice")
 		}
-		ui.Text(device+" · "+t.Library).Style(s.FontWeight(600), s.SingleLine(true), s.Ellipsis("…"))
-		label := v.Text(t.State)
+		ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Center), s.Wrap(true)).Children(func() {
+			ui.Text(device+" · "+t.Library).Style(s.Grow(1), s.MinWidth(100), s.FontWeight(600), s.SingleLine(true), s.Ellipsis("…"))
+			tone := s.Palette.Accent
+			switch transferGroup(t.State) {
+			case "finished":
+				tone = s.Palette.TextMuted
+			case "attention":
+				tone = s.Palette.Warning
+			}
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(tone))
+				ui.Text(v.Text(t.State)).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			})
+		})
 		if t.Reason != "" {
-			label += " · " + v.Text(t.Reason)
+			ui.Text(v.Text(t.Reason)).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 		}
 		if t.Total > 0 {
 			frac := min(1, max(0, float64(t.Done)/float64(t.Total)))
-			label += fmt.Sprintf(" · %.1f%% · %.1f / %.1f MiB", frac*100, float64(t.Done)/(1<<20), float64(t.Total)/(1<<20))
 			ui.ProgressBar(frac).Style(s.Width(s.Fill))
+			ui.Text(fmt.Sprintf("%.1f%% · %.1f / %.1f MiB", frac*100, float64(t.Done)/(1<<20), float64(t.Total)/(1<<20))).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 		}
-		ui.Text(label).Style(s.TextColor(s.Palette.TextMuted))
 		var actions []string
 		switch t.State {
 		case download.Waiting:
@@ -408,8 +581,15 @@ func (v *transferView) task(t download.Item) {
 	})
 }
 
+// Preferences mounts the device editor without starting a queue refresh or reading any credentials.
+func (p DownloadPanel) Preferences() {
+	if v := p.mount(nil); v != nil {
+		v.settings(true)
+	}
+}
+
 // settings keeps the credential in a masked, short-lived field. Blank preserves the stored credential.
-func (v *transferView) settings() {
+func (v *transferView) settings(separate bool) {
 	init := v.Center.Settings()
 	custom, endpoint, secret := ui.NewSignal(init.CustomPath), ui.NewSignal(init.ExternalRPC), ui.NewSignal("")
 	wifi := ui.NewSignal(init.MobileWifiOnly)
@@ -419,44 +599,74 @@ func (v *transferView) settings() {
 	down, up := ui.NewSignal(strconv.FormatInt(init.DownloadBPS, 10)), ui.NewSignal(strconv.FormatInt(init.UploadBPS, 10))
 	input := func(key string, value *ui.Signal[string]) {
 		label := v.Text(key)
-		ui.Text(label)
-		ui.TextInput(value).Placeholder(label).Key("transfer-" + key).Label(label).Style(s.Width(s.Fill))
+		ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(5)).Children(func() {
+			ui.Text(label).Style(s.FontSize(13))
+			ui.TextInput(value).Key("transfer-"+key).Label(label).Style(s.Width(s.Fill), s.MinWidth(0))
+		})
 	}
-	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+	group := func(key string, body func()) {
+		if !separate {
+			body()
+			return
+		}
+		downloadCard(key).Children(func() {
+			ui.Text(v.Text(key)).Style(s.FontSize(15), s.FontWeight(600)).Role(ui.RoleHeading).Level(2)
+			body()
+		})
+	}
+	ui.Column().Key("download-preferences").Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+		group("limits", func() {
+			if v.Center.Engine.Mobile {
+				ui.Checkbox(wifi, v.Text("wifiOnly"))
+			}
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+				ui.Text(v.Text("concurrency")).Style(s.Grow(1), s.FontSize(13))
+				ui.Select(count, []string{"1", "2", "3", "4", "5", "6", "7", "8"}).Label(v.Text("concurrency")).Style(s.Width(94))
+			})
+			ui.Box().Style(s.Width(s.Fill), s.Columns(s.RepeatAutoFill(s.Fr(1).Min(220))), s.Gap(12)).Children(func() {
+				input("downloadLimit", down)
+				input("uploadLimit", up)
+			})
+		})
 		if v.Center.Engine.Mobile {
-			ui.Checkbox(wifi, v.Text("wifiOnly"))
 			if choose := v.Center.ChooseTree; choose != nil {
-				ui.Text(v.Text("archiveHint")).Style(s.TextColor(s.Palette.TextMuted))
-				ui.Button(v.Text("archive")).Disabled(v.busy).OnClick(func() {
-					v.perform(func(ctx context.Context) error {
-						ok, e := choose(ctx)
-						if e == nil && !ok {
-							return context.Canceled
-						}
-						return e
-					}, nil)
+				group("storageSettings", func() {
+					ui.Text(v.Text("archiveHint")).Style(s.TextColor(s.Palette.TextMuted))
+					ui.Button(v.Text("archive")).Disabled(v.busy).OnClick(func() {
+						v.perform(func(ctx context.Context) error {
+							ok, e := choose(ctx)
+							if e == nil && !ok {
+								return context.Canceled
+							}
+							return e
+						}, nil)
+					})
 				})
 			}
 		} else {
-			ui.Row().Style(s.Gap(8), s.Wrap(true), s.Width(s.Fill)).Children(func() {
-				ui.Button(v.Text("install")).Disabled(v.busy).OnClick(func() { v.perform(v.Center.Install, nil) })
-				ui.Button(v.Text("remove")).Disabled(v.busy).OnClick(func() { v.perform(func(context.Context) error { return v.Center.Remove() }, nil) })
+			group("engineSettings", func() {
+				ui.Row().Style(s.Gap(8), s.Wrap(true), s.Width(s.Fill)).Children(func() {
+					ui.Button(v.Text("install")).Disabled(v.busy).OnClick(func() { v.perform(v.Center.Install, nil) })
+					ui.Button(v.Text("remove")).Disabled(v.busy).OnClick(func() { v.perform(func(context.Context) error { return v.Center.Remove() }, nil) })
+				})
+				input("custom", custom)
 			})
-			input("custom", custom)
-			input("rpc", endpoint)
-			ui.Text(v.Text("remoteHint")).Style(s.TextColor(s.Palette.TextMuted))
-			ui.TextInput(secret).Password(true).Placeholder(v.Text("secret")).Label(v.Text("secret")).Style(s.Width(s.Fill))
+			group("rpcSettings", func() {
+				input("rpc", endpoint)
+				ui.Text(v.Text("remoteHint")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.TextInput(secret).Password(true).Placeholder(v.Text("secret")).Label(v.Text("secret")).Style(s.Width(s.Fill))
+			})
 		}
-		ui.Text(v.Text("concurrency"))
-		ui.Select(count, []string{"1", "2", "3", "4", "5", "6", "7", "8"}).Label(v.Text("concurrency"))
-		input("downloadLimit", down)
-		input("uploadLimit", up)
-		input("maxPeers", maxPeers)
-		ui.Text(v.Text("seed"))
-		ui.SelectNamed(seed, []string{"0", "1", "2", "3"}, func(s string) string { return v.Text("seed" + s) }).Label(v.Text("seed"))
-		ui.Row().Style(s.Gap(8), s.Wrap(true), s.Width(s.Fill)).Children(func() {
-			ui.Button(v.Text("updateTrackers")).Disabled(v.busy).OnClick(func() { v.perform(v.Center.UpdateTrackers, nil) })
-			ui.Button(v.Text("save")).Key("transfer-save").Disabled(v.busy).OnClick(func() {
+		if !separate || !v.Center.Engine.Mobile || v.Center.Engine.NativeBinary != nil {
+			group("peerSettings", func() {
+				input("maxPeers", maxPeers)
+				ui.Text(v.Text("seed"))
+				ui.SelectNamed(seed, []string{"0", "1", "2", "3"}, func(s string) string { return v.Text("seed" + s) }).Label(v.Text("seed")).Style(s.Width(s.Fill))
+				ui.Button(v.Text("updateTrackers")).Disabled(v.busy).OnClick(func() { v.perform(v.Center.UpdateTrackers, nil) })
+			})
+		}
+		ui.Row().Style(s.Gap(10), s.Wrap(true), s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			ui.PrimaryButton(v.Text("save")).Key("transfer-save").Disabled(v.busy).OnClick(func() {
 				next := v.Center.Settings()
 				next.CustomPath, next.ExternalRPC = strings.TrimSpace(custom.Peek()), strings.TrimSpace(endpoint.Peek())
 				next.MobileWifiOnly = wifi.Peek()
@@ -464,8 +674,8 @@ func (v *transferView) settings() {
 				next.Concurrency, _ = strconv.Atoi(count.Peek())
 				next.BTMaxPeers, _ = strconv.Atoi(maxPeers.Peek())
 				var e1, e2 error
-				next.DownloadBPS, e1 = strconv.ParseInt(down.Peek(), 10, 64)
-				next.UploadBPS, e2 = strconv.ParseInt(up.Peek(), 10, 64)
+				next.DownloadBPS, e1 = strconv.ParseInt(strings.TrimSpace(down.Peek()), 10, 64)
+				next.UploadBPS, e2 = strconv.ParseInt(strings.TrimSpace(up.Peek()), 10, 64)
 				if e1 != nil || e2 != nil || next.Validate() != nil {
 					v.notice.Set(v.Text("invalid"))
 					return
@@ -474,6 +684,9 @@ func (v *transferView) settings() {
 				secret.Set("")
 				v.perform(func(ctx context.Context) error { return v.Center.Save(ctx, next, key) }, func() { v.advanced.Set(false) })
 			})
+			if separate {
+				v.feedback()
+			}
 		})
 	})
 }

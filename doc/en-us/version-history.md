@@ -1,5 +1,9 @@
 # Version history
 
+## v0.1.1
+
+Hosts can place the download queue and device preferences on separate screens. A window-local draft preserves edits through navigation to settings. Queue filters leave task state and server permissions intact. The original combined view remains available. No schema, service or protocol changed. Checked Go 1.27.5 and MyGo v1.0.0-beta.14, unchanged.
+
 ## v0.1.0
 
 First public Go module. Checked Go 1.27.5 and MyGo v1.0.0-beta.14 on 2026-12-19. Shared controls use MyGo-UI v0.1.0. Hosts own naming, matching, metadata policy, translations and platform permissions.
