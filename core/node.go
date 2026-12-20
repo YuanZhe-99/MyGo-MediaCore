@@ -1,0 +1,1478 @@
+// Package core implements Media Core's unified single-node business engine.
+// Both the native desktop UI and the local/peer HTTP API call Node directly.
+package core
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"mime"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/YuanZhe-99/MyGo-MediaCore/backup"
+	"github.com/YuanZhe-99/MyGo-MediaCore/config"
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	fetch "github.com/YuanZhe-99/MyGo-MediaCore/fetchcore"
+	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
+	"github.com/YuanZhe-99/MyGo-MediaCore/nfo"
+	"github.com/YuanZhe-99/MyGo-MediaCore/optimizer"
+	"github.com/YuanZhe-99/MyGo-MediaCore/organize"
+	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
+	"github.com/YuanZhe-99/MyGo-MediaCore/peersync"
+	"github.com/YuanZhe-99/MyGo-MediaCore/platform"
+	"github.com/YuanZhe-99/MyGo-MediaCore/safefs"
+	"github.com/YuanZhe-99/MyGo-MediaCore/scanner"
+	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
+	"github.com/YuanZhe-99/MyGo-MediaCore/streaming"
+	"github.com/YuanZhe-99/MyGo-MediaCore/watcher"
+)
+
+// ProtocolVersion is the version of Media Core's local and peer HTTP API.
+const ProtocolVersion = 1
+
+// ErrAccessDenied reports a boundary violation such as a path escape or
+// symlink traversal outside a registered library root.
+var ErrAccessDenied = errors.New("core: access denied")
+
+// ResourceSnapshot captures host power and user-idle state used to defer
+// background permanent AV1 optimization (PLAN.md §10.4).
+type ResourceSnapshot struct {
+	OnBattery bool
+	IdleTime  time.Duration
+}
+
+// TaskNotifier receives redacted task completion/failure events so the desktop
+// shell can show optional OS notifications without exposing titles or paths.
+type TaskNotifier func(kind, title, status string, count int)
+
+// Node is one complete Media Core node (local management, API server backing,
+// and peer catalog owner).
+type Node struct {
+	Downloads          *DownloadService
+	mu                 sync.RWMutex
+	dir                string
+	cfg                config.NodeConfig
+	store              *storage.Store
+	fetchEng           *fetch.Engine
+	peerID             peer.Identity
+	peerSrv            *peer.Server
+	peersync           *peersync.Engine
+	discovery          *peer.Discovery
+	streams            *streaming.Manager
+	secrets            *platform.SecretStore
+	taskNotifier       TaskNotifier
+	resourceProbe      func() ResourceSnapshot
+	playbackActive     bool
+	clock              func() time.Time
+	bgCtx              context.Context
+	bgCancel           context.CancelFunc
+	watcher            *watcher.Watcher
+	syncWakeMu         sync.Mutex
+	syncWakeClosed     bool
+	syncWakePending    map[identity.LibraryID]bool
+	syncWakeWg         sync.WaitGroup
+	nameSyncMu         sync.Mutex
+	nameAnnounced      map[identity.NodeID]string
+	syncOpMu           sync.Mutex
+	scanMu             sync.Mutex
+	scanLocks          map[identity.LibraryID]*sync.Mutex
+	peerRTTMu          sync.Mutex
+	peerRTTAt          map[identity.NodeID]time.Time
+	probeMu            sync.Mutex
+	probeCached        bool
+	probeReport        optimizer.ProbeReport
+	optAutoMu          sync.Mutex
+	optAutoRunning     map[identity.LibraryID]bool
+	fetchAutoMu        sync.Mutex
+	fetchAutoClosed    bool
+	fetchAutoRunning   map[identity.LibraryID]bool
+	fetchAutoLastRun   map[identity.LibraryID]time.Time
+	fetchAutoWg        sync.WaitGroup
+	orgOpMu            sync.Mutex
+	orgAutoMu          sync.Mutex
+	orgAutoClosed      bool
+	orgAutoRunning     map[identity.LibraryID]bool
+	orgAutoPending     map[identity.LibraryID]bool
+	orgAutoPendingMeta map[identity.LibraryID]bool
+	orgAutoWg          sync.WaitGroup
+	taskMu             sync.Mutex
+	taskCancels        map[string]context.CancelFunc
+	taskPaused         map[string]bool
+	taskVerifyPaused   map[string]bool
+	taskLibs           map[string]identity.LibraryID
+	subSeq             uint64
+	subs               map[uint64]func()
+}
+
+// NodeStatus summarizes node health and library counts for the UI and API.
+type NodeStatus struct {
+	ProtocolVersion     int             `json:"protocolVersion"`
+	ProductVersion      string          `json:"productVersion"`
+	NodeID              identity.NodeID `json:"nodeId"`
+	DisplayName         string          `json:"displayName"`
+	RemoteAccessEnabled bool            `json:"remoteAccessEnabled"`
+	PrivacyBlur         bool            `json:"privacyBlur"`
+	LibraryCount        int             `json:"libraryCount"`
+	GlobalWorks         int             `json:"globalWorks"`
+	LocalWorks          int             `json:"localWorks"`
+	TotalPeers          int             `json:"totalPeers"`
+	OnlinePeers         int             `json:"onlinePeers"`
+	ReviewPending       int             `json:"reviewPending"`
+	SyncWarnings        int             `json:"syncWarnings"`
+}
+
+// CreateLibraryInput specifies a new local library to register.
+type CreateLibraryInput struct {
+	Name         string   `json:"name"`
+	Roots        []string `json:"roots"`
+	Mode         string   `json:"mode"`
+	PathTemplate string   `json:"pathTemplate"`
+}
+
+// RegisterWorkInput creates or updates a local work, edition, and optional file
+// in coordinated media.db -> catalog.db order.
+type RegisterWorkInput struct {
+	LibraryID    identity.LibraryID
+	RawCode      string
+	Title        string
+	Synopsis     string
+	EditionLabel string
+	CutKind      string
+	DurationMs   int64
+	RootPath     string
+	RelPath      string
+	VideoCodec   string
+	AudioCodec   string
+	Container    string
+	Width        int
+	Height       int
+	SizeBytes    int64
+	Source       string
+}
+
+// CatalogSummary combines a deduplicated catalog entry with local metadata and
+// user favorite state for one page of the library view.
+type CatalogSummary struct {
+	MediaID          identity.MediaID `json:"mediaId"`
+	Namespace        string           `json:"namespace"`
+	Code             string           `json:"code"`
+	Title            string           `json:"title"`
+	StudioName       string           `json:"studioName"`
+	CoverAsset       string           `json:"coverAsset"`
+	LocalAvailable   bool             `json:"localAvailable"`
+	OfflineReason    string           `json:"offlineReason,omitempty"`
+	OnlinePeerCount  int              `json:"onlinePeerCount"`
+	OfflinePeerCount int              `json:"offlinePeerCount"`
+	EditionCount     int              `json:"editionCount"`
+	PartCount        int              `json:"partCount,omitempty"`
+	Favored          bool             `json:"favored"`
+	Rating           int              `json:"rating"`
+	MetadataRevision int64            `json:"metadataRevision"`
+	VideoCodec       string           `json:"videoCodec,omitempty"`
+	HasAV1           bool             `json:"hasAv1,omitempty"`
+	UpdatedAt        time.Time        `json:"updatedAt"`
+}
+
+// CatalogSummaryPage holds one paginated slice of CatalogSummary items.
+type CatalogSummaryPage struct {
+	Items []CatalogSummary `json:"items"`
+	Total int              `json:"total"`
+	Page  int              `json:"page"`
+	Size  int              `json:"size"`
+}
+
+// EditionDetail pairs an Edition with its own isolated playback progress.
+type EditionDetail struct {
+	Edition  identity.Edition        `json:"edition"`
+	Progress storage.EditionProgress `json:"progress"`
+}
+
+// WorkDetail is the complete view of one Work with separate Editions, Files,
+// field locks, and user state.
+type WorkDetail struct {
+	Work         identity.Work              `json:"work"`
+	Relations    storage.WorkRelations      `json:"relations"`
+	Editions     []EditionDetail            `json:"editions"`
+	Files        []identity.MediaFile       `json:"files"`
+	FileStatuses map[identity.FileID]string `json:"fileStatuses,omitempty"`
+	LockedFields []string                   `json:"lockedFields"`
+	Favorite     storage.FavoriteRecord     `json:"favorite"`
+}
+
+// ErrInvalidCode is returned when a user-supplied catalog code contains
+// control characters or exceeds the maximum supported length.
+var ErrInvalidCode = errors.New("core: invalid catalog code")
+
+// EditWorkInput carries user-authored metadata edits applied to a Work.
+type EditWorkInput struct {
+	Code            string   `json:"code,omitempty"`
+	ClearCode       bool     `json:"clearCode,omitempty"`
+	Title           string   `json:"title"`
+	TranslatedTitle string   `json:"translatedTitle"`
+	StudioName      string   `json:"studioName"`
+	SeriesName      string   `json:"seriesName"`
+	ReleaseDate     string   `json:"releaseDate"`
+	Synopsis        string   `json:"synopsis"`
+	Performers      []string `json:"performers"`
+	ReplacePerfs    bool     `json:"replacePerformers"`
+	Tags            []string `json:"tags"`
+	ReplaceTags     bool     `json:"replaceTags"`
+	LockEdited      bool     `json:"lockEdited"`
+}
+
+// Open initializes a Node from data directory dir, loading or creating node.json
+// and opening the three isolated SQLite databases.
+// Inputs: ctx, data directory dir, optional controllable clock.
+// Returns: an initialized Node or an error.
+func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error) {
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
+	cfg, err := config.LoadOrCreate(dir)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ApplyPendingDBRestore(dir); err != nil {
+		return nil, fmt.Errorf("core: apply pending DB restore: %w", err)
+	}
+	st, err := storage.Open(ctx, dir, cfg.NodeID, clock)
+	if err != nil {
+		return nil, err
+	}
+	fe, err := fetch.NewEngine(ctx, st)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	fe.SetSpeedProfile(cfg.EffectiveFetchSpeed())
+	pid, err := peer.LoadOrCreateIdentity(dir, cfg.NodeID)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	n := &Node{
+		dir:                dir,
+		cfg:                cfg,
+		store:              st,
+		fetchEng:           fe,
+		peerID:             pid,
+		streams:            streaming.NewManager(pid),
+		clock:              clock,
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
+		syncWakePending:    map[identity.LibraryID]bool{},
+		nameAnnounced:      map[identity.NodeID]string{},
+		scanLocks:          map[identity.LibraryID]*sync.Mutex{},
+		peerRTTAt:          map[identity.NodeID]time.Time{},
+		optAutoRunning:     map[identity.LibraryID]bool{},
+		fetchAutoRunning:   map[identity.LibraryID]bool{},
+		fetchAutoLastRun:   map[identity.LibraryID]time.Time{},
+		orgAutoRunning:     map[identity.LibraryID]bool{},
+		orgAutoPending:     map[identity.LibraryID]bool{},
+		orgAutoPendingMeta: map[identity.LibraryID]bool{},
+		taskCancels:        map[string]context.CancelFunc{},
+		taskPaused:         map[string]bool{},
+		taskVerifyPaused:   map[string]bool{},
+		taskLibs:           map[string]identity.LibraryID{},
+		subs:               map[uint64]func(){},
+	}
+	n.backfillAV1DeviceConfig(ctx)
+	cfg = n.Config()
+	n.watcher = watcher.New(st, 15*time.Second, 2, func(wctx context.Context, libID identity.LibraryID) {
+		if _, err := n.ScanLibrary(wctx, libID); err != nil {
+			return
+		}
+		if lib, err := n.findLibrary(wctx, libID); err == nil {
+			if lib.AutoFetch {
+				n.triggerAutoFetch(libID, true)
+			}
+			if lib.SidecarsInLibrary() && !lib.OrganizeConfirmChanges {
+				n.triggerAutoOrganize(libID, false)
+			}
+		}
+		if pol, err := n.store.GetOptimizerPolicy(wctx, libID); err == nil && pol.Enabled {
+			n.triggerAutoOptimize(libID)
+		}
+	})
+	n.peersync = peersync.NewEngine(peersync.Options{
+		Store:            st,
+		LocalID:          pid,
+		Config:           n.Config,
+		Clock:            clock,
+		IsPlaybackActive: n.IsPlaybackActive,
+		CoverAssetPath:   n.CoverAssetPath,
+		SyncUserdata:     n.syncUserdataForPeer,
+		OnNotify:         n.onPeerSyncNotify,
+		OnWarning:        n.onPeerSyncWarning,
+		OnFileMutated:    n.onPeerSyncFileMutated,
+		OnStateChanged:   n.notify,
+	})
+	n.peerSrv = peer.NewServer(pid, cfg.DisplayName, st, func(storage.PairedPeer) { n.notify() })
+	n.peerSrv.SetOnPeerUpdated(n.notify)
+	n.peerSrv.SetAdvertiseAddrs(cfg.PeerAdvertiseAddrs)
+	n.peerSrv.SetDeviceKind(peer.DefaultDeviceKind())
+	n.peerSrv.SetPreferredAV1EncoderFunc(n.preferredAV1Encoder)
+	n.peerSrv.SetCanTranscodeFunc(func() bool {
+		_, err := exec.LookPath("ffmpeg")
+		return err == nil
+	})
+	n.Downloads = n.newDownloads()
+	n.peerSrv.RegisterCatalogRoutes(n.CoverAssetPath)
+	n.peerSrv.RegisterStreamRoute(n.ResolveLocalStreamFile)
+	n.peersync.RegisterPeerRoutes(n.peerSrv)
+	backup.RegisterPeerRoutes(n.peerSrv, st, n.ResolveLocalStreamFile)
+	optimizer.MountWorkerRoutesWithOptions(n.peerSrv, st, filepath.Join(dir, "cache", "av1-worker"), n.ProbeAV1Encoders, func(rep optimizer.ProbeReport) optimizer.Runner {
+		return optimizer.FFmpegRunner{
+			FFmpegBin:  rep.FFmpegPath,
+			HasLibVMAF: rep.HasLibVMAF,
+			HasSSIM:    rep.HasSSIM,
+			BitDepth10: rep.EncoderBitDepth10(rep.Preferred),
+			MaxThreads: n.Config().EffectiveAV1MaxThreads(),
+		}
+	}, optimizer.WorkerOptions{
+		MaxThreads: cfg.EffectiveAV1MaxThreads(),
+	})
+	n.peerSrv.RegisterManageRoute(n.handleInboundManageTrigger)
+	n.discovery = peer.NewDiscovery(pid, cfg.DisplayName, peer.DefaultDiscoveryPort, n.peerSrv.Addr)
+	// Clean zombie tasks, reconcile interrupted file-safety journals, deleted
+	// offline files, media.db <-> catalog.db drift, and expired caches before
+	// accepting peer requests. Startup never auto-resumes paused sync guards.
+	_, _ = st.CleanupStaleRunningTasks(ctx, "interrupted")
+	optimizer.RecoverInterrupted(ctx, st)
+	organize.RecoverInterrupted(ctx, st)
+	_ = n.peersync.Startup(ctx)
+	n.ReconcileOfflineCache(ctx)
+	_, _ = st.ReidentifyUncodedWorks(ctx)
+	_, _ = st.CanonicalizeCodedWorks(ctx)
+	_, _ = st.ConsolidateAllMultiPartWorks(ctx)
+	_, _ = st.ReconcileCatalog(ctx)
+	_, _ = st.PurgeExpiredCaches(ctx)
+	_, _, _ = optimizer.PurgeExpiredRecoveries(ctx, st)
+	if cfg.RemoteAccessEnabled {
+		if err := n.peerSrv.Start(cfg.PeerListenAddr); err == nil {
+			_ = n.discovery.Start(ctx)
+		}
+	}
+	go n.watcher.Run(bgCtx)
+	go n.runBackgroundSyncLoop(bgCtx)
+	go n.runBackgroundFetchLoop(bgCtx)
+	n.announceDisplayNameAsync()
+	return n, nil
+}
+
+// Close stops background tasks, cancels in-flight task contexts, closes stream
+// transports and peer networking, and closes the node's databases.
+func (n *Node) Close() error {
+	n.syncWakeMu.Lock()
+	n.syncWakeClosed = true
+	n.syncWakeMu.Unlock()
+	n.fetchAutoMu.Lock()
+	n.fetchAutoClosed = true
+	n.fetchAutoMu.Unlock()
+	n.orgAutoMu.Lock()
+	n.orgAutoClosed = true
+	n.orgAutoMu.Unlock()
+	if n.bgCancel != nil {
+		n.bgCancel()
+	}
+	n.taskMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(n.taskCancels))
+	for _, fn := range n.taskCancels {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+	}
+	n.taskCancels = map[string]context.CancelFunc{}
+	n.taskPaused = map[string]bool{}
+	n.taskVerifyPaused = map[string]bool{}
+	n.taskLibs = map[string]identity.LibraryID{}
+	n.taskMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	if n.streams != nil {
+		n.streams.Close()
+	}
+	if n.discovery != nil {
+		n.discovery.Stop()
+	}
+	if n.peerSrv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = n.peerSrv.Stop(shutCtx)
+		cancel()
+	}
+	n.syncWakeWg.Wait()
+	n.fetchAutoWg.Wait()
+	n.orgAutoWg.Wait()
+	return n.store.Close()
+}
+
+// Config returns a copy of the current node configuration.
+func (n *Node) Config() config.NodeConfig {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.cfg
+}
+
+// Store returns the underlying triple-database store.
+func (n *Node) Store() *storage.Store { return n.store }
+
+// DataDir returns the node's root configuration and database directory.
+func (n *Node) DataDir() string { return n.dir }
+
+// SetSecretStore attaches an OS credential store for persisting optional Fetch
+// API keys and cookies outside SQLite and config files.
+func (n *Node) SetSecretStore(s *platform.SecretStore) {
+	n.mu.Lock()
+	n.secrets = s
+	n.mu.Unlock()
+}
+
+// SecretsBackedByOS reports whether an OS credential store is attached.
+func (n *Node) SecretsBackedByOS() bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.secrets != nil
+}
+
+// SetTaskNotifier registers an optional callback for redacted task events.
+func (n *Node) SetTaskNotifier(fn TaskNotifier) {
+	n.mu.Lock()
+	n.taskNotifier = fn
+	n.mu.Unlock()
+}
+
+func (n *Node) emitTaskNotification(kind, title, status string, count int) {
+	n.mu.RLock()
+	fn := n.taskNotifier
+	n.mu.RUnlock()
+	if fn != nil {
+		fn(kind, title, status, count)
+	}
+}
+
+// SetResourceProbe registers a callback returning host battery and idle status.
+func (n *Node) SetResourceProbe(fn func() ResourceSnapshot) {
+	n.mu.Lock()
+	n.resourceProbe = fn
+	n.mu.Unlock()
+}
+
+func (n *Node) resourceSnapshot() ResourceSnapshot {
+	n.mu.RLock()
+	fn := n.resourceProbe
+	n.mu.RUnlock()
+	if fn == nil {
+		return ResourceSnapshot{}
+	}
+	return fn()
+}
+
+// SetPlaybackActive informs the node whether interactive video playback is
+// currently running so background AV1 optimization defers automatically.
+func (n *Node) SetPlaybackActive(active bool) {
+	n.mu.Lock()
+	n.playbackActive = active
+	n.mu.Unlock()
+}
+
+// IsPlaybackActive reports whether local or remote playback is currently active.
+func (n *Node) IsPlaybackActive() bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.playbackActive
+}
+
+// Subscribe registers fn to be invoked asynchronously whenever node state changes.
+// Returns: an unsubscribe function.
+func (n *Node) Subscribe(fn func()) func() {
+	n.mu.Lock()
+	n.subSeq++
+	id := n.subSeq
+	n.subs[id] = fn
+	n.mu.Unlock()
+	return func() {
+		n.mu.Lock()
+		delete(n.subs, id)
+		n.mu.Unlock()
+	}
+}
+
+func (n *Node) notify() {
+	n.mu.RLock()
+	list := make([]func(), 0, len(n.subs))
+	for _, fn := range n.subs {
+		list = append(list, fn)
+	}
+	n.mu.RUnlock()
+	for _, fn := range list {
+		fn()
+	}
+}
+
+// Status gathers live node metadata and database counts.
+func (n *Node) Status(ctx context.Context) (NodeStatus, error) {
+	cfg := n.Config()
+	libs, err := n.store.ListLibraries(ctx)
+	if err != nil {
+		return NodeStatus{}, err
+	}
+	globalWorks, localWorks, err := n.store.CatalogCounts(ctx)
+	if err != nil {
+		return NodeStatus{}, err
+	}
+	peers, err := n.store.PeerStats(ctx)
+	if err != nil {
+		return NodeStatus{}, err
+	}
+	pending, err := n.store.CountReviewPending(ctx)
+	if err != nil {
+		return NodeStatus{}, err
+	}
+	return NodeStatus{
+		ProtocolVersion:     ProtocolVersion,
+		ProductVersion:      domain.Current().Version,
+		NodeID:              cfg.NodeID,
+		DisplayName:         cfg.DisplayName,
+		RemoteAccessEnabled: cfg.RemoteAccessEnabled,
+		PrivacyBlur:         cfg.PrivacyBlur,
+		LibraryCount:        len(libs),
+		GlobalWorks:         globalWorks,
+		LocalWorks:          localWorks,
+		TotalPeers:          peers.TotalPeers,
+		OnlinePeers:         peers.OnlinePeers,
+		ReviewPending:       pending,
+		SyncWarnings:        n.countSyncWarnings(ctx),
+	}, nil
+}
+
+// CreateLibrary validates root directories and registers a new local library.
+// Notes: Mode defaults to storage.ModeIndexOnly when omitted.
+func (n *Node) CreateLibrary(ctx context.Context, in CreateLibraryInput) (storage.Library, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return storage.Library{}, errors.New("core: library name is required")
+	}
+	if len(in.Roots) == 0 {
+		return storage.Library{}, errors.New("core: at least one root folder is required")
+	}
+	cleanRoots := make([]string, 0, len(in.Roots))
+	for _, r := range in.Roots {
+		abs, err := filepath.Abs(strings.TrimSpace(r))
+		if err != nil {
+			return storage.Library{}, err
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			return storage.Library{}, fmt.Errorf("core: library root %q is not an accessible directory", r)
+		}
+		cleanRoots = append(cleanRoots, filepath.Clean(abs))
+	}
+	mode := in.Mode
+	if mode != storage.ModeOrganize {
+		mode = storage.ModeIndexOnly
+	}
+	lib, err := n.store.CreateLibrary(ctx, storage.Library{
+		Name:         name,
+		Roots:        cleanRoots,
+		Mode:         mode,
+		PathTemplate: in.PathTemplate,
+	})
+	if err != nil {
+		return storage.Library{}, err
+	}
+	n.notify()
+	return lib, nil
+}
+
+// ListLibraries returns all configured local libraries.
+func (n *Node) ListLibraries(ctx context.Context) ([]storage.Library, error) {
+	return n.store.ListLibraries(ctx)
+}
+
+// RegisterWork commits a work, edition, and optional local media file to
+// media.db first, then updates the lightweight catalog.db entry with the new
+// metadata revision.
+func (n *Node) RegisterWork(ctx context.Context, in RegisterWorkInput) (identity.Work, identity.Edition, identity.MediaFile, error) {
+	parsed := identity.ParseCode(in.RawCode)
+	var mid identity.MediaID
+	var err error
+	if parsed.Matched {
+		mid, err = identity.MediaIDForCode(parsed.Namespace, parsed.Code)
+		if err != nil {
+			return identity.Work{}, identity.Edition{}, identity.MediaFile{}, err
+		}
+	} else {
+		mid = identity.NewLocalMediaID()
+	}
+
+	rawCodes := []string{}
+	if strings.TrimSpace(in.RawCode) != "" {
+		rawCodes = []string{strings.TrimSpace(in.RawCode)}
+	}
+	src := in.Source
+	if src == "" {
+		src = storage.SourceUser
+	}
+	w, err := n.store.UpsertWork(ctx, storage.WorkMetadataUpdate{
+		MediaID:   mid,
+		Namespace: parsed.Namespace,
+		Code:      parsed.Code,
+		RawCodes:  rawCodes,
+		Title:     in.Title,
+		Synopsis:  in.Synopsis,
+		Source:    src,
+	})
+	if err != nil {
+		return identity.Work{}, identity.Edition{}, identity.MediaFile{}, err
+	}
+
+	label := strings.TrimSpace(in.EditionLabel)
+	if label == "" {
+		label = "Original"
+	}
+	ed, err := n.store.AddEdition(ctx, identity.Edition{
+		MediaID:    w.MediaID,
+		Label:      label,
+		CutKind:    in.CutKind,
+		DurationMs: in.DurationMs,
+	})
+	if err != nil {
+		return identity.Work{}, identity.Edition{}, identity.MediaFile{}, err
+	}
+
+	var mf identity.MediaFile
+	if in.RelPath != "" && in.LibraryID != "" {
+		mf, err = n.store.AddMediaFile(ctx, identity.MediaFile{
+			MediaID:    w.MediaID,
+			EditionID:  ed.EditionID,
+			LibraryID:  in.LibraryID,
+			RootPath:   in.RootPath,
+			RelPath:    in.RelPath,
+			SizeBytes:  in.SizeBytes,
+			DurationMs: in.DurationMs,
+			VideoCodec: in.VideoCodec,
+			AudioCodec: in.AudioCodec,
+			Container:  in.Container,
+			Width:      in.Width,
+			Height:     in.Height,
+			Available:  true,
+		})
+		if err != nil {
+			return identity.Work{}, identity.Edition{}, identity.MediaFile{}, err
+		}
+	}
+
+	if _, err := n.store.UpsertLocalCatalogEntry(ctx, w.MediaID, in.LibraryID, w.Namespace, w.Code, storage.AvailabilityAvailable, w.MetadataRevision); err != nil {
+		return identity.Work{}, identity.Edition{}, identity.MediaFile{}, err
+	}
+	n.notify()
+	return w, ed, mf, nil
+}
+
+// ListCatalogPage queries one paginated slice of deduplicated global works and
+// hydrates only that page with local metadata and user favorite status.
+func (n *Node) ListCatalogPage(ctx context.Context, q storage.CatalogQuery) (CatalogSummaryPage, error) {
+	page, err := n.store.QueryGlobalCatalog(ctx, q)
+	if err != nil {
+		return CatalogSummaryPage{}, err
+	}
+	ids := make([]identity.MediaID, len(page.Items))
+	for i, it := range page.Items {
+		ids[i] = it.MediaID
+	}
+	works, err := n.store.ListWorksByIDs(ctx, ids)
+	if err != nil {
+		return CatalogSummaryPage{}, err
+	}
+
+	roots, _ := n.loadLibraryRootMap(ctx)
+	out := make([]CatalogSummary, 0, len(page.Items))
+	var remoteNeedsHydrate []identity.MediaID
+	for _, it := range page.Items {
+		w, hasLocal := works[it.MediaID]
+		eds, _ := n.store.ListEditions(ctx, it.MediaID)
+		fav, _ := n.store.GetFavorite(ctx, it.MediaID)
+		rel, _ := n.store.GetWorkRelations(ctx, it.MediaID)
+		localFiles, _ := n.store.ListMediaFiles(ctx, it.MediaID)
+		title := w.Title
+		studio := rel.StudioName
+		edCount := len(eds)
+		partCount := maxPartCount(eds, localFiles)
+		var codec string
+		var hasAV1 bool
+		for _, lf := range localFiles {
+			if !lf.Available {
+				continue
+			}
+			c := strings.ToLower(strings.TrimSpace(lf.VideoCodec))
+			if codec == "" && c != "" {
+				codec = c
+			}
+			if c == "av1" || c == "av01" {
+				hasAV1 = true
+				codec = "av1"
+			}
+		}
+		if !hasLocal || title == "" {
+			if cached, ok := n.lookupCachedRemoteSummary(ctx, it.MediaID, it.MetadataRevision); ok {
+				if title == "" {
+					title = cached.Title
+				}
+				if studio == "" {
+					studio = cached.StudioName
+				}
+				if edCount == 0 {
+					edCount = cached.EditionCount
+				}
+				if cached.HasAV1 {
+					hasAV1 = true
+				}
+				if codec == "" {
+					codec = cached.VideoCodec
+				}
+			} else if it.OnlinePeerCount > 0 {
+				remoteNeedsHydrate = append(remoteNeedsHydrate, it.MediaID)
+			}
+		}
+		code := it.Code
+		if code == "" && hasLocal {
+			code = w.Code
+		}
+		if title == "" {
+			title = code
+		}
+		out = append(out, CatalogSummary{
+			MediaID:          it.MediaID,
+			Namespace:        it.Namespace,
+			Code:             code,
+			Title:            title,
+			StudioName:       studio,
+			CoverAsset:       w.CoverAsset,
+			LocalAvailable:   it.LocalAvailable,
+			OfflineReason:    classifyCatalogOfflineReason(it.LocalAvailable, it.OnlinePeerCount, it.OfflinePeerCount, localFiles, roots),
+			OnlinePeerCount:  it.OnlinePeerCount,
+			OfflinePeerCount: it.OfflinePeerCount,
+			EditionCount:     edCount,
+			PartCount:        partCount,
+			Favored:          fav.Favored,
+			Rating:           fav.Rating,
+			MetadataRevision: it.MetadataRevision,
+			VideoCodec:       codec,
+			HasAV1:           hasAV1,
+			UpdatedAt:        it.UpdatedAt,
+		})
+	}
+	if len(remoteNeedsHydrate) > 0 {
+		n.hydrateRemoteSummaries(ctx, remoteNeedsHydrate, out)
+	}
+	return CatalogSummaryPage{
+		Items: out,
+		Total: page.Total,
+		Page:  page.Page,
+		Size:  page.Size,
+	}, nil
+}
+
+// GetWorkDetail loads a work's metadata, separate editions with independent
+// progress, local media files, locked fields, and favorite state. If the work
+// is absent locally but advertised by an online peer, full metadata is fetched
+// on demand over mTLS 1.3 (never exposing remote disk paths).
+func (n *Node) GetWorkDetail(ctx context.Context, mediaID identity.MediaID) (WorkDetail, error) {
+	w, err := n.store.GetWork(ctx, mediaID)
+	if err != nil {
+		if remote, rerr := n.fetchRemoteWorkDetail(ctx, mediaID); rerr == nil {
+			return remote, nil
+		}
+		return WorkDetail{}, err
+	}
+	eds, err := n.store.ListEditions(ctx, mediaID)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	edDetails := make([]EditionDetail, 0, len(eds))
+	for _, ed := range eds {
+		prog, err := n.store.GetEditionProgress(ctx, ed.EditionID)
+		if err != nil {
+			return WorkDetail{}, err
+		}
+		edDetails = append(edDetails, EditionDetail{Edition: ed, Progress: prog})
+	}
+	files, err := n.store.ListMediaFiles(ctx, mediaID)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	locks, err := n.store.ListFieldLocks(ctx, mediaID)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	fav, err := n.store.GetFavorite(ctx, mediaID)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	rel, err := n.store.GetWorkRelations(ctx, mediaID)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	var fileStatuses map[identity.FileID]string
+	if len(files) > 0 {
+		roots, _ := n.loadLibraryRootMap(ctx)
+		for _, f := range files {
+			if st := classifyLocalFileUnavailable(f.Available, f.FileRole, f.LibraryID, f.RootPath, roots); st != "" {
+				if fileStatuses == nil {
+					fileStatuses = map[identity.FileID]string{}
+				}
+				fileStatuses[f.FileID] = st
+			}
+		}
+	}
+	return WorkDetail{
+		Work:         w,
+		Relations:    rel,
+		Editions:     edDetails,
+		Files:        files,
+		FileStatuses: fileStatuses,
+		LockedFields: locks,
+		Favorite:     fav,
+	}, nil
+}
+
+// SetFieldLock locks or unlocks one metadata field on mediaID.
+func (n *Node) SetFieldLock(ctx context.Context, mediaID identity.MediaID, field string, locked bool) error {
+	if err := n.store.SetFieldLock(ctx, mediaID, field, locked); err != nil {
+		return err
+	}
+	n.notifyPeersForMedia(ctx, mediaID, "metadata")
+	n.notify()
+	return nil
+}
+
+// SetFavorite updates favorite, rating, and note for mediaID in userdata.db.
+func (n *Node) SetFavorite(ctx context.Context, mediaID identity.MediaID, favored bool, rating int, note string) (storage.FavoriteRecord, error) {
+	rec, err := n.store.SetFavorite(ctx, mediaID, favored, rating, note)
+	if err != nil {
+		return storage.FavoriteRecord{}, err
+	}
+	n.notify()
+	return rec, nil
+}
+
+// UpdateEditionProgress saves playback position strictly for one EditionID.
+func (n *Node) UpdateEditionProgress(ctx context.Context, mediaID identity.MediaID, editionID identity.EditionID, positionMs, durationMs int64, completed bool) (storage.EditionProgress, error) {
+	p, err := n.store.RecordEditionProgress(ctx, mediaID, editionID, positionMs, durationMs, completed)
+	if err != nil {
+		return storage.EditionProgress{}, err
+	}
+	n.notify()
+	return p, nil
+}
+
+// SetPrivacyBlur persists the node's privacy blur setting.
+func (n *Node) SetPrivacyBlur(enabled bool) error {
+	n.mu.Lock()
+	cfg := n.cfg
+	cfg.PrivacyBlur = enabled
+	if err := config.Save(n.dir, cfg); err != nil {
+		n.mu.Unlock()
+		return err
+	}
+	n.cfg = cfg
+	n.mu.Unlock()
+	n.notify()
+	return nil
+}
+
+// ResolveLocalStreamFile validates fileID, confirms the resolved file lies
+// strictly inside its registered library root (after symlink evaluation), and
+// returns the safe absolute path and MIME type for streaming.
+// Inputs: ctx and untrusted FileID.
+// Returns: absolute file path, MIME content type, or ErrAccessDenied / error.
+// Notes: prevents path traversal and symlink escapes out of registered roots.
+func (n *Node) ResolveLocalStreamFile(ctx context.Context, fileID identity.FileID) (string, string, error) {
+	if !identity.ValidID(string(fileID)) {
+		return "", "", fmt.Errorf("%w: invalid FileID", ErrAccessDenied)
+	}
+	mf, err := n.store.GetMediaFile(ctx, fileID)
+	if err != nil {
+		return "", "", err
+	}
+	if !mf.Available {
+		return "", "", fmt.Errorf("%w: file unavailable", ErrAccessDenied)
+	}
+
+	libs, err := n.store.ListLibraries(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	var allowedRoot string
+	for _, lib := range libs {
+		if lib.LibraryID != mf.LibraryID {
+			continue
+		}
+		for _, r := range lib.Roots {
+			if filepath.Clean(r) == filepath.Clean(mf.RootPath) {
+				allowedRoot = r
+				break
+			}
+		}
+	}
+	if allowedRoot == "" {
+		return "", "", fmt.Errorf("%w: root not registered", ErrAccessDenied)
+	}
+
+	realRoot, err := filepath.EvalSymlinks(allowedRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: resolve root: %v", ErrAccessDenied, err)
+	}
+	candidate := filepath.Join(realRoot, filepath.FromSlash(mf.RelPath))
+	realFile, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", "", err
+	}
+	rel, err := filepath.Rel(realRoot, realFile)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", "", fmt.Errorf("%w: symlink or path escape blocked", ErrAccessDenied)
+	}
+	info, err := os.Stat(realFile)
+	if err != nil || info.IsDir() {
+		return "", "", fmt.Errorf("%w: not a regular file", ErrAccessDenied)
+	}
+
+	ct := mime.TypeByExtension(filepath.Ext(realFile))
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	return realFile, ct, nil
+}
+
+// libraryScanLock returns the per-library mutex serializing concurrent scans
+// and deletion of libraryID so the watcher and manual scans never race.
+func (n *Node) libraryScanLock(libraryID identity.LibraryID) *sync.Mutex {
+	n.scanMu.Lock()
+	defer n.scanMu.Unlock()
+	if n.scanLocks == nil {
+		n.scanLocks = map[identity.LibraryID]*sync.Mutex{}
+	}
+	lk, ok := n.scanLocks[libraryID]
+	if !ok {
+		lk = &sync.Mutex{}
+		n.scanLocks[libraryID] = lk
+	}
+	return lk
+}
+
+func (n *Node) isOfflineCacheLibrary(lib storage.Library) bool {
+	offlineDir := filepath.Clean(filepath.Join(n.dir, "cache", "offline"))
+	for _, r := range lib.Roots {
+		if filepath.Clean(r) == offlineDir {
+			return true
+		}
+	}
+	return false
+}
+
+// ScanLibrary runs a fast-hash-first incremental scan of one registered local
+// library, serialized by a per-library mutex and tracked in Task Center with
+// throttled progress updates, cancellation, and #21 root-guard wiring.
+// Inputs: ctx and libraryID.
+// Returns: ScanReport or an error if the library does not exist or scanning fails.
+// Side effects: updates media.db, catalog.db, tasks, caches companion posters,
+// trips sync library guards on unhealthy/mass-deleted roots, and notifies subscribers.
+func (n *Node) ScanLibrary(ctx context.Context, libraryID identity.LibraryID) (scanner.ScanReport, error) {
+	return n.scanLibraryWithHash(ctx, libraryID, false)
+}
+
+// ScanLibraryFullHash runs an incremental scan of libraryID computing full
+// streaming SHA-256 hashes for new, changed, or unhashed files.
+// Inputs: ctx and libraryID.
+// Returns: ScanReport or an error.
+func (n *Node) ScanLibraryFullHash(ctx context.Context, libraryID identity.LibraryID) (scanner.ScanReport, error) {
+	return n.scanLibraryWithHash(ctx, libraryID, true)
+}
+
+func (n *Node) scanLibraryWithHash(ctx context.Context, libraryID identity.LibraryID, computeFullHash bool) (scanner.ScanReport, error) {
+	if _, err := n.store.GetLibrary(ctx, libraryID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return scanner.ScanReport{}, fmt.Errorf("core: library %q not found", libraryID)
+		}
+		return scanner.ScanReport{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return scanner.ScanReport{}, err
+	}
+
+	lk := n.libraryScanLock(libraryID)
+	lk.Lock()
+	defer lk.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return scanner.ScanReport{}, err
+	}
+	lib, err := n.store.GetLibrary(ctx, libraryID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return scanner.ScanReport{}, fmt.Errorf("core: library %q not found", libraryID)
+		}
+		return scanner.ScanReport{}, err
+	}
+
+	task, _ := n.store.CreateTask(ctx, storage.TaskRecord{
+		Kind:      "scan",
+		Title:     "Scan · " + lib.Name,
+		Detail:    "Discovering files",
+		Status:    "running",
+		LibraryID: string(libraryID),
+	})
+	n.notify()
+
+	taskCtx, cleanup := n.registerTaskForLibrary(ctx, task.TaskID, libraryID)
+	defer cleanup()
+
+	var progMu sync.Mutex
+	lastPhase := ""
+	lastPct := -1
+	var lastUpdate time.Time
+
+	rep, err := scanner.ScanLibraryWithOptions(taskCtx, n.store, lib, scanner.ScanOptions{
+		ComputeFullHash:  computeFullHash,
+		ProgressInterval: 250 * time.Millisecond,
+		Now:              n.clock,
+		OnProgress: func(p scanner.ScanProgress) {
+			if task.TaskID == "" {
+				return
+			}
+			if n.isTaskPaused(task.TaskID) {
+				_ = n.waitIfTaskPaused(taskCtx, task.TaskID)
+				if taskCtx.Err() != nil {
+					return
+				}
+			}
+			now := time.Now()
+			progMu.Lock()
+			changed := p.Phase != lastPhase || p.Phase == scanner.PhaseDone ||
+				(p.Percent != lastPct && now.Sub(lastUpdate) >= 200*time.Millisecond)
+			if changed {
+				lastPhase = p.Phase
+				lastPct = p.Percent
+				lastUpdate = now
+			}
+			progMu.Unlock()
+			if !changed || n.isTaskPaused(task.TaskID) {
+				return
+			}
+			detail := fmt.Sprintf("%s · %d / %d", p.Phase, p.Done, p.Total)
+			_ = n.store.UpdateTask(context.Background(), task.TaskID, "running", detail, p.Percent, "")
+			n.notify()
+		},
+		OnRootGuard: func(root string, h safefs.RootHealth, expected, missing int) {
+			if n.peersync == nil {
+				return
+			}
+			rootHash := h.RootHash
+			if rootHash == "" {
+				rootHash = hashRootPath(root)
+			}
+			gctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if prev, found, gerr := n.store.GetSyncLibraryGuard(gctx, libraryID); gerr == nil && found &&
+				prev.Paused && prev.Reason == h.Reason && prev.DetailCode == h.DetailCode && prev.ObservedMissing == missing {
+				return
+			}
+			_, _ = n.peersync.TripLibraryGuard(gctx, libraryID, h.Reason, h.DetailCode, "", rootHash, expected, missing)
+		},
+	})
+	if err != nil {
+		status := "failed"
+		if errors.Is(err, context.Canceled) || errors.Is(taskCtx.Err(), context.Canceled) {
+			status = "cancelled"
+		}
+		if task.TaskID != "" {
+			_ = n.store.UpdateTask(context.Background(), task.TaskID, status, storage.RedactLog(err.Error()), -1, err.Error())
+		}
+		n.notify()
+		return rep, err
+	}
+
+	status := "completed"
+	if rep.SkippedErrors > 0 || rep.GuardedRoots > 0 {
+		status = "needs_attention"
+	}
+	var logLines []string
+	for i, se := range rep.Errors {
+		if i >= 20 {
+			logLines = append(logLines, fmt.Sprintf("... and %d more errors", len(rep.Errors)-20))
+			break
+		}
+		if se.RelPath != "" {
+			logLines = append(logLines, filepath.Base(se.RelPath)+": "+se.Message)
+		} else {
+			logLines = append(logLines, se.Message)
+		}
+	}
+	detail := fmt.Sprintf("Scanned %d · Added %d · Updated %d", rep.ScannedFiles, rep.AddedWorks, rep.UpdatedWorks)
+	if rep.GuardedRoots > 0 {
+		detail += fmt.Sprintf(" · Guarded roots %d", rep.GuardedRoots)
+	}
+	if task.TaskID != "" {
+		_ = n.store.UpdateTask(context.Background(), task.TaskID, status, detail, 100, strings.Join(logLines, "\n"))
+	}
+	n.notify()
+	if rep.AddedWorks > 0 || rep.UpdatedWorks > 0 || rep.TombstonesEmitted > 0 {
+		n.notifyPeersIfReady(ctx, libraryID, "files")
+	}
+	if rep.AddedWorks > 0 && lib.AutoFetch {
+		n.triggerAutoFetch(libraryID, true)
+	}
+	if (rep.AddedWorks > 0 || rep.UpdatedWorks > 0) && lib.SidecarsInLibrary() && !lib.OrganizeConfirmChanges {
+		n.triggerAutoOrganize(libraryID, false)
+	}
+	return rep, nil
+}
+
+// ScanAllLibraries incrementally scans every registered user library in order,
+// skipping the managed offline cache library. Each library runs under its own
+// scan mutex and Task Center job.
+// Returns: aggregated ScanReport or an error.
+func (n *Node) ScanAllLibraries(ctx context.Context) (scanner.ScanReport, error) {
+	libs, err := n.store.ListLibraries(ctx)
+	if err != nil {
+		return scanner.ScanReport{}, err
+	}
+	var total scanner.ScanReport
+	for _, lib := range libs {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		if n.isOfflineCacheLibrary(lib) {
+			continue
+		}
+		rep, err := n.ScanLibrary(ctx, lib.LibraryID)
+		if err != nil {
+			return total, err
+		}
+		total.Add(rep)
+	}
+	return total, nil
+}
+
+// SearchWorks queries local works in media.db using full-text search and entity
+// facets (studio, performer, series, tag), then hydrates the matching page with
+// catalog availability and user state.
+func (n *Node) SearchWorks(ctx context.Context, f storage.WorkFilter) (CatalogSummaryPage, error) {
+	page := f.Page
+	if page < 1 {
+		page = 1
+	}
+	size := f.PageSize
+	if size <= 0 || size > 100 {
+		size = 48
+	}
+	ids, total, err := n.store.QueryWorksFiltered(ctx, f)
+	if err != nil {
+		return CatalogSummaryPage{}, err
+	}
+	roots, _ := n.loadLibraryRootMap(ctx)
+	out, err := n.hydrateLocalWorkSummaries(ctx, ids, roots)
+	if err != nil {
+		return CatalogSummaryPage{}, err
+	}
+	return CatalogSummaryPage{
+		Items: out,
+		Total: total,
+		Page:  page,
+		Size:  size,
+	}, nil
+}
+
+// MergeWorks merges sourceIDs into targetID (preserving all files, metadata,
+// locks, external identities, and user data without deleting files on disk),
+// consolidates compatible multi-part editions, and notifies subscribers.
+// Inputs: ctx, targetID (surviving work), and sourceIDs to fold into it.
+// Returns: the surviving canonical MediaID and any error.
+func (n *Node) MergeWorks(ctx context.Context, targetID identity.MediaID, sourceIDs []identity.MediaID) (identity.MediaID, error) {
+	finalID, err := n.store.MergeWorks(ctx, targetID, sourceIDs)
+	if err != nil {
+		return finalID, err
+	}
+	_, _ = n.store.ReconcileCatalog(ctx)
+	n.notify()
+	return finalID, nil
+}
+
+func maxPartCount(eds []identity.Edition, files []identity.MediaFile) int {
+	best := 0
+	for _, ed := range eds {
+		if ed.PartCount > best {
+			best = ed.PartCount
+		}
+	}
+	distinct := map[int]bool{}
+	for _, f := range files {
+		if f.PartNumber > 0 {
+			distinct[f.PartNumber] = true
+			if f.PartNumber > best {
+				best = f.PartNumber
+			}
+		}
+	}
+	if len(distinct) > best {
+		best = len(distinct)
+	}
+	if best <= 1 {
+		return 0
+	}
+	return best
+}
+
+// EditWorkMetadata applies user-authored metadata edits to mediaID, optionally
+// locking each edited field so Fetch and imports never overwrite it.
+// Inputs: ctx, mediaID, and EditWorkInput.
+// Returns: updated WorkDetail or an error.
+func (n *Node) EditWorkMetadata(ctx context.Context, mediaID identity.MediaID, in EditWorkInput) (WorkDetail, error) {
+	existing, err := n.store.GetWork(ctx, mediaID)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	if in.ClearCode {
+		if existing.Code != "" || existing.Namespace != identity.NamespaceLocal {
+			newMID, rerr := n.store.ReassignWorkIdentity(ctx, mediaID, identity.NamespaceLocal, "", in.LockEdited)
+			if rerr != nil {
+				return WorkDetail{}, rerr
+			}
+			mediaID = newMID
+			existing, err = n.store.GetWork(ctx, mediaID)
+			if err != nil {
+				return WorkDetail{}, err
+			}
+		} else if in.LockEdited {
+			if lerr := n.store.SetFieldLock(ctx, mediaID, "code", true); lerr != nil {
+				return WorkDetail{}, lerr
+			}
+		}
+	} else if rawCode := strings.TrimSpace(in.Code); rawCode != "" {
+		if utf8.RuneCountInString(rawCode) > 64 {
+			return WorkDetail{}, ErrInvalidCode
+		}
+		for _, r := range rawCode {
+			if unicode.IsControl(r) {
+				return WorkDetail{}, ErrInvalidCode
+			}
+		}
+		parsed := identity.ParseCode(rawCode)
+		targetNS, targetCode := identity.NamespaceStandard, strings.ToUpper(rawCode)
+		if parsed.Matched && parsed.Namespace != identity.NamespaceLocal && parsed.Code != "" {
+			targetNS, targetCode = parsed.Namespace, parsed.Code
+		}
+		if targetNS != existing.Namespace || targetCode != existing.Code {
+			newMID, rerr := n.store.ReassignWorkIdentity(ctx, mediaID, targetNS, targetCode, in.LockEdited)
+			if rerr != nil {
+				return WorkDetail{}, rerr
+			}
+			mediaID = newMID
+			existing, err = n.store.GetWork(ctx, mediaID)
+			if err != nil {
+				return WorkDetail{}, err
+			}
+		} else if in.LockEdited {
+			if lerr := n.store.SetFieldLock(ctx, mediaID, "code", true); lerr != nil {
+				return WorkDetail{}, lerr
+			}
+		}
+	}
+	_, err = n.store.UpsertWork(ctx, storage.WorkMetadataUpdate{
+		MediaID:         mediaID,
+		Namespace:       existing.Namespace,
+		Code:            existing.Code,
+		Title:           strings.TrimSpace(in.Title),
+		TranslatedTitle: strings.TrimSpace(in.TranslatedTitle),
+		StudioName:      strings.TrimSpace(in.StudioName),
+		SeriesName:      strings.TrimSpace(in.SeriesName),
+		ReleaseDate:     strings.TrimSpace(in.ReleaseDate),
+		Synopsis:        strings.TrimSpace(in.Synopsis),
+		Performers:      in.Performers,
+		ReplacePerfs:    in.ReplacePerfs,
+		Tags:            in.Tags,
+		ReplaceTags:     in.ReplaceTags,
+		Source:          storage.SourceUser,
+	})
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	if in.LockEdited {
+		lockField := func(field, val string) error {
+			if strings.TrimSpace(val) != "" {
+				return n.store.SetFieldLock(ctx, mediaID, field, true)
+			}
+			return nil
+		}
+		for _, pair := range [][2]string{
+			{"title", in.Title},
+			{"translated_title", in.TranslatedTitle},
+			{"studio", in.StudioName},
+			{"series", in.SeriesName},
+			{"release_date", in.ReleaseDate},
+			{"synopsis", in.Synopsis},
+		} {
+			if err := lockField(pair[0], pair[1]); err != nil {
+				return WorkDetail{}, err
+			}
+		}
+		if in.ReplacePerfs || len(in.Performers) > 0 {
+			if err := n.store.SetFieldLock(ctx, mediaID, "performers", true); err != nil {
+				return WorkDetail{}, err
+			}
+		}
+		if in.ReplaceTags || len(in.Tags) > 0 {
+			if err := n.store.SetFieldLock(ctx, mediaID, "tags", true); err != nil {
+				return WorkDetail{}, err
+			}
+		}
+	}
+	// Publish updated MetadataRevision to catalog.db so paired peers refresh cached summaries.
+	_ = n.store.PublishWorkCatalogRevision(ctx, mediaID)
+	_, _ = n.SyncWorkSidecars(ctx, mediaID)
+	n.notifyPeersForMedia(ctx, mediaID, "metadata")
+	n.triggerAutoOrganizeForMedia(ctx, mediaID)
+	detail, err := n.GetWorkDetail(ctx, mediaID)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	n.notify()
+	return detail, nil
+}
+
+// ExportWorkNFO writes a Kodi/host-configured sidecar .nfo next to
+// the work's primary available local media file.
+// Inputs: ctx, mediaID, and overwrite (false by default so existing NFOs are
+// never silently clobbered).
+// Returns: written NFO path or an error (wrapping os.ErrExist when present and
+// overwrite is false).
+func (n *Node) ExportWorkNFO(ctx context.Context, mediaID identity.MediaID, overwrite bool) (string, error) {
+	detail, err := n.GetWorkDetail(ctx, mediaID)
+	if err != nil {
+		return "", err
+	}
+	var primary *identity.MediaFile
+	for i := range detail.Files {
+		if detail.Files[i].Available {
+			primary = &detail.Files[i]
+			break
+		}
+	}
+	if primary == nil {
+		return "", errors.New("core: no available local file for NFO export")
+	}
+	videoAbs, _, err := n.ResolveLocalStreamFile(ctx, primary.FileID)
+	if err != nil {
+		return "", err
+	}
+	ext := filepath.Ext(videoAbs)
+	nfoPath := strings.TrimSuffix(videoAbs, ext) + ".nfo"
+
+	meta := buildWorkNFO(detail, *primary)
+	if err := nfo.WriteFileAtomic(nfoPath, meta, overwrite); err != nil {
+		return "", err
+	}
+	if n.watcher != nil {
+		n.watcher.RecordKnown(nfoPath)
+	}
+	return nfoPath, nil
+}
+
+// ExportLibraryNFOs writes sidecar .nfo files for every work in libraryID (or
+// all local works if libraryID is empty). Existing .nfo files are skipped
+// unless overwrite is true.
+// Returns: exported count, skipped count, failed count, and any listing error.
+func (n *Node) ExportLibraryNFOs(ctx context.Context, libraryID identity.LibraryID, overwrite bool) (exported, skipped, failed int, err error) {
+	ids, err := n.store.ListLibraryMediaIDs(ctx, libraryID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for _, mid := range ids {
+		if ctx.Err() != nil {
+			return exported, skipped, failed, ctx.Err()
+		}
+		if _, werr := n.ExportWorkNFO(ctx, mid, overwrite); werr != nil {
+			if errors.Is(werr, os.ErrExist) {
+				skipped++
+			} else {
+				failed++
+			}
+			continue
+		}
+		exported++
+	}
+	return exported, skipped, failed, nil
+}
+
+// ListEntities returns paginated entities of kind (performer, studio, series,
+// tag) for the Explore view.
+func (n *Node) ListEntities(ctx context.Context, kind, query string, limit, offset int) ([]storage.EntityItem, int, error) {
+	return n.store.ListEntities(ctx, kind, query, limit, offset)
+}
+
+// MergeEntities merges sourceID into targetID for kind, preserving the merged
+// name as an alias, re-indexing affected works, and publishing updated catalog
+// revisions so paired peers refresh cached metadata.
+func (n *Node) MergeEntities(ctx context.Context, kind, targetID, sourceID string) error {
+	var f storage.WorkFilter
+	f.PageSize = 100
+	switch kind {
+	case "studio":
+		f.StudioID = sourceID
+	case "performer":
+		f.PerformerID = sourceID
+	case "series":
+		f.SeriesID = sourceID
+	case "tag":
+		f.TagID = sourceID
+	}
+	var affected []identity.MediaID
+	if f.StudioID != "" || f.PerformerID != "" || f.SeriesID != "" || f.TagID != "" {
+		for page := 1; ; page++ {
+			f.Page = page
+			ids, total, err := n.store.QueryWorksFiltered(ctx, f)
+			if err != nil || len(ids) == 0 {
+				break
+			}
+			affected = append(affected, ids...)
+			if len(affected) >= total {
+				break
+			}
+		}
+	}
+	if err := n.store.MergeEntities(ctx, kind, targetID, sourceID); err != nil {
+		return err
+	}
+	for _, mid := range affected {
+		_ = n.store.PublishWorkCatalogRevision(ctx, mid)
+	}
+	n.notify()
+	return nil
+}
+
+// CoverAssetPath resolves a cached cover asset filename first inside the
+// node's assets/ directory and, if absent (for example after migration into a
+// formally-organized library), falls back to the root-bounded companion cover
+// next to the referencing work's video file.
+// Inputs: asset filename name.
+// Returns: safe absolute file path or ErrAccessDenied / os.ErrNotExist.
+func (n *Node) CoverAssetPath(name string) (string, error) {
+	p, err := n.store.ResolveAssetPath(context.Background(), name)
+	if err != nil {
+		if errors.Is(err, storage.ErrInvalidAssetName) {
+			return "", fmt.Errorf("%w: invalid asset name", ErrAccessDenied)
+		}
+		return "", err
+	}
+	return p, nil
+}

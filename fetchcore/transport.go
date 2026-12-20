@@ -1,0 +1,418 @@
+package fetchcore
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+
+	"errors"
+	"fmt"
+
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+)
+
+// NewSafeHTTPClient returns an HTTP client configured for compliant metadata
+// requests: bounded timeout, at most 3 redirects, and an honest User-Agent.
+func NewSafeHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("fetch: too many redirects")
+			}
+			return nil
+		},
+	}
+}
+
+// HostRateLimiter enforces a minimum interval between outbound requests to the
+// same host without global contention.
+type HostRateLimiter struct {
+	mu       sync.Mutex
+	minGap   time.Duration
+	lastSeen map[string]time.Time
+}
+
+// NewHostRateLimiter returns a limiter spacing requests per host by minGap.
+func NewHostRateLimiter(minGap time.Duration) *HostRateLimiter {
+	if minGap <= 0 {
+		minGap = 500 * time.Millisecond
+	}
+	return &HostRateLimiter{minGap: minGap, lastSeen: map[string]time.Time{}}
+}
+
+// SetMinGap updates the minimum per-host interval applied to subsequent requests.
+// Inputs: d, minimum interval (> 0; non-positive values keep the existing gap).
+func (l *HostRateLimiter) SetMinGap(d time.Duration) {
+	if l == nil || d <= 0 {
+		return
+	}
+	l.mu.Lock()
+	l.minGap = d
+	l.mu.Unlock()
+}
+
+// MinGap returns the current minimum per-host request interval.
+func (l *HostRateLimiter) MinGap() time.Duration {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.minGap
+}
+
+// ChallengeError wraps ErrAccessBlocked with the blocked site identifier,
+// target URL, HTTP status, and whether the response presented an interactive
+// human-verification or CAPTCHA challenge that the user may choose to complete
+// in their own browser.
+type ChallengeError struct {
+	SiteID      string
+	URL         string
+	Status      int
+	IsChallenge bool
+}
+
+func (e *ChallengeError) Error() string {
+	if e == nil {
+		return ErrAccessBlocked.Error()
+	}
+	if e.IsChallenge {
+		return ErrAccessBlocked.Error() + " (challenge)"
+	}
+	return ErrAccessBlocked.Error()
+}
+
+func (e *ChallengeError) Unwrap() error { return ErrAccessBlocked }
+
+// Wait blocks until host may be contacted again or ctx is cancelled.
+func (l *HostRateLimiter) Wait(ctx context.Context, host string) error {
+	if l == nil || host == "" {
+		return nil
+	}
+	l.mu.Lock()
+	now := time.Now()
+	wait := time.Duration(0)
+	if prev, ok := l.lastSeen[host]; ok {
+		if gap := l.minGap - now.Sub(prev); gap > 0 {
+			wait = gap
+		}
+	}
+	l.lastSeen[host] = now.Add(wait)
+	l.mu.Unlock()
+	if wait <= 0 {
+		return nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+const (
+	defaultMetadataMaxBytes = 2 << 20
+)
+
+func DoMetadataGET(ctx context.Context, cli *http.Client, lim *HostRateLimiter, rawURL string, headers map[string]string) ([]byte, error) {
+	return DoMetadataGETWithLimit(ctx, cli, lim, rawURL, headers, defaultMetadataMaxBytes)
+}
+
+// DoMetadataGETWithLimit fetches rawURL over HTTP(S) with per-host rate limiting,
+// honest error classification, and an upper cap of maxBytes on the response body.
+// Inputs: ctx, optional cli and lim, rawURL, optional headers, and maxBytes (>0).
+// Returns: response bytes (up to maxBytes) or a classified fetch error.
+func DoMetadataGETWithLimit(ctx context.Context, cli *http.Client, lim *HostRateLimiter, rawURL string, headers map[string]string, maxBytes int64) ([]byte, error) {
+	if cli == nil {
+		cli = NewSafeHTTPClient(10 * time.Second)
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMetadataMaxBytes
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, ErrNotFound
+	}
+	if err := lim.Wait(ctx, strings.ToLower(u.Host)); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", domain.Current().RegistryName+"/"+domain.Current().Version)
+	req.Header.Set("Accept", "application/json, text/html;q=0.9")
+	for k, v := range headers {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return nil, ErrUnauthorized
+	case http.StatusForbidden:
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		isChal := strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") || IsChallengePage(string(peek))
+		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: isChal}
+	case http.StatusUnavailableForLegalReasons:
+		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: false}
+	case http.StatusNotFound:
+		return nil, ErrNotFound
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return nil, ErrRateLimited
+	}
+	if strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") {
+		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: true}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("fetch: http %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+}
+
+func IsChallengePage(body string) bool {
+	low := strings.ToLower(body)
+	return strings.Contains(low, "cf-browser-verification") ||
+		strings.Contains(low, "challenge-platform") ||
+		strings.Contains(low, "just a moment...") ||
+		strings.Contains(low, "attention required! | cloudflare") ||
+		strings.Contains(low, "checking your browser") ||
+		strings.Contains(low, "verify you are human") ||
+		strings.Contains(low, "please verify you are a human") ||
+		strings.Contains(low, "cf-turnstile") ||
+		strings.Contains(low, "captcha-delivery") ||
+		strings.Contains(low, "g-recaptcha") ||
+		strings.Contains(low, "h-captcha") ||
+		strings.Contains(low, "turnstile")
+}
+
+// ChainProvider queries ordered sub-providers and returns the first valid
+// Candidate without bypassing access controls or CAPTCHAs.
+type ChainProvider struct {
+	ProviderID string
+	Ver        string
+	Namespaces map[string]bool
+	Members    []Provider
+	OnMember   func(memberID string, latencyMs int, err error)
+	ShouldSkip func(memberID string) bool
+}
+
+func (c *ChainProvider) ID() string      { return c.ProviderID }
+func (c *ChainProvider) Version() string { return c.Ver }
+func (c *ChainProvider) SupportsNamespace(ns string) bool {
+	if len(c.Namespaces) == 0 {
+		return true
+	}
+	return c.Namespaces[catalog().Normalize(ns)]
+}
+
+func (c *ChainProvider) Lookup(ctx context.Context, q LookupQuery) (Candidate, error) {
+	if !c.SupportsNamespace(q.Namespace) {
+		return Candidate{}, ErrNamespaceSkip
+	}
+	var (
+		matchedAny     bool
+		sawNotFound    bool
+		missingCreds   int
+		firstBlocked   error
+		firstRateLimit error
+		firstUnauth    error
+		firstOther     error
+	)
+	for _, m := range c.Members {
+		if ctx.Err() != nil {
+			return Candidate{}, ctx.Err()
+		}
+		if !m.SupportsNamespace(q.Namespace) {
+			continue
+		}
+		if c.ShouldSkip != nil && c.ShouldSkip(m.ID()) {
+			continue
+		}
+		matchedAny = true
+		start := time.Now()
+		cand, err := m.Lookup(ctx, q)
+		latMs := int(time.Since(start).Milliseconds())
+		if err != nil {
+			var ce *ChallengeError
+			if errors.As(err, &ce) && ce.SiteID == "" {
+				cp := *ce
+				cp.SiteID = m.ID()
+				err = &cp
+			}
+		}
+		if c.OnMember != nil {
+			c.OnMember(m.ID(), latMs, err)
+		}
+		if err == nil {
+			cand.ProviderID = c.ProviderID
+			return cand, nil
+		}
+		if ctx.Err() != nil {
+			return Candidate{}, ctx.Err()
+		}
+		switch {
+		case errors.Is(err, ErrNamespaceSkip):
+			continue
+		case errors.Is(err, ErrNotFound):
+			sawNotFound = true
+		case errors.Is(err, ErrMissingCredential):
+			missingCreds++
+		case errors.Is(err, ErrUnauthorized):
+			if firstUnauth == nil {
+				firstUnauth = err
+			}
+		case errors.Is(err, ErrRateLimited):
+			if firstRateLimit == nil {
+				firstRateLimit = err
+			}
+		case errors.Is(err, ErrAccessBlocked):
+			if firstBlocked == nil {
+				firstBlocked = err
+			}
+		default:
+			if firstOther == nil {
+				firstOther = err
+			}
+		}
+	}
+	if !matchedAny {
+		return Candidate{}, ErrNamespaceSkip
+	}
+	// If at least one member answered cleanly with ErrNotFound, do not let an
+	// unrelated geo-blocked/unconfigured sibling poison the whole group.
+	if sawNotFound {
+		return Candidate{}, ErrNotFound
+	}
+	if firstUnauth != nil {
+		return Candidate{}, firstUnauth
+	}
+	if firstRateLimit != nil {
+		return Candidate{}, firstRateLimit
+	}
+	if firstBlocked != nil {
+		return Candidate{}, firstBlocked
+	}
+	if firstOther != nil {
+		return Candidate{}, firstOther
+	}
+	if missingCreds > 0 {
+		return Candidate{}, ErrMissingCredential
+	}
+	return Candidate{}, ErrNotFound
+}
+
+// DownloadImageAsset downloads an http/https image (max 10 MiB, verified by
+// http.DetectContentType) into assetsDir under a deterministic SHA-256-based
+// filename (<prefix>-<hash16>.<ext>) without overwriting distinct existing files.
+// Returns the safe basename (no directory separators) or an error.
+func DownloadImageAsset(ctx context.Context, cli *http.Client, lim *HostRateLimiter, assetsDir, rawURL, prefix string) (string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" || assetsDir == "" {
+		return "", errors.New("fetch: empty image URL or assets dir")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("fetch: unsupported image URL scheme")
+	}
+	if cli == nil {
+		cli = NewSafeHTTPClient(10 * time.Second)
+	}
+	if lim != nil {
+		if err := lim.Wait(ctx, strings.ToLower(u.Host)); err != nil {
+			return "", err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", domain.Current().RegistryName+"/"+domain.Current().Version)
+	req.Header.Set("Accept", "image/webp,image/png,image/jpeg,image/*;q=0.8")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("fetch: image http %d", resp.StatusCode)
+	}
+	const maxImageBytes = 10 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) == 0 || len(data) > maxImageBytes {
+		return "", errors.New("fetch: image empty or exceeds 10 MiB limit")
+	}
+	ct := http.DetectContentType(data)
+	var ext string
+	switch ct {
+	case "image/jpeg":
+		ext = ".jpg"
+	case "image/png":
+		ext = ".png"
+	case "image/webp":
+		ext = ".webp"
+	case "image/gif":
+		ext = ".gif"
+	default:
+		return "", fmt.Errorf("fetch: rejected non-image content type %s", ct)
+	}
+	sum := sha256.Sum256(data)
+	cleanPrefix := strings.TrimSpace(prefix)
+	if cleanPrefix == "" {
+		cleanPrefix = "cover"
+	}
+	name := cleanPrefix + "-" + hex.EncodeToString(sum[:8]) + ext
+	if err := os.MkdirAll(assetsDir, 0o700); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(assetsDir, name)
+	if st, err := os.Stat(dst); err == nil && !st.IsDir() {
+		return name, nil
+	}
+	tmp, err := os.CreateTemp(assetsDir, ".momo-img-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		if st, serr := os.Stat(dst); serr == nil && !st.IsDir() {
+			return name, nil
+		}
+		return "", err
+	}
+	return name, nil
+}

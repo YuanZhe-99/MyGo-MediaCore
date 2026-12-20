@@ -1,0 +1,152 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
+)
+
+func TestLoadOrCreateDefaultsAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if !identity.ValidID(string(cfg.NodeID)) {
+		t.Fatalf("invalid generated NodeID %q", cfg.NodeID)
+	}
+	if cfg.RemoteAccessEnabled {
+		t.Fatal("RemoteAccessEnabled must default to false")
+	}
+	if cfg.ListenAddr != "127.0.0.1:0" {
+		t.Fatalf("ListenAddr = %q, want 127.0.0.1:0", cfg.ListenAddr)
+	}
+
+	cfg.PrivacyBlur = true
+	if err := Save(dir, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if reloaded.NodeID != cfg.NodeID || !reloaded.PrivacyBlur {
+		t.Fatalf("reloaded config mismatch: %+v vs %+v", reloaded, cfg)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "node.json")); err != nil {
+		t.Fatalf("node.json missing: %v", err)
+	}
+	if cfg.AV1MinFreeGB != DefaultAV1MinFreeGB || cfg.EffectiveAV1MinFreeGB() != 2 {
+		t.Fatalf("default AV1MinFreeGB = %d (eff %d), want 2", cfg.AV1MinFreeGB, cfg.EffectiveAV1MinFreeGB())
+	}
+	if cfg.EffectiveSyncDeleteRecoveryDays() != 14 {
+		t.Fatalf("default EffectiveSyncDeleteRecoveryDays = %d, want 14", cfg.EffectiveSyncDeleteRecoveryDays())
+	}
+	if !cfg.EffectiveSyncPauseWhilePlaying() {
+		t.Fatal("default EffectiveSyncPauseWhilePlaying must be true")
+	}
+	if cfg.EffectiveSyncRateLimitBps() != 0 || cfg.EffectiveAV1MaxThreads() != 0 {
+		t.Fatalf("unexpected non-zero defaults: rate=%d threads=%d", cfg.EffectiveSyncRateLimitBps(), cfg.EffectiveAV1MaxThreads())
+	}
+}
+
+func TestNormalizeSyncDeleteRecoveryDays(t *testing.T) {
+	cases := []struct {
+		in   int
+		want int
+	}{
+		{-5, 0},
+		{0, 0},
+		{1, 7},
+		{6, 7},
+		{7, 7},
+		{8, 14},
+		{14, 14},
+		{15, 30},
+		{30, 30},
+		{90, 30},
+	}
+	for _, tc := range cases {
+		if got := NormalizeSyncDeleteRecoveryDays(tc.in); got != tc.want {
+			t.Errorf("NormalizeSyncDeleteRecoveryDays(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDeviceLocalAV1AndSyncFieldsPersistence(t *testing.T) {
+	dir := t.TempDir()
+	// Legacy node.json without any of the new fields must load with safe defaults.
+	id := identity.NewNodeID()
+	legacy := `{"nodeId":"` + string(id) + `","displayName":"Legacy"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "node.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreate legacy: %v", err)
+	}
+	if cfg.EffectiveAV1MinFreeGB() != 2 || cfg.EffectiveSyncDeleteRecoveryDays() != 14 || !cfg.EffectiveSyncPauseWhilePlaying() {
+		t.Fatalf("legacy defaults wrong: %+v", cfg)
+	}
+	if cfg.SyncDeleteRecoveryDays != nil || cfg.SyncPauseWhilePlaying != nil {
+		t.Fatalf("expected nil pointers for unset legacy sync fields, got %+v", cfg)
+	}
+
+	// Explicit zero/false pointer overrides and AV1 knobs must survive round-trip.
+	zeroDays := 0
+	pauseFalse := false
+	cfg.AV1MaxThreads = 4
+	cfg.AV1OnlyOnAC = true
+	cfg.AV1OnlyWhenIdle = true
+	cfg.AV1MinFreeGB = 10
+	cfg.AV1DeviceMigrated = true
+	cfg.SyncDeleteRecoveryDays = &zeroDays
+	cfg.SyncPauseWhilePlaying = &pauseFalse
+	cfg.SyncRateLimitBps = 25 << 20
+	if err := Save(dir, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got.AV1MaxThreads != 4 || !got.AV1OnlyOnAC || !got.AV1OnlyWhenIdle || got.AV1MinFreeGB != 10 || !got.AV1DeviceMigrated {
+		t.Fatalf("AV1 fields mismatch: %+v", got)
+	}
+	if got.SyncDeleteRecoveryDays == nil || *got.SyncDeleteRecoveryDays != 0 || got.EffectiveSyncDeleteRecoveryDays() != 0 {
+		t.Fatalf("explicit 0 recovery days lost: %+v", got.SyncDeleteRecoveryDays)
+	}
+	if got.SyncPauseWhilePlaying == nil || *got.SyncPauseWhilePlaying || got.EffectiveSyncPauseWhilePlaying() {
+		t.Fatalf("explicit false pause-while-playing lost: %+v", got.SyncPauseWhilePlaying)
+	}
+	if got.SyncRateLimitBps != 25<<20 || got.EffectiveSyncRateLimitBps() != 25<<20 {
+		t.Fatalf("SyncRateLimitBps = %d, want %d", got.SyncRateLimitBps, 25<<20)
+	}
+
+	// Negative / out-of-set values clamp safely on save and reload.
+	oddDays := 10
+	cfg.AV1MaxThreads = -3
+	cfg.SyncRateLimitBps = -100
+	cfg.SyncDeleteRecoveryDays = &oddDays
+	if err := Save(dir, cfg); err != nil {
+		t.Fatalf("Save odd: %v", err)
+	}
+	clamped, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("reload odd: %v", err)
+	}
+	if clamped.AV1MaxThreads != 0 || clamped.SyncRateLimitBps != 0 || clamped.EffectiveSyncDeleteRecoveryDays() != 14 {
+		t.Fatalf("expected clamped values, got %+v", clamped)
+	}
+	if oddDays != 10 {
+		t.Fatalf("Save mutated caller pointer target: got %d", oddDays)
+	}
+
+	// Zero-value NodeConfig getters return safe defaults.
+	var zero NodeConfig
+	if zero.EffectiveAV1MinFreeGB() != 2 || zero.EffectiveSyncDeleteRecoveryDays() != 14 || !zero.EffectiveSyncPauseWhilePlaying() {
+		t.Fatalf("zero-value getters wrong: %+v", zero)
+	}
+}

@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <application>
+        <service android:name=".DownloadForegroundService" android:foregroundServiceType="dataSync" android:exported="false" />
+        <activity android:name=".ArchiveTreeActivity" android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
+</manifest>

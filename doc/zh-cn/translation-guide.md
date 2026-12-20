@@ -1,0 +1,16 @@
+# 翻译指南
+
+宿主提供本地化文案。使用 `go tool mygo i18n check -generated` 检查应用全部四种语言目录。
+
+| 英文 | 中文 |
+|---|---|
+| Host | 宿主 |
+| Grant | 授权 |
+| Media unit | 媒体单元 |
+| Scoped snapshot | 定向快照 |
+| Resume point | 续播位置 |
+| Field lock | 字段锁 |
+| Download grant | 下载授权 |
+| Outbox | 待发队列 |
+| Seeding | 做种 |
+| Archive folder | 归档文件夹 |

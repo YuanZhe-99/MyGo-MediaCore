@@ -1,0 +1,180 @@
+package peer
+
+import (
+	"context"
+	"fmt"
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
+	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
+)
+
+// NormalizeTranscodeProfile clamps a requested live transcode height and picks
+// a matching default video/audio bitrate (distinct for 480p, 720p, and 1080p+).
+func NormalizeTranscodeProfile(maxHeight, maxBitrateKbps int) (height, videoKbps, audioKbps int) {
+	height = maxHeight
+	if height <= 0 {
+		height = 720
+	}
+	if height < 240 {
+		height = 240
+	}
+	if height > 2160 {
+		height = 2160
+	}
+	videoKbps = maxBitrateKbps
+	switch {
+	case height <= 480:
+		if videoKbps <= 0 {
+			videoKbps = 1200
+		}
+		audioKbps = 96
+	case height <= 720:
+		if videoKbps <= 0 {
+			videoKbps = 2800
+		}
+		audioKbps = 128
+	default:
+		if videoKbps <= 0 {
+			videoKbps = 6000
+		}
+		audioKbps = 160
+	}
+	return height, videoKbps, audioKbps
+}
+
+// BuildFFmpegLiveArgs returns the FFmpeg CLI arguments for streaming inputPath
+// as a temporary fragmented MP4 pipe without ever modifying inputPath.
+func BuildFFmpegLiveArgs(inputPath, mode string, maxHeight, maxBitrateKbps int) []string {
+	if mode == resolver.ModeDirectStream {
+		return []string{
+			"-hide_banner", "-loglevel", "error",
+			"-i", inputPath,
+			"-map", "0:v:0", "-map", "0:a?", "-sn",
+			"-c", "copy",
+			"-f", "mp4", "-movflags", "frag_keyframe+empty_moov",
+			"pipe:1",
+		}
+	}
+	h, vbps, abps := NormalizeTranscodeProfile(maxHeight, maxBitrateKbps)
+	return []string{
+		"-hide_banner", "-loglevel", "error",
+		"-i", inputPath,
+		"-map", "0:v:0", "-map", "0:a:0?", "-sn",
+		"-vf", fmt.Sprintf("scale=-2:min(ih\\,%d)", h),
+		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+		"-maxrate", fmt.Sprintf("%dk", vbps),
+		"-bufsize", fmt.Sprintf("%dk", vbps*2),
+		"-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", abps),
+		"-f", "mp4", "-movflags", "frag_keyframe+empty_moov",
+		"pipe:1",
+	}
+}
+
+// RegisterStreamRoute mounts GET /peer/v1/files/{fileID}/stream on s, strictly
+// requiring mTLS 1.3 authentication and per-library can_play = 1 authorization.
+// Inputs: resolveFileFn maps a validated FileID to a root-bounded local path
+// and content type (never accepting paths from remote peers).
+func (s *Server) RegisterStreamRoute(resolveFileFn func(context.Context, identity.FileID) (string, string, error)) {
+	s.HandleAuthenticated("GET /peer/v1/files/{fileID}/stream", s.handlePeerFileStream(resolveFileFn))
+}
+
+func (s *Server) handlePeerFileStream(resolveFileFn func(context.Context, identity.FileID) (string, string, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := CallerFromContext(r.Context())
+		if !ok || resolveFileFn == nil {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		fid := identity.FileID(r.PathValue("fileID"))
+		if !identity.ValidID(string(fid)) {
+			http.Error(w, "invalid fileId", http.StatusBadRequest)
+			return
+		}
+		mf, err := s.store.GetMediaFile(r.Context(), fid)
+		if err != nil {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return
+		}
+		perm, err := s.store.GetPeerLibraryPermission(r.Context(), caller.NodeID, mf.LibraryID)
+		if err != nil || !perm.CanPlay {
+			http.Error(w, "play permission denied", http.StatusForbidden)
+			return
+		}
+
+		absPath, ct, err := resolveFileFn(r.Context(), fid)
+		if err != nil {
+			http.Error(w, "file unavailable", http.StatusForbidden)
+			return
+		}
+		mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+		if mode == resolver.ModeDirectStream || mode == resolver.ModeLiveTranscode {
+			height, _ := strconv.Atoi(r.URL.Query().Get("height"))
+			bitrate, _ := strconv.Atoi(r.URL.Query().Get("bitrate"))
+			ServeLiveStream(r.Context(), w, absPath, mode, height, bitrate)
+			return
+		}
+
+		f, err := os.Open(absPath)
+		if err != nil {
+			http.Error(w, "file unavailable", http.StatusNotFound)
+			return
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil || st.IsDir() {
+			http.Error(w, "file unavailable", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		if mf.ContentHash != "" {
+			w.Header().Set(domain.Header("SHA256"), mf.ContentHash)
+		}
+		if mf.Container != "" {
+			w.Header().Set(domain.Header("Container"), mf.Container)
+		}
+		http.ServeContent(w, r, filepath.Base(absPath), st.ModTime(), f)
+	}
+}
+
+// ServeLiveStream streams a previously authorized local file through the requested FFmpeg profile.
+// Side effects: starts a child process and waits for its exit on completion, disconnection or cancellation.
+func ServeLiveStream(ctx context.Context, w http.ResponseWriter, absPath, mode string, height, bitrate int) {
+	ffmpegPath, lookErr := exec.LookPath("ffmpeg")
+	if lookErr != nil {
+		http.Error(w, "ffmpeg not installed on source node for live transcoding", http.StatusServiceUnavailable)
+		return
+	}
+	args := BuildFFmpegLiveArgs(absPath, mode, height, bitrate)
+	child, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd := exec.CommandContext(child, ffmpegPath, args...)
+	stdout, pipeErr := cmd.StdoutPipe()
+	if pipeErr != nil {
+		http.Error(w, "failed to open transcode pipe", http.StatusInternalServerError)
+		return
+	}
+	if startErr := cmd.Start(); startErr != nil {
+		http.Error(w, "failed to start ffmpeg", http.StatusInternalServerError)
+		return
+	}
+	// Reap the child on write errors and on an aborted HTTP handler even when the
+	// request context remains live. A producer cannot finish writing an unread pipe.
+	defer func() { stop(); _ = stdout.Close(); _ = cmd.Wait() }()
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set(domain.Header("Delivery-Mode"), mode)
+	if mode == resolver.ModeLiveTranscode {
+		nh, _, _ := NormalizeTranscodeProfile(height, bitrate)
+		w.Header().Set(domain.Header("Transcode-Height"), strconv.Itoa(nh))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, stdout)
+}

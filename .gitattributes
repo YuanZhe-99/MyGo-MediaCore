@@ -1,0 +1,7 @@
+# LF everywhere, also in Windows working trees (gofmt expects it).
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.icns binary
+*.svg text eol=lf

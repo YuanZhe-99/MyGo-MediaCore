@@ -1,0 +1,9 @@
+# Version history
+
+## v0.1.0
+
+First public Go module. Checked Go 1.27.5 and MyGo v1.0.0-beta.14 on 2026-12-19. Shared controls use MyGo-UI v0.1.0. Hosts own naming, matching, metadata policy, translations and platform permissions.
+
+Media schema v17 preserves prior identifiers and adds opaque work metadata and media unit fields. Startup now verifies a three-database snapshot before migrating existing installations.
+
+Media schema v18 adds independent download grants, durable tasks, a protected outbox and file associations. Managed, external and direct transfers share the same controls. Peer delivery uses authenticated endpoints. See [downloads](downloads.md).
