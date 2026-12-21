@@ -935,12 +935,32 @@ func (c *SyncClient) PostSyncNotify(ctx context.Context, in any) error {
 	return c.DoJSON(ctx, http.MethodPost, "/peer/v1/sync/notify", in, nil, 1<<20)
 }
 
+// SyncProgressHint optionally informs the serving peer of the pulling batch's
+// aggregate file and byte progress so both sender and receiver interfaces can
+// report consistent transfer progress.
+// Notes: carries only non-negative counts and byte totals; never includes paths.
+type SyncProgressHint struct {
+	CompletedFiles int
+	TotalFiles     int
+	CompletedBytes int64
+	TotalBytes     int64
+}
+
 // DownloadSyncFileRange requests the inclusive byte range [start, end] of
 // GET /peer/v1/sync/files/{fileID}/download using a per-chunk 60s timeout
 // context (never bounded by a whole-request Client.Timeout).
 // Inputs: start >= 0 and end >= start.
 // Returns: SyncChunkResponse whose Body must be closed by the caller.
 func (c *SyncClient) DownloadSyncFileRange(ctx context.Context, fileID identity.FileID, start, end int64) (SyncChunkResponse, error) {
+	return c.DownloadSyncFileRangeWithHint(ctx, fileID, start, end, SyncProgressHint{})
+}
+
+// DownloadSyncFileRangeWithHint requests the inclusive byte range [start, end]
+// of GET /peer/v1/sync/files/{fileID}/download and attaches an optional
+// aggregate Sync-Progress header for sender-side progress visibility.
+// Inputs: fileID, inclusive byte bounds [start, end], and optional batch hint.
+// Returns: SyncChunkResponse whose Body must be closed by the caller.
+func (c *SyncClient) DownloadSyncFileRangeWithHint(ctx context.Context, fileID identity.FileID, start, end int64, hint SyncProgressHint) (SyncChunkResponse, error) {
 	if c.baseURL == "" || c.baseURL == "https://" {
 		return SyncChunkResponse{}, fmt.Errorf("peer: empty address")
 	}
@@ -953,6 +973,13 @@ func (c *SyncClient) DownloadSyncFileRange(ctx context.Context, fileID identity.
 	}
 	if start >= 0 && end >= start {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	}
+	if hint.TotalFiles > 0 || hint.TotalBytes > 0 {
+		cf := max(0, hint.CompletedFiles)
+		tf := max(cf, hint.TotalFiles)
+		cb := max(int64(0), hint.CompletedBytes)
+		tb := max(cb, hint.TotalBytes)
+		req.Header.Set(domain.Header("Sync-Progress"), fmt.Sprintf("%d/%d,%d/%d", cf, tf, cb, tb))
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

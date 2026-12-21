@@ -1082,7 +1082,34 @@ func (e *Engine) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(domain.Header("Sync-File-ID"), mf.SyncFileID)
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	http.ServeContent(w, r, filepath.Base(absPath), st.ModTime(), f)
+	rangeStart := parseSingleRangeStart(r.Header.Get("Range"))
+	hint, hasHint := parseSyncProgressHint(r.Header.Get(domain.Header("Sync-Progress")))
+	e.beginSendChunk(caller.NodeID, mf.LibraryID, mf.SyncFileID, filepath.Base(absPath), st.Size(), rangeStart, hint, hasHint)
+	defer e.endSendChunk(caller.NodeID, mf.LibraryID)
+	cw := &syncCountingWriter{
+		ResponseWriter: w,
+		onWrite: func(n int64) {
+			e.addSendBytes(caller.NodeID, mf.LibraryID, n)
+		},
+	}
+	http.ServeContent(cw, r, filepath.Base(absPath), st.ModTime(), f)
+}
+
+type syncCountingWriter struct {
+	http.ResponseWriter
+	onWrite func(int64)
+}
+
+func (w *syncCountingWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 && w.onWrite != nil {
+		w.onWrite(int64(n))
+	}
+	return n, err
+}
+
+func (w *syncCountingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (e *Engine) handleDownloadSidecar(w http.ResponseWriter, r *http.Request) {

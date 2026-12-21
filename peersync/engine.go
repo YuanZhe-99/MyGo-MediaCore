@@ -36,6 +36,7 @@ type Options struct {
 	OnWarning        func(guard storage.SyncLibraryGuard)
 	OnFileMutated    func(libraryID identity.LibraryID, absPath string, removed bool)
 	OnStateChanged   func()
+	OnProgress       func([]TransferProgress)
 	ChunkSize        int64
 	ClientFactory    func(localID peer.Identity, remote storage.PairedPeer) *peer.SyncClient
 	TargetOS         string
@@ -44,6 +45,11 @@ type Options struct {
 type syncPairKey struct {
 	peerID identity.NodeID
 	libID  identity.LibraryID
+}
+
+type activePair struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // Engine coordinates symmetric, pull-based library synchronization, safety
@@ -56,7 +62,13 @@ type Engine struct {
 	opts      Options
 
 	mu     sync.Mutex
-	active map[syncPairKey]context.CancelFunc
+	active map[syncPairKey]activePair
+
+	progressMu       sync.Mutex
+	transfers        map[transferKey]*liveTransfer
+	lastProgressEmit time.Time
+	sendExpireTimer  *time.Timer
+	closed           bool
 }
 
 // NewEngine constructs a peer sync Engine backed by opts.Store and opts.LocalID.
@@ -66,7 +78,8 @@ func NewEngine(opts Options) *Engine {
 		localID:   opts.LocalID,
 		localNode: opts.LocalID.NodeID,
 		opts:      opts,
-		active:    map[syncPairKey]context.CancelFunc{},
+		active:    map[syncPairKey]activePair{},
+		transfers: map[transferKey]*liveTransfer{},
 	}
 }
 
@@ -351,34 +364,49 @@ func (e *Engine) SetEncodeDiffPolicy(ctx context.Context, libraryID identity.Lib
 	return nil
 }
 
-// beginPair registers a cancellable child context for (peerID, libraryID).
-// Returns (childCtx, finish, true) or (nil, nil, false) if already running.
-func (e *Engine) beginPair(ctx context.Context, peerID identity.NodeID, libID identity.LibraryID) (context.Context, func(), bool) {
+// beginPair acquires exclusive execution for (peerID, libraryID), waiting for
+// any in-flight pass on the same pair to finish (or ctx cancellation) while
+// allowing unrelated (peer, library) pairs to run concurrently.
+func (e *Engine) beginPair(ctx context.Context, peerID identity.NodeID, libID identity.LibraryID) (context.Context, func(), error) {
 	key := syncPairKey{peerID: peerID, libID: libID}
-	e.mu.Lock()
-	if _, busy := e.active[key]; busy {
-		e.mu.Unlock()
-		return nil, nil, false
-	}
-	cctx, cancel := context.WithCancel(ctx)
-	e.active[key] = cancel
-	e.mu.Unlock()
-	return cctx, func() {
-		cancel()
+	for {
 		e.mu.Lock()
-		delete(e.active, key)
+		if cur, busy := e.active[key]; busy {
+			done := cur.done
+			e.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			e.mu.Unlock()
+			return nil, nil, err
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		e.active[key] = activePair{cancel: cancel, done: done}
 		e.mu.Unlock()
-	}, true
+		return cctx, func() {
+			cancel()
+			e.mu.Lock()
+			delete(e.active, key)
+			close(done)
+			e.mu.Unlock()
+		}, nil
+	}
 }
 
 // CancelPeerLibrary cancels any in-flight sync pass for (peerID, libraryID).
 func (e *Engine) CancelPeerLibrary(peerID identity.NodeID, libraryID identity.LibraryID) {
 	key := syncPairKey{peerID: peerID, libID: libraryID}
 	e.mu.Lock()
-	cancel := e.active[key]
+	cur, ok := e.active[key]
 	e.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if ok && cur.cancel != nil {
+		cur.cancel()
 	}
 }
 
@@ -386,9 +414,9 @@ func (e *Engine) CancelPeerLibrary(peerID identity.NodeID, libraryID identity.Li
 func (e *Engine) CancelLibrary(libraryID identity.LibraryID) {
 	e.mu.Lock()
 	var cancels []context.CancelFunc
-	for k, c := range e.active {
-		if k.libID == libraryID {
-			cancels = append(cancels, c)
+	for k, cur := range e.active {
+		if k.libID == libraryID && cur.cancel != nil {
+			cancels = append(cancels, cur.cancel)
 		}
 	}
 	e.mu.Unlock()
@@ -401,9 +429,9 @@ func (e *Engine) CancelLibrary(libraryID identity.LibraryID) {
 func (e *Engine) CancelPeer(peerID identity.NodeID) {
 	e.mu.Lock()
 	var cancels []context.CancelFunc
-	for k, c := range e.active {
-		if k.peerID == peerID {
-			cancels = append(cancels, c)
+	for k, cur := range e.active {
+		if k.peerID == peerID && cur.cancel != nil {
+			cancels = append(cancels, cur.cancel)
 		}
 	}
 	e.mu.Unlock()
@@ -886,19 +914,23 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 	if err := e.checkLocalGuardNotPaused(ctx, libraryID); err != nil {
 		return err
 	}
-	st, _, err := e.store.GetSyncPeerLibraryState(ctx, peerID, libraryID)
+
+	pctx, finish, err := e.beginPair(ctx, peerID, libraryID)
+	if err != nil {
+		return err
+	}
+	defer finish()
+
+	if err := e.checkLocalGuardNotPaused(pctx, libraryID); err != nil {
+		return err
+	}
+	st, _, err := e.store.GetSyncPeerLibraryState(pctx, peerID, libraryID)
 	if err != nil {
 		return err
 	}
 	if st.State == storage.SyncStatePausedWarning {
 		return ErrLibraryPaused
 	}
-
-	pctx, finish, ok := e.beginPair(ctx, peerID, libraryID)
-	if !ok {
-		return nil // already syncing
-	}
-	defer finish()
 
 	lib, err := e.store.GetLibrary(pctx, libraryID)
 	if err != nil {
@@ -992,11 +1024,13 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 
 	// #22 Initial sync gate: if both sides have >= 1 live file and
 	// initial_dedup_done == 0, pause in awaiting_initial_plan until user confirms.
+	wasInitialDedupDone := st.InitialDedupDone
 	if !st.InitialDedupDone {
 		if localLive >= 1 && offer.FileCount >= 1 {
 			st.State = storage.SyncStateAwaitingInitialPlan
 			st.LastError = ""
 			_ = e.store.UpsertSyncPeerLibraryState(pctx, st)
+			e.emitStateChanged()
 			return nil
 		}
 		// Either side is empty: auto-start merge immediately.
@@ -1004,9 +1038,27 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 		st.InitialDedupDone = true
 	}
 
-	st.State = storage.SyncStateSyncing
-	st.LastError = ""
-	_ = e.store.UpsertSyncPeerLibraryState(pctx, st)
+	hasDueDeferred := false
+	if due, derr := e.store.ListDueSyncDeferredOps(pctx, libraryID, 1); derr == nil && len(due) > 0 {
+		hasDueDeferred = true
+	}
+	expectWork := !wasInitialDedupDone ||
+		st.State != storage.SyncStateIdle ||
+		st.PendingFiles > 0 ||
+		offer.HeadFileSeq > st.LastFileSeq ||
+		(offer.FileCount > 0 && st.LastFileSeq == 0) ||
+		offer.HeadMetaSeq > st.LastMetaSeq ||
+		offer.PolicyRev > st.LastPolicyRevSeen ||
+		hasDueDeferred
+
+	if expectWork {
+		st.State = storage.SyncStateSyncing
+		st.LastError = ""
+		_ = e.store.UpsertSyncPeerLibraryState(pctx, st)
+		e.startReceiveProgress(libraryID, remoteLibID, peerID, TransferPhasePreparing)
+		e.emitStateChanged()
+	}
+	defer e.finishReceiveProgress(libraryID, peerID)
 
 	// Policy sync.
 	if err := e.syncLibraryPolicy(pctx, cli, libraryID, remoteLibID, false, peerID); err != nil {
@@ -1015,17 +1067,19 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 	st.LastPolicyRevSeen = offer.PolicyRev
 
 	// Metadata + Assets sync.
+	if expectWork {
+		e.setReceivePhase(libraryID, peerID, TransferPhaseMetadata)
+	}
 	forceBaselineMeta := st.InitialMode == storage.InitialSyncModeBaseline && st.InitialBaselineNodeID == peerID && st.LastMetaSeq == 0
 	if err := e.pullMetadataChanges(pctx, cli, libraryID, remoteLibID, peerRec, &st, forceBaselineMeta); err != nil {
 		return e.handleSyncRPCFailure(pctx, peerRec, &st, err)
 	}
 
 	// File changes sync (Deletes -> 0-byte Moves -> Downloads -> Sidecars).
-	xfer, playbackPaused, err := e.pullFileChanges(pctx, cli, libraryID, remoteLibID, peerRec, syncGroupID, &st)
+	_, playbackPaused, err := e.pullFileChanges(pctx, cli, libraryID, remoteLibID, peerRec, syncGroupID, &st)
 	if err != nil {
 		return e.handleSyncRPCFailure(pctx, peerRec, &st, err)
 	}
-	st.TransferredBytes += xfer
 
 	// Userdata sync hook (provided by core/backup).
 	if e.opts.SyncUserdata != nil && !playbackPaused {
@@ -1039,8 +1093,12 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 	case playbackPaused:
 		st.State = storage.SyncStatePaused
 	case conflicts > 0:
+		st.PendingFiles = 0
+		st.PendingBytes = 0
 		st.State = storage.SyncStateConflict
 	default:
+		st.PendingFiles = 0
+		st.PendingBytes = 0
 		st.State = storage.SyncStateIdle
 	}
 	if err := e.store.UpsertSyncPeerLibraryState(pctx, st); err != nil {
@@ -1216,11 +1274,21 @@ func (e *Engine) handleSyncRPCFailure(ctx context.Context, peerRec storage.Paire
 
 func (e *Engine) recordSyncError(ctx context.Context, st *storage.SyncPeerLibraryState, err error) error {
 	if errors.Is(err, context.Canceled) {
+		if st.State == storage.SyncStateSyncing || st.State == storage.SyncStateInitialSync || st.State == storage.SyncStateInitialDedup {
+			if st.PendingFiles > 0 {
+				st.State = storage.SyncStatePaused
+			} else {
+				st.State = storage.SyncStateIdle
+			}
+			_ = e.store.UpsertSyncPeerLibraryState(context.Background(), *st)
+			e.emitStateChanged()
+		}
 		return err
 	}
 	st.State = storage.SyncStateError
 	st.LastError = storage.RedactLog(err.Error())
-	_ = e.store.UpsertSyncPeerLibraryState(ctx, *st)
+	_ = e.store.UpsertSyncPeerLibraryState(context.Background(), *st)
+	e.emitStateChanged()
 	return err
 }
 

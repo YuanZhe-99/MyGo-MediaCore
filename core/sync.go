@@ -31,6 +31,59 @@ type DeviceSyncSettings struct {
 	RateLimitBps       *int64 `json:"rateLimitBps,omitempty"`
 }
 
+// SyncProgress returns a sorted snapshot of all active inbound (receiving) and
+// outbound (sending) peer sync transfers.
+// Returns: slice of TransferProgress (empty when no transfers are active).
+func (n *Node) SyncProgress() []peersync.TransferProgress {
+	if n.peersync == nil {
+		return nil
+	}
+	return n.peersync.ActiveTransfers()
+}
+
+// SubscribeSyncProgress registers fn to receive throttled live peer-sync
+// transfer snapshots without triggering full node refreshes.
+// Inputs: fn receiving a copy of active TransferProgress snapshots.
+// Returns: an unsubscribe function.
+func (n *Node) SubscribeSyncProgress(fn func([]peersync.TransferProgress)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	n.syncProgMu.Lock()
+	if n.syncProgSubs == nil {
+		n.syncProgSubs = map[uint64]func([]peersync.TransferProgress){}
+	}
+	n.syncProgSubSeq++
+	id := n.syncProgSubSeq
+	n.syncProgSubs[id] = fn
+	n.syncProgMu.Unlock()
+	return func() {
+		n.syncProgMu.Lock()
+		delete(n.syncProgSubs, id)
+		n.syncProgMu.Unlock()
+	}
+}
+
+// CancelPeerLibrarySync cancels any in-flight sync pass for (libraryID, peerID),
+// leaving partially downloaded staging files intact for automatic resume.
+// Inputs: local libraryID and paired peerID (empty peerID cancels all peers for libraryID).
+func (n *Node) CancelPeerLibrarySync(libraryID identity.LibraryID, peerID identity.NodeID) {
+	if n.peersync == nil {
+		return
+	}
+	if peerID != "" && libraryID != "" {
+		n.peersync.CancelPeerLibrary(peerID, libraryID)
+		return
+	}
+	if libraryID != "" {
+		n.peersync.CancelLibrary(libraryID)
+		return
+	}
+	if peerID != "" {
+		n.peersync.CancelPeer(peerID)
+	}
+}
+
 // PeerSync returns the node's symmetric peer synchronization engine.
 func (n *Node) PeerSync() *peersync.Engine { return n.peersync }
 
@@ -107,8 +160,6 @@ func (n *Node) ListSyncLibraryGuards(ctx context.Context, pausedOnly bool) ([]st
 // encodeDiffPolicy, and optional remoteLibraryID.
 // Returns: InitialSyncPlan or an error (including ErrLibraryPaused, ErrSyncForbidden).
 func (n *Node) PlanInitialSync(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID, mode, encodeDiffPolicy string, remoteLibraryID identity.LibraryID) (peersync.InitialSyncPlan, error) {
-	n.syncOpMu.Lock()
-	defer n.syncOpMu.Unlock()
 	return n.peersync.PlanInitialSync(ctx, libraryID, peerID, mode, encodeDiffPolicy, remoteLibraryID)
 }
 
@@ -117,8 +168,6 @@ func (n *Node) PlanInitialSync(ctx context.Context, libraryID identity.LibraryID
 // Inputs: ctx, local libraryID, peerID, and planID.
 // Returns: nil on success, ErrPlanStale/ErrPlanExpired/ErrPlanNotFound, or an error.
 func (n *Node) StartInitialSync(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID, planID string) error {
-	n.syncOpMu.Lock()
-	defer n.syncOpMu.Unlock()
 	return n.peersync.StartInitialSync(ctx, libraryID, peerID, planID)
 }
 
@@ -154,8 +203,6 @@ func (n *Node) UnlinkPeerLibrary(ctx context.Context, libraryID identity.Library
 // Inputs: ctx, optional libraryID, and optional peerID.
 // Returns: the first non-paused sync error encountered, if any.
 func (n *Node) SyncPeerLibraryNow(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID) error {
-	n.syncOpMu.Lock()
-	defer n.syncOpMu.Unlock()
 	if libraryID != "" && peerID != "" {
 		return n.peersync.SyncPeerLibrary(ctx, libraryID, peerID)
 	}
@@ -633,9 +680,238 @@ func (n *Node) runPeerSyncCycle(ctx context.Context) error {
 	if n.peersync == nil {
 		return nil
 	}
-	n.syncOpMu.Lock()
-	defer n.syncOpMu.Unlock()
 	return n.peersync.SyncCycle(ctx)
+}
+
+type activeSyncTask struct {
+	taskID     string
+	libID      identity.LibraryID
+	peerID     identity.NodeID
+	direction  string
+	lastPct    int
+	lastDetail string
+	lastWrite  time.Time
+	cancelled  bool
+}
+
+func (n *Node) onPeerSyncProgress(transfers []peersync.TransferProgress) {
+	n.syncProgMu.Lock()
+	subs := make([]func([]peersync.TransferProgress), 0, len(n.syncProgSubs))
+	for _, fn := range n.syncProgSubs {
+		subs = append(subs, fn)
+	}
+	n.syncProgMu.Unlock()
+
+	for _, fn := range subs {
+		cp := append([]peersync.TransferProgress(nil), transfers...)
+		fn(cp)
+	}
+	n.reconcileSyncTasks(transfers)
+}
+
+func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
+	if n.store == nil || (n.bgCtx != nil && n.bgCtx.Err() != nil) {
+		return
+	}
+	now := n.clock().UTC()
+	active := make(map[string]peersync.TransferProgress, len(transfers))
+	for _, tr := range transfers {
+		if tr.TotalFiles <= 0 && tr.TotalBytes <= 0 && tr.CurrentFileTotalBytes <= 0 {
+			continue
+		}
+		key := string(tr.LibraryID) + "|" + string(tr.PeerNodeID) + "|" + tr.Direction
+		active[key] = tr
+	}
+
+	var notifyTasks bool
+	n.syncTaskMu.Lock()
+	if n.syncTasks == nil {
+		n.syncTasks = map[string]*activeSyncTask{}
+	}
+
+	// Create or update tasks for active transfers.
+	for key, tr := range active {
+		pct := tr.Percent
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 99 {
+			pct = 99
+		}
+		detail := formatSyncTaskDetail(tr)
+		rec, exists := n.syncTasks[key]
+		if !exists {
+			title := n.syncTaskTitle(tr)
+			created, err := n.store.CreateTask(context.Background(), storage.TaskRecord{
+				Kind:        "sync",
+				Title:       storage.RedactLog(title),
+				Detail:      storage.RedactLog(detail),
+				Status:      "running",
+				ProgressPct: pct,
+				LibraryID:   string(tr.LibraryID),
+			})
+			if err != nil || created.TaskID == "" {
+				continue
+			}
+			rec = &activeSyncTask{
+				taskID:     created.TaskID,
+				libID:      tr.LibraryID,
+				peerID:     tr.PeerNodeID,
+				direction:  tr.Direction,
+				lastPct:    pct,
+				lastDetail: detail,
+				lastWrite:  now,
+			}
+			n.syncTasks[key] = rec
+			if tr.Direction == peersync.TransferDirectionReceive {
+				libID, peerID := tr.LibraryID, tr.PeerNodeID
+				tid := created.TaskID
+				n.taskMu.Lock()
+				if n.taskCancels == nil {
+					n.taskCancels = map[string]context.CancelFunc{}
+				}
+				if n.taskLibs == nil {
+					n.taskLibs = map[string]identity.LibraryID{}
+				}
+				n.taskCancels[tid] = func() {
+					n.syncTaskMu.Lock()
+					if cur := n.syncTasks[key]; cur != nil && cur.taskID == tid {
+						cur.cancelled = true
+					}
+					n.syncTaskMu.Unlock()
+					if n.peersync != nil {
+						n.peersync.CancelPeerLibrary(peerID, libID)
+					}
+				}
+				n.taskLibs[tid] = libID
+				n.taskMu.Unlock()
+			}
+			notifyTasks = true
+			continue
+		}
+		if pct != rec.lastPct && (pct-rec.lastPct >= 2 || rec.lastPct-pct >= 2 || now.Sub(rec.lastWrite) >= time.Second) ||
+			(detail != rec.lastDetail && now.Sub(rec.lastWrite) >= time.Second) {
+			rec.lastPct = pct
+			rec.lastDetail = detail
+			rec.lastWrite = now
+			_ = n.store.UpdateTask(context.Background(), rec.taskID, "running", storage.RedactLog(detail), pct, "")
+		}
+	}
+
+	// Finalize tasks whose transfers have finished.
+	for key, rec := range n.syncTasks {
+		if _, stillActive := active[key]; stillActive {
+			continue
+		}
+		delete(n.syncTasks, key)
+		n.taskMu.Lock()
+		delete(n.taskCancels, rec.taskID)
+		delete(n.taskPaused, rec.taskID)
+		delete(n.taskVerifyPaused, rec.taskID)
+		delete(n.taskLibs, rec.taskID)
+		n.taskMu.Unlock()
+
+		if rec.cancelled {
+			notifyTasks = true
+			continue
+		}
+		status := "completed"
+		pct := 100
+		detail := "Completed"
+		if rec.direction == peersync.TransferDirectionReceive {
+			if st, found, err := n.store.GetSyncPeerLibraryState(context.Background(), rec.peerID, rec.libID); err == nil && found {
+				switch st.State {
+				case storage.SyncStatePaused, storage.SyncStatePausedWarning:
+					status = "paused"
+					pct = -1
+					detail = "Paused"
+				case storage.SyncStateError:
+					status = "failed"
+					pct = -1
+					detail = storage.RedactLog(st.LastError)
+				case storage.SyncStateConflict:
+					status = "needs_attention"
+					pct = 100
+					detail = "Completed with conflicts"
+				}
+			}
+		}
+		_ = n.store.UpdateTask(context.Background(), rec.taskID, status, detail, pct, "")
+		notifyTasks = true
+	}
+	n.syncTaskMu.Unlock()
+
+	if notifyTasks {
+		n.notify()
+	}
+}
+
+func (n *Node) syncTaskTitle(tr peersync.TransferProgress) string {
+	libName := ""
+	if lib, err := n.store.GetLibrary(context.Background(), tr.LibraryID); err == nil {
+		libName = strings.TrimSpace(lib.Name)
+	}
+	peerName := ""
+	if pr, err := n.store.GetPairedPeer(context.Background(), tr.PeerNodeID); err == nil {
+		peerName = strings.TrimSpace(pr.DisplayName)
+	}
+	arrow := "←"
+	if tr.Direction == peersync.TransferDirectionSend {
+		arrow = "→"
+	}
+	switch {
+	case libName != "" && peerName != "":
+		return fmt.Sprintf("Sync · %s %s %s", libName, arrow, peerName)
+	case libName != "":
+		return "Sync · " + libName
+	default:
+		return "Sync"
+	}
+}
+
+func formatSyncTaskDetail(tr peersync.TransferProgress) string {
+	var parts []string
+	if tr.Direction == peersync.TransferDirectionSend {
+		parts = append(parts, "Sending")
+	} else if tr.Phase == peersync.TransferPhaseVerifying {
+		parts = append(parts, "Verifying")
+	} else {
+		parts = append(parts, "Downloading")
+	}
+	if tr.TotalFiles > 0 {
+		done := tr.CompletedFiles
+		if done > tr.TotalFiles {
+			done = tr.TotalFiles
+		}
+		parts = append(parts, fmt.Sprintf("%d/%d files", done, tr.TotalFiles))
+	}
+	if tr.TotalBytes > 0 {
+		parts = append(parts, fmt.Sprintf("%s / %s", formatSyncBytes(tr.CompletedBytes), formatSyncBytes(tr.TotalBytes)))
+	} else if tr.CurrentFileTotalBytes > 0 {
+		parts = append(parts, fmt.Sprintf("%s / %s", formatSyncBytes(tr.CurrentFileBytes), formatSyncBytes(tr.CurrentFileTotalBytes)))
+	}
+	if tr.SpeedBps > 0 {
+		parts = append(parts, formatSyncBytes(tr.SpeedBps)+"/s")
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatSyncBytes(n int64) string {
+	const (
+		kb = 1 << 10
+		mb = 1 << 20
+		gb = 1 << 30
+	)
+	switch {
+	case n >= gb:
+		return fmt.Sprintf("%.1f GB", float64(n)/float64(gb))
+	case n >= mb:
+		return fmt.Sprintf("%.1f MB", float64(n)/float64(mb))
+	case n >= kb:
+		return fmt.Sprintf("%.0f KB", float64(n)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", max(int64(0), n))
+	}
 }
 
 func (n *Node) notifyPeersIfReady(ctx context.Context, libraryID identity.LibraryID, kind string) {

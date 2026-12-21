@@ -140,6 +140,15 @@ func (e *Engine) PlanInitialSync(ctx context.Context, libraryID identity.Library
 	if err := e.checkLocalGuardNotPaused(ctx, libraryID); err != nil {
 		return InitialSyncPlan{}, err
 	}
+	pctx, finish, err := e.beginPair(ctx, peerID, libraryID)
+	if err != nil {
+		return InitialSyncPlan{}, err
+	}
+	defer finish()
+	ctx = pctx
+	if err := e.checkLocalGuardNotPaused(ctx, libraryID); err != nil {
+		return InitialSyncPlan{}, err
+	}
 	lib, err := e.store.GetLibrary(ctx, libraryID)
 	if err != nil {
 		return InitialSyncPlan{}, err
@@ -585,6 +594,13 @@ func (e *Engine) StartInitialSync(ctx context.Context, libraryID identity.Librar
 	if err := e.checkLocalGuardNotPaused(ctx, libraryID); err != nil {
 		return err
 	}
+	pctx, finish, err := e.beginPair(ctx, peerID, libraryID)
+	if err != nil {
+		return err
+	}
+	defer finish()
+	ctx = pctx
+
 	st, found, err := e.store.GetSyncPeerLibraryState(ctx, peerID, libraryID)
 	if err != nil {
 		return err
@@ -682,10 +698,14 @@ func (e *Engine) StartInitialSync(ctx context.Context, libraryID identity.Librar
 
 	// Transition to initial_sync and execute crash-safe local order:
 	// 1. Policy/Rev bump -> 2. Links + RemapUserdataIDs -> 3. Skips/Reviews ->
-	// 4. Prunes -> 5. 0-byte moves -> 6. Metadata + Assets -> 7. Downloads -> 8. Userdata.
+	// 4. Prunes -> 5. 0-byte moves -> 6. Mark InitialDedupDone ->
+	// 7. Metadata + Assets -> 8. Downloads -> 9. Userdata.
 	st.State = storage.SyncStateInitialSync
 	st.LastError = ""
 	_ = e.store.UpsertSyncPeerLibraryState(ctx, st)
+	e.startReceiveProgress(libraryID, plan.RemoteLibraryID, peerID, TransferPhasePreparing)
+	defer e.finishReceiveProgress(libraryID, peerID)
+	e.emitStateChanged()
 
 	forceBaselineRemote := plan.InitialMode == storage.InitialSyncModeBaseline && identity.NodeID(plan.BaselineNodeID) == peerID
 	if err := e.syncLibraryPolicy(ctx, cli, libraryID, plan.RemoteLibraryID, forceBaselineRemote, peerID); err != nil {
@@ -721,26 +741,34 @@ func (e *Engine) StartInitialSync(ctx context.Context, libraryID identity.Librar
 		return e.recordSyncError(ctx, &st, err)
 	}
 
+	// Both peers have completed structural alignment; mark InitialDedupDone before
+	// long-running transfers so an interrupted transfer resumes cleanly via
+	// SyncPeerLibrary instead of reverting to awaiting_initial_plan or 409 plan_stale.
+	st.InitialDedupDone = true
+	st.DedupLinkedFiles += exec.LinkedFileCnt
+	st.InitialPlanID = ""
+	st.InitialPlanHash = ""
+	st.InitialPlanJSON = ""
+	st.InitialPlanExpiresAt = time.Time{}
+	if err := e.store.UpsertSyncPeerLibraryState(ctx, st); err != nil {
+		return e.recordSyncError(ctx, &st, err)
+	}
+	e.emitStateChanged()
+
+	e.setReceivePhase(libraryID, peerID, TransferPhaseMetadata)
 	if err := e.pullMetadataChanges(ctx, cli, libraryID, plan.RemoteLibraryID, peerRec, &st, forceBaselineRemote); err != nil {
 		return e.recordSyncError(ctx, &st, wrapPeerHTTPError(err))
 	}
 
-	bytesXfer, playbackPaused, err := e.pullFileChanges(ctx, cli, libraryID, plan.RemoteLibraryID, peerRec, syncGroupID, &st)
+	_, playbackPaused, err := e.pullFileChanges(ctx, cli, libraryID, plan.RemoteLibraryID, peerRec, syncGroupID, &st)
 	if err != nil {
 		return e.recordSyncError(ctx, &st, wrapPeerHTTPError(err))
 	}
-	st.TransferredBytes += bytesXfer
-	st.DedupLinkedFiles += exec.LinkedFileCnt
 
 	if e.opts.SyncUserdata != nil && !playbackPaused {
 		_ = e.opts.SyncUserdata(ctx, peerID)
 	}
 
-	st.InitialDedupDone = true
-	st.InitialPlanID = ""
-	st.InitialPlanHash = ""
-	st.InitialPlanJSON = ""
-	st.InitialPlanExpiresAt = time.Time{}
 	st.LastSyncAt = e.now().UTC()
 	conflicts, _ := e.store.CountSyncDeferredConflicts(ctx, libraryID)
 	st.ConflictCount = conflicts
@@ -748,8 +776,12 @@ func (e *Engine) StartInitialSync(ctx context.Context, libraryID identity.Librar
 	case playbackPaused:
 		st.State = storage.SyncStatePaused
 	case conflicts > 0:
+		st.PendingFiles = 0
+		st.PendingBytes = 0
 		st.State = storage.SyncStateConflict
 	default:
+		st.PendingFiles = 0
+		st.PendingBytes = 0
 		st.State = storage.SyncStateIdle
 	}
 	if err := e.store.UpsertSyncPeerLibraryState(ctx, st); err != nil {

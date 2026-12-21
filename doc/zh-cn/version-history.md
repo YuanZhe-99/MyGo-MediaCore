@@ -1,5 +1,9 @@
 # 版本历史
 
+## v0.1.4
+
+新增对等同步收发双向实时进度追踪（含接收与发送方向、滑动传输速率、断点续传标记、脱敏纯文件名及可选的 `Sync-Progress` 批次提示头），提供 `Engine.ActiveTransfers`、`Node.SyncProgress`、`Node.SubscribeSyncProgress`、`Node.CancelPeerLibrarySync`、任务中心 `sync` 任务联动以及本地 API 路由（`GET /api/v1/sync/progress`、`POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel` 与 `GET /api/v1/sync/overview` 中的 `transfers`）。修复两处断点续传缺陷：为快速指纹优先扫描的文件在首块即回写发送端校验后的 SHA-256 至 `.meta`（并支持 `HTTP 416` 范围重置与传输中哈希漂移检测），以及在 `StartInitialSync` 拉取文件前持久化 `initial_dedup_done`；同时将全局同步互斥锁替换为按 `(peer, library)` 粒度可等待串行化。无需数据库架构迁移。已核对 Go 1.27.5、MyGo v1.0.0-beta.14 与 MyGo-UI v0.1.1，版本未变。
+
 ## v0.1.3
 
 电脑之间的同步现在先建立持久化媒体库绑定请求。发起方提供源媒体库，接收方通过认证请求收到提醒并选择本机目标媒体库，双方只有在接收方接受后才会写入同步权限。新增 `/peer/v1/sync/requests` 请求、接受与拒绝接口、对应本地 API、`media.db` v19 的 `sync_requests` 存储，以及双节点幂等回归测试。已核对 Go 1.27.5、MyGo v1.0.0-beta.14 与 MyGo-UI v0.1.1，版本未变。

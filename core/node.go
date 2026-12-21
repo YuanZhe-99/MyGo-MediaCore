@@ -81,7 +81,6 @@ type Node struct {
 	syncWakeWg         sync.WaitGroup
 	nameSyncMu         sync.Mutex
 	nameAnnounced      map[identity.NodeID]string
-	syncOpMu           sync.Mutex
 	scanMu             sync.Mutex
 	scanLocks          map[identity.LibraryID]*sync.Mutex
 	peerRTTMu          sync.Mutex
@@ -108,6 +107,11 @@ type Node struct {
 	taskPaused         map[string]bool
 	taskVerifyPaused   map[string]bool
 	taskLibs           map[string]identity.LibraryID
+	syncProgMu         sync.Mutex
+	syncProgSubSeq     uint64
+	syncProgSubs       map[uint64]func([]peersync.TransferProgress)
+	syncTaskMu         sync.Mutex
+	syncTasks          map[string]*activeSyncTask
 	subSeq             uint64
 	subs               map[uint64]func()
 }
@@ -284,6 +288,8 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		taskPaused:         map[string]bool{},
 		taskVerifyPaused:   map[string]bool{},
 		taskLibs:           map[string]identity.LibraryID{},
+		syncProgSubs:       map[uint64]func([]peersync.TransferProgress){},
+		syncTasks:          map[string]*activeSyncTask{},
 		subs:               map[uint64]func(){},
 	}
 	n.backfillAV1DeviceConfig(ctx)
@@ -316,6 +322,7 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		OnWarning:        n.onPeerSyncWarning,
 		OnFileMutated:    n.onPeerSyncFileMutated,
 		OnStateChanged:   n.notify,
+		OnProgress:       n.onPeerSyncProgress,
 	})
 	n.peerSrv = peer.NewServer(pid, cfg.DisplayName, st, func(storage.PairedPeer) { n.notify() })
 	n.peerSrv.SetOnPeerUpdated(n.notify)
@@ -412,6 +419,9 @@ func (n *Node) Close() error {
 		cancel()
 	}
 	n.syncWakeWg.Wait()
+	if n.peersync != nil {
+		n.peersync.Close()
+	}
 	n.fetchAutoWg.Wait()
 	n.orgAutoWg.Wait()
 	return n.store.Close()

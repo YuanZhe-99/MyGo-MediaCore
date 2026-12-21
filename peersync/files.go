@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -123,6 +124,83 @@ func (r *rateLimitedReader) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+type progressReader struct {
+	r       io.Reader
+	onBytes func(int64)
+}
+
+func (r *progressReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 && r.onBytes != nil {
+		r.onBytes(int64(n))
+	}
+	return n, err
+}
+
+func stagingMeta(expectedHash string, sizeBytes, contentRev int64) string {
+	return fmt.Sprintf("%s\n%d\n%d", strings.ToLower(strings.TrimSpace(expectedHash)), sizeBytes, contentRev)
+}
+
+func parseStagingMeta(raw string) (hash string, sizeBytes, contentRev int64, ok bool) {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.TrimRight(raw, "\n")
+	lines := strings.Split(raw, "\n")
+	if len(lines) != 3 {
+		return "", 0, 0, false
+	}
+	sz, err1 := strconv.ParseInt(strings.TrimSpace(lines[1]), 10, 64)
+	rev, err2 := strconv.ParseInt(strings.TrimSpace(lines[2]), 10, 64)
+	if err1 != nil || err2 != nil || sz < 0 {
+		return "", 0, 0, false
+	}
+	return strings.ToLower(strings.TrimSpace(lines[0])), sz, rev, true
+}
+
+func stagingMetaMatches(metaHash string, metaSize, metaRev int64, expectedHash string, wantSize, wantRev int64) bool {
+	if metaSize != wantSize || metaRev != wantRev {
+		return false
+	}
+	if metaHash == expectedHash {
+		return true
+	}
+	// Fast-hash-first scans may start the first transfer before ContentHash is
+	// backfilled on the sender; allow resuming that staged part because full
+	// SHA-256 verification still gates final commit.
+	return metaHash == "" && expectedHash != ""
+}
+
+func (e *Engine) inspectStagedOffset(ctx context.Context, libraryID identity.LibraryID, rf SyncFileRecord) int64 {
+	if !isSafeStagingID(rf.SyncFileID) || rf.SizeBytes <= 0 {
+		return 0
+	}
+	preferredRoot := ""
+	if existing, hasExisting, err := e.store.GetSyncMediaFileBySyncID(ctx, libraryID, rf.SyncFileID); err == nil && hasExisting {
+		preferredRoot = existing.RootPath
+	}
+	root, ok, err := e.pickHealthyRoot(ctx, libraryID, preferredRoot)
+	if err != nil || !ok {
+		return 0
+	}
+	stagingDir := filepath.Join(root.RootPath, domain.Hidden("staging"))
+	rawMeta, err := os.ReadFile(filepath.Join(stagingDir, rf.SyncFileID+".meta"))
+	if err != nil {
+		return 0
+	}
+	metaHash, metaSize, metaRev, valid := parseStagingMeta(string(rawMeta))
+	if !valid {
+		return 0
+	}
+	expectedHash := strings.ToLower(strings.TrimSpace(rf.ContentHash))
+	if !stagingMetaMatches(metaHash, metaSize, metaRev, expectedHash, rf.SizeBytes, rf.ContentRev) {
+		return 0
+	}
+	st, err := os.Stat(filepath.Join(stagingDir, rf.SyncFileID+".part"))
+	if err != nil || st.IsDir() || st.Size() <= 0 || st.Size() > rf.SizeBytes {
+		return 0
+	}
+	return st.Size()
 }
 
 func (e *Engine) validateRelPath(rel string) error {
@@ -804,12 +882,24 @@ func (e *Engine) downloadSyncFile(ctx context.Context, cli *peer.SyncClient, lib
 	partPath := filepath.Join(stagingDir, rf.SyncFileID+".part")
 	metaPath := filepath.Join(stagingDir, rf.SyncFileID+".meta")
 	expectedHash := strings.ToLower(strings.TrimSpace(rf.ContentHash))
-	wantMeta := fmt.Sprintf("%s\n%d\n%d", expectedHash, rf.SizeBytes, rf.ContentRev)
+	wantMeta := stagingMeta(expectedHash, rf.SizeBytes, rf.ContentRev)
 
 	var offset int64
-	if rawMeta, merr := os.ReadFile(metaPath); merr == nil && strings.TrimSpace(string(rawMeta)) == wantMeta {
-		if st, serr := os.Stat(partPath); serr == nil && !st.IsDir() && st.Size() >= 0 && st.Size() <= rf.SizeBytes {
-			offset = st.Size()
+	if rawMeta, merr := os.ReadFile(metaPath); merr == nil {
+		if metaHash, metaSize, metaRev, ok := parseStagingMeta(string(rawMeta)); ok &&
+			stagingMetaMatches(metaHash, metaSize, metaRev, expectedHash, rf.SizeBytes, rf.ContentRev) {
+			if st, serr := os.Stat(partPath); serr == nil && !st.IsDir() && st.Size() >= 0 && st.Size() <= rf.SizeBytes {
+				offset = st.Size()
+				if metaHash == "" && expectedHash != "" {
+					_ = os.WriteFile(metaPath, []byte(wantMeta), 0o600)
+				}
+			} else {
+				_ = os.Remove(partPath)
+				_ = os.WriteFile(metaPath, []byte(wantMeta), 0o600)
+			}
+		} else {
+			_ = os.Remove(partPath)
+			_ = os.WriteFile(metaPath, []byte(wantMeta), 0o600)
 		}
 	} else {
 		_ = os.Remove(partPath)
@@ -840,6 +930,9 @@ func (e *Engine) downloadSyncFile(ctx context.Context, cli *peer.SyncClient, lib
 	var downloaded int64
 	tb := newTokenBucket(e.config().EffectiveSyncRateLimitBps())
 	totalSize := rf.SizeBytes
+	baseName := path.Base(rf.RelPath)
+	e.updateReceiveFile(libraryID, peerRec.NodeID, baseName, offset, totalSize, TransferPhaseTransferring)
+	restartedRange := false
 
 	for offset < totalSize {
 		if err := ctx.Err(); err != nil {
@@ -856,30 +949,61 @@ func (e *Engine) downloadSyncFile(ctx context.Context, cli *peer.SyncClient, lib
 		if end >= totalSize {
 			end = totalSize - 1
 		}
-		chunkResp, derr := cli.DownloadSyncFileRange(ctx, rf.FileID, offset, end)
+		hint := e.currentReceiveHint(libraryID, peerRec.NodeID)
+		chunkResp, derr := cli.DownloadSyncFileRangeWithHint(ctx, rf.FileID, offset, end, hint)
 		if derr != nil {
+			var he *peer.HTTPError
+			if errors.As(derr, &he) && he.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 && !restartedRange {
+				restartedRange = true
+				prev := offset
+				if _, serr := partFile.Seek(0, io.SeekStart); serr != nil {
+					return downloaded, false, serr
+				}
+				_ = partFile.Truncate(0)
+				offset = 0
+				e.resetReceiveFileOffset(libraryID, peerRec.NodeID, prev)
+				continue
+			}
 			return downloaded, false, derr
-		}
-		if expectedHash == "" && chunkResp.SHA256 != "" {
-			expectedHash = strings.ToLower(strings.TrimSpace(chunkResp.SHA256))
 		}
 		if totalSize == 0 && chunkResp.TotalSize > 0 {
 			totalSize = chunkResp.TotalSize
 		}
+		if srvHash := strings.ToLower(strings.TrimSpace(chunkResp.SHA256)); srvHash != "" {
+			if expectedHash == "" {
+				expectedHash = srvHash
+				_ = os.WriteFile(metaPath, []byte(stagingMeta(expectedHash, totalSize, rf.ContentRev)), 0o600)
+			} else if !strings.EqualFold(expectedHash, srvHash) {
+				_ = chunkResp.Body.Close()
+				_ = partFile.Close()
+				partClosed = true
+				_ = os.Remove(partPath)
+				_ = os.Remove(metaPath)
+				return downloaded, false, fmt.Errorf("peersync: remote file changed during transfer")
+			}
+		}
 		if chunkResp.StatusCode == http.StatusOK && offset > 0 {
 			_ = chunkResp.Body.Close()
 			// Server returned 200 instead of 206; reset staging to 0 and retry once.
+			prev := offset
 			if _, serr := partFile.Seek(0, io.SeekStart); serr != nil {
 				return downloaded, false, serr
 			}
 			_ = partFile.Truncate(0)
 			offset = 0
+			e.resetReceiveFileOffset(libraryID, peerRec.NodeID, prev)
 			continue
 		}
 		wantBytes := end - offset + 1
 		var reader io.Reader = io.LimitReader(chunkResp.Body, wantBytes)
 		if tb != nil {
 			reader = &rateLimitedReader{ctx: ctx, r: reader, tb: tb}
+		}
+		reader = &progressReader{
+			r: reader,
+			onBytes: func(n int64) {
+				e.addReceiveBytes(libraryID, peerRec.NodeID, n)
+			},
 		}
 		n, cerr := io.Copy(partFile, reader)
 		_ = chunkResp.Body.Close()
@@ -902,6 +1026,7 @@ func (e *Engine) downloadSyncFile(ctx context.Context, cli *peer.SyncClient, lib
 	}
 	partClosed = true
 
+	e.updateReceiveFile(libraryID, peerRec.NodeID, baseName, totalSize, totalSize, TransferPhaseVerifying)
 	gotHash, err := safefs.HashFile(ctx, partPath)
 	if err != nil {
 		return downloaded, false, err
@@ -1842,14 +1967,64 @@ func (e *Engine) pullFileChanges(ctx context.Context, cli *peer.SyncClient, libr
 		if _, _, merr := e.executeMoveBatch(ctx, libraryID, moves); merr != nil {
 			return bytesTransferred, false, merr
 		}
-		for _, rf := range downloads {
-			n, _, derr := e.downloadSyncFile(ctx, cli, libraryID, peerRec, rf, syncGroupID)
-			bytesTransferred += n
-			if errors.Is(derr, ErrPlaybackPaused) {
-				return bytesTransferred, true, nil
+		if len(downloads) > 0 {
+			resumedOffsets := make([]int64, len(downloads))
+			var batchBytes, batchResumed int64
+			for i, rf := range downloads {
+				batchBytes += rf.SizeBytes
+				off := e.inspectStagedOffset(ctx, libraryID, rf)
+				resumedOffsets[i] = off
+				batchResumed += off
 			}
-			if derr != nil {
-				return bytesTransferred, false, derr
+			pendingFiles := len(downloads)
+			pendingBytes := batchBytes - batchResumed
+			if pendingBytes < 0 {
+				pendingBytes = 0
+			}
+			state.PendingFiles = pendingFiles
+			state.PendingBytes = pendingBytes
+			_ = e.store.UpsertSyncPeerLibraryState(ctx, *state)
+			e.beginReceiveBatch(libraryID, remoteLibID, peerRec.NodeID, len(downloads), batchBytes, batchResumed)
+			e.emitStateChanged()
+
+			for i, rf := range downloads {
+				n, _, derr := e.downloadSyncFile(ctx, cli, libraryID, peerRec, rf, syncGroupID)
+				bytesTransferred += n
+				state.TransferredBytes += n
+				if errors.Is(derr, ErrPlaybackPaused) {
+					remBytes := pendingBytes - n
+					if remBytes < 0 {
+						remBytes = 0
+					}
+					state.PendingFiles = pendingFiles
+					state.PendingBytes = remBytes
+					_ = e.store.UpsertSyncPeerLibraryState(context.Background(), *state)
+					return bytesTransferred, true, nil
+				}
+				if derr != nil {
+					remBytes := pendingBytes - n
+					if remBytes < 0 {
+						remBytes = 0
+					}
+					state.PendingFiles = pendingFiles
+					state.PendingBytes = remBytes
+					_ = e.store.UpsertSyncPeerLibraryState(context.Background(), *state)
+					return bytesTransferred, false, derr
+				}
+				pendingFiles--
+				pendingBytes -= maxInt64(0, rf.SizeBytes-resumedOffsets[i])
+				if pendingBytes < 0 {
+					pendingBytes = 0
+				}
+				state.PendingFiles = pendingFiles
+				state.PendingBytes = pendingBytes
+				_ = e.store.UpsertSyncPeerLibraryState(ctx, *state)
+				remFileBytes := rf.SizeBytes - resumedOffsets[i] - n
+				if remFileBytes < 0 {
+					remFileBytes = 0
+				}
+				e.completeReceiveFile(libraryID, peerRec.NodeID, remFileBytes)
+				e.emitStateChanged()
 			}
 		}
 		for _, sc := range sidecars {
@@ -1866,6 +2041,7 @@ func (e *Engine) pullFileChanges(ctx context.Context, cli *peer.SyncClient, libr
 
 	// Retry any due deferred ops (e.g. remote deletes/moves deferred while a root was offline).
 	if due, derr := e.store.ListDueSyncDeferredOps(ctx, libraryID, 200); derr == nil {
+		var dueDownloads []SyncFileRecord
 		for _, op := range due {
 			if op.PeerNodeID != "" && op.PeerNodeID != peerRec.NodeID {
 				continue
@@ -1884,11 +2060,59 @@ func (e *Engine) pullFileChanges(ctx context.Context, cli *peer.SyncClient, libr
 			case "download":
 				var rf SyncFileRecord
 				if json.Unmarshal([]byte(op.PayloadJSON), &rf) == nil && rf.SyncFileID != "" {
-					n, _, derr := e.downloadSyncFile(ctx, cli, libraryID, peerRec, rf, syncGroupID)
-					bytesTransferred += n
-					if errors.Is(derr, ErrPlaybackPaused) {
-						return bytesTransferred, true, nil
+					dueDownloads = append(dueDownloads, rf)
+				}
+			}
+		}
+		if len(dueDownloads) > 0 {
+			resumedOffsets := make([]int64, len(dueDownloads))
+			var batchBytes, batchResumed int64
+			for i, rf := range dueDownloads {
+				batchBytes += rf.SizeBytes
+				off := e.inspectStagedOffset(ctx, libraryID, rf)
+				resumedOffsets[i] = off
+				batchResumed += off
+			}
+			pendingFiles := len(dueDownloads)
+			pendingBytes := batchBytes - batchResumed
+			if pendingBytes < 0 {
+				pendingBytes = 0
+			}
+			state.PendingFiles = pendingFiles
+			state.PendingBytes = pendingBytes
+			_ = e.store.UpsertSyncPeerLibraryState(ctx, *state)
+			e.beginReceiveBatch(libraryID, remoteLibID, peerRec.NodeID, len(dueDownloads), batchBytes, batchResumed)
+			e.emitStateChanged()
+
+			for i, rf := range dueDownloads {
+				n, _, derr := e.downloadSyncFile(ctx, cli, libraryID, peerRec, rf, syncGroupID)
+				bytesTransferred += n
+				state.TransferredBytes += n
+				if errors.Is(derr, ErrPlaybackPaused) {
+					remBytes := pendingBytes - n
+					if remBytes < 0 {
+						remBytes = 0
 					}
+					state.PendingFiles = pendingFiles
+					state.PendingBytes = remBytes
+					_ = e.store.UpsertSyncPeerLibraryState(context.Background(), *state)
+					return bytesTransferred, true, nil
+				}
+				if derr == nil {
+					pendingFiles--
+					pendingBytes -= maxInt64(0, rf.SizeBytes-resumedOffsets[i])
+					if pendingBytes < 0 {
+						pendingBytes = 0
+					}
+					state.PendingFiles = pendingFiles
+					state.PendingBytes = pendingBytes
+					_ = e.store.UpsertSyncPeerLibraryState(ctx, *state)
+					remFileBytes := rf.SizeBytes - resumedOffsets[i] - n
+					if remFileBytes < 0 {
+						remFileBytes = 0
+					}
+					e.completeReceiveFile(libraryID, peerRec.NodeID, remFileBytes)
+					e.emitStateChanged()
 				}
 			}
 		}

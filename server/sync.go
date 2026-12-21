@@ -115,6 +115,7 @@ func writeSyncError(w http.ResponseWriter, err error) {
 
 func (s *Server) registerSyncRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sync/overview", s.handleSyncOverview)
+	mux.HandleFunc("GET /api/v1/sync/progress", s.handleSyncProgress)
 	mux.HandleFunc("GET /api/v1/sync/requests", s.handleSyncRequests)
 	mux.HandleFunc("POST /api/v1/sync/requests/{requestID}/accept", s.handleSyncRequestAccept)
 	mux.HandleFunc("POST /api/v1/sync/requests/{requestID}/decline", s.handleSyncRequestDecline)
@@ -126,6 +127,7 @@ func (s *Server) registerSyncRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/start", s.handleSyncStartInitial)
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/unlink", s.handleSyncUnlinkPeer)
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/sync", s.handleSyncPeerNow)
+	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel", s.handleSyncCancelPeer)
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/resume", s.handleSyncResumeLibrary)
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/resolve-removed", s.handleSyncResolveRemoved)
 	mux.HandleFunc("POST /api/v1/sync/now", s.handleSyncNow)
@@ -166,12 +168,32 @@ func (s *Server) handleSyncOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteJSON(w, http.StatusOK, map[string]any{
-		"states":   states,
-		"guards":   guards,
-		"warnings": warnings,
-		"settings": s.currentSyncSettings(),
-		"paired":   ov.Paired,
+		"states":    states,
+		"guards":    guards,
+		"warnings":  warnings,
+		"settings":  s.currentSyncSettings(),
+		"paired":    ov.Paired,
+		"transfers": s.node.SyncProgress(),
 	})
+}
+
+func (s *Server) handleSyncProgress(w http.ResponseWriter, _ *http.Request) {
+	transfers := s.node.SyncProgress()
+	if transfers == nil {
+		transfers = []peersync.TransferProgress{}
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"transfers": transfers})
+}
+
+func (s *Server) handleSyncCancelPeer(w http.ResponseWriter, r *http.Request) {
+	lid := identity.LibraryID(r.PathValue("libraryID"))
+	nid := identity.NodeID(r.PathValue("nodeID"))
+	if !identity.ValidID(string(lid)) || !identity.ValidID(string(nid)) {
+		WriteJSONError(w, http.StatusBadRequest, "invalid libraryId or nodeId")
+		return
+	}
+	s.node.CancelPeerLibrarySync(lid, nid)
+	WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleSyncStates(w http.ResponseWriter, r *http.Request) {

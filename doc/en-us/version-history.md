@@ -1,5 +1,9 @@
 # Version history
 
+## v0.1.4
+
+Added live bidirectional peer-sync transfer progress tracking (`receiving` and `sending` directions, rolling throughput, resume indicators, privacy-safe basenames, and optional `Sync-Progress` batch hints) via `Engine.ActiveTransfers`, `Node.SyncProgress`, `Node.SubscribeSyncProgress`, `Node.CancelPeerLibrarySync`, Task Center `sync` job reconciliation, and local API routes (`GET /api/v1/sync/progress`, `POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`, and `transfers` in `GET /api/v1/sync/overview`). Fixed two resumable-transfer bugs: updating `.meta` with the sender's verified SHA-256 on the first chunk for fast-hash-first files (plus `HTTP 416` range resets and mid-transfer hash-drift detection) and persisting `initial_dedup_done` before file downloads during `StartInitialSync`, while replacing the global sync mutex with waitable per-`(peer, library)` serialization. No database schema migration is required. Go 1.27.5, MyGo v1.0.0-beta.14, and MyGo-UI v0.1.1 were checked and remain unchanged.
+
 ## v0.1.3
 
 Computer-to-computer sync now starts with a durable library-link request. The requester names its source library, the recipient receives an authenticated request and chooses a local target library, and both nodes receive sync permissions only after acceptance. Added the `/peer/v1/sync/requests` request, accept, and decline routes, matching local API routes, `media.db` v19 `sync_requests` storage, and idempotent two-node regression coverage. Go 1.27.5, MyGo v1.0.0-beta.14, and MyGo-UI v0.1.1 were checked and remain unchanged.
