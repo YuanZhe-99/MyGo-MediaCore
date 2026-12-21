@@ -15,7 +15,7 @@
 | `watcher` | Wait for consecutive stable observations · `Watcher.Poll` |
 | `organize` | Apply a previewed plan and journal reversible moves · `ApplyPlanWithProgress` |
 | `peer` | Pair devices, discover peers and authenticate mutual TLS requests · `Server.HandleAuthenticated`, `BrowseMetadata` |
-| `peersync` | Match files, resolve conflicts and synchronize mutually enabled libraries · `MatchManifests` |
+| `peersync` | Persist explicit library-link requests, let recipients choose a local library, match files, resolve conflicts, and synchronize mutually enabled libraries · `RequestLibrarySync`, `AcceptSyncRequest`, `MatchManifests` |
 | `backup` | Export scoped backups, restore copies and relay private operations · `ExportMetadataBundle` |
 | `resolver` | Rank authorized playback sources by device capabilities · `ResolveCandidatesWithCaps` |
 | `streaming` | Issue scoped tickets for Range requests and live transcoding · `NewManager` |

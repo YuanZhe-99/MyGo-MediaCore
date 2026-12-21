@@ -243,6 +243,54 @@ func pairNodes(t *testing.T, a, b *testNode, kindA, kindB string) {
 	}
 }
 
+func TestSyncRequestRecipientChoosesLibraryBeforePermissions(t *testing.T) {
+	ctx := context.Background()
+	clk := newTestClock()
+	a := newTestNode(t, "Requester", clk, storage.DeviceKindDesktop, 1<<20, "linux")
+	b := newTestNode(t, "Recipient", clk, storage.DeviceKindDesktop, 1<<20, "linux")
+	pairNodes(t, a, b, storage.DeviceKindDesktop, storage.DeviceKindDesktop)
+
+	source := createLib(t, a, "Source Movies")
+	first := createLib(t, b, "Unrelated")
+	target := createLib(t, b, "Source Movies")
+
+	req, err := a.eng.RequestLibrarySync(ctx, source.LibraryID, b.id.NodeID)
+	if err != nil {
+		t.Fatalf("RequestLibrarySync: %v", err)
+	}
+	if req.Status != storage.SyncRequestStatusPending || req.Direction != storage.SyncRequestDirectionOutgoing {
+		t.Fatalf("outgoing request = %+v", req)
+	}
+	pending, err := b.store.ListSyncLibraryRequests(ctx, storage.SyncRequestStatusPending)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("recipient pending requests = %+v, err=%v", pending, err)
+	}
+	if pending[0].SourceLibraryName != "Source Movies" || pending[0].LocalLibraryID != "" {
+		t.Fatalf("recipient request did not wait for a local choice: %+v", pending[0])
+	}
+
+	accepted, err := b.eng.AcceptSyncRequest(ctx, req.RequestID, target.LibraryID)
+	if err != nil {
+		t.Fatalf("AcceptSyncRequest: %v", err)
+	}
+	if accepted.Status != storage.SyncRequestStatusAccepted || accepted.LocalLibraryID != target.LibraryID {
+		t.Fatalf("accepted request = %+v", accepted)
+	}
+
+	aPerm, err := a.store.GetPeerLibraryPermission(ctx, b.id.NodeID, source.LibraryID)
+	if err != nil || aPerm.SyncMode != storage.SyncModeSync || aPerm.RemoteLibraryID != target.LibraryID {
+		t.Fatalf("requester permission = %+v, err=%v", aPerm, err)
+	}
+	bPerm, err := b.store.GetPeerLibraryPermission(ctx, a.id.NodeID, target.LibraryID)
+	if err != nil || bPerm.SyncMode != storage.SyncModeSync || bPerm.RemoteLibraryID != source.LibraryID {
+		t.Fatalf("recipient permission = %+v, err=%v", bPerm, err)
+	}
+	firstPerm, err := b.store.GetPeerLibraryPermission(ctx, a.id.NodeID, first.LibraryID)
+	if err != nil || firstPerm.SyncMode != storage.SyncModeOff {
+		t.Fatalf("unselected recipient library unexpectedly received sync permission: %+v, err=%v", firstPerm, err)
+	}
+}
+
 func createLib(t *testing.T, tn *testNode, name string) storage.Library {
 	t.Helper()
 	ctx := context.Background()

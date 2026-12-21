@@ -42,6 +42,39 @@ func (n *Node) SetPeerLibrarySyncMode(ctx context.Context, libraryID identity.Li
 	return n.peersync.SetPeerLibraryMode(ctx, libraryID, peerID, mode, remoteLibraryID, canAV1)
 }
 
+// RequestPeerLibrarySync creates a pending request for a paired desktop peer.
+// The peer must explicitly choose a local library and accept before either
+// node receives sync permission.
+// Inputs: the local source libraryID and paired peerID.
+// Returns: the durable outgoing request and any delivery error.
+func (n *Node) RequestPeerLibrarySync(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID) (storage.SyncLibraryRequest, error) {
+	return n.peersync.RequestLibrarySync(ctx, libraryID, peerID)
+}
+
+// ListSyncLibraryRequests returns pending and completed user-visible library
+// link requests, optionally filtered by status.
+// Inputs: ctx and an optional status such as "pending".
+// Returns: request records ordered newest first.
+func (n *Node) ListSyncLibraryRequests(ctx context.Context, status string) ([]storage.SyncLibraryRequest, error) {
+	return n.store.ListSyncLibraryRequests(ctx, status)
+}
+
+// AcceptSyncLibraryRequest accepts an incoming request after choosing a local
+// recipient library, then enables the mutually bound sync permissions.
+// Inputs: ctx, requestID, and the chosen local libraryID.
+// Returns: the accepted request or an error.
+func (n *Node) AcceptSyncLibraryRequest(ctx context.Context, requestID string, localLibraryID identity.LibraryID) (storage.SyncLibraryRequest, error) {
+	return n.peersync.AcceptSyncRequest(ctx, requestID, localLibraryID)
+}
+
+// DeclineSyncLibraryRequest declines an incoming library-link request and
+// informs the requester when the peer is reachable.
+// Inputs: ctx and requestID.
+// Returns: the declined request or an error.
+func (n *Node) DeclineSyncLibraryRequest(ctx context.Context, requestID string) (storage.SyncLibraryRequest, error) {
+	return n.peersync.DeclineSyncRequest(ctx, requestID)
+}
+
 // SetPeerLibraryEncodeDiffPolicy configures how independent alternate encodes
 // are handled for (libraryID, peerID) and clears prior keep-local skips.
 // Inputs: ctx, local libraryID, paired peerID, and policy name.

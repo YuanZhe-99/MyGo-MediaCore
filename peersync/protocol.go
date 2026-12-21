@@ -104,6 +104,9 @@ var (
 	ErrInvalidMode            = errors.New("peersync: invalid sync mode")
 	ErrInvalidPolicy          = errors.New("peersync: invalid encode diff policy")
 	ErrSyncForbidden          = errors.New("peersync: sync permission denied")
+	ErrSyncRequestNotFound    = errors.New("peersync: sync request not found")
+	ErrSyncRequestConflict    = errors.New("peersync: sync request is no longer pending")
+	ErrSyncRequestInvalid     = errors.New("peersync: invalid sync request")
 	ErrLibraryPaused          = errors.New("peersync: library sync paused by safety guard")
 	ErrRootOffline            = errors.New("peersync: library root is offline or unhealthy")
 	ErrRootStillUnhealthy     = errors.New("peersync: library root is still unhealthy")
@@ -491,6 +494,9 @@ type InitialSyncApplyResponse struct {
 // Side effects: registers HTTP handlers on srv's mux.
 func (e *Engine) RegisterPeerRoutes(srv *peer.Server) {
 	srv.HandleAuthenticated("GET /peer/v1/sync/libraries", e.handleSyncLibraries)
+	srv.HandleAuthenticated("POST /peer/v1/sync/requests", e.handleCreateSyncRequest)
+	srv.HandleAuthenticated("POST /peer/v1/sync/requests/{requestID}/accept", e.handleAcceptSyncRequest)
+	srv.HandleAuthenticated("POST /peer/v1/sync/requests/{requestID}/decline", e.handleDeclineSyncRequest)
 	srv.HandleAuthenticated("POST /peer/v1/sync/libraries/{libraryID}/bind", e.handleBindLibrary)
 	srv.HandleAuthenticated("GET /peer/v1/sync/libraries/{libraryID}/policy", e.handleGetPolicy)
 	srv.HandleAuthenticated("POST /peer/v1/sync/libraries/{libraryID}/fingerprint-index", e.handleFingerprintIndex)

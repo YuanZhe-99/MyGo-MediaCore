@@ -1,5 +1,9 @@
 # Version history
 
+## v0.1.3
+
+Computer-to-computer sync now starts with a durable library-link request. The requester names its source library, the recipient receives an authenticated request and chooses a local target library, and both nodes receive sync permissions only after acceptance. Added the `/peer/v1/sync/requests` request, accept, and decline routes, matching local API routes, `media.db` v19 `sync_requests` storage, and idempotent two-node regression coverage. Go 1.27.5, MyGo v1.0.0-beta.14, and MyGo-UI v0.1.1 were checked and remain unchanged.
+
 ## v0.1.2
 
 Library queries now combine search, browse grants, filters and ordering before pagination. The optional authenticated metadata browse route supplies sort keys and facet choices. Existing summaries gain an optional release date. Neither catalog synchronization nor database schemas change.

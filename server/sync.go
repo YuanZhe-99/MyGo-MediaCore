@@ -31,6 +31,41 @@ func (s *Server) currentSyncSettings() deviceSyncSettingsView {
 	}
 }
 
+func (s *Server) handleSyncRequests(w http.ResponseWriter, r *http.Request) {
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	requests, err := s.node.ListSyncLibraryRequests(r.Context(), status)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"requests": requests})
+}
+
+func (s *Server) handleSyncRequestAccept(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		LibraryID identity.LibraryID `json:"libraryId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil || !identity.ValidID(string(body.LibraryID)) {
+		WriteJSONError(w, http.StatusBadRequest, "invalid sync request acceptance")
+		return
+	}
+	req, err := s.node.AcceptSyncLibraryRequest(r.Context(), strings.TrimSpace(r.PathValue("requestID")), body.LibraryID)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleSyncRequestDecline(w http.ResponseWriter, r *http.Request) {
+	req, err := s.node.DeclineSyncLibraryRequest(r.Context(), strings.TrimSpace(r.PathValue("requestID")))
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, req)
+}
+
 func writeSyncError(w http.ResponseWriter, err error) {
 	if err == nil {
 		return
@@ -56,7 +91,13 @@ func writeSyncError(w http.ResponseWriter, err error) {
 		WriteJSONError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, peersync.ErrSyncForbidden):
 		WriteJSONError(w, http.StatusForbidden, "sync permission denied")
-	case errors.Is(err, peersync.ErrPlanNotFound), errors.Is(err, sql.ErrNoRows):
+	case errors.Is(err, peersync.ErrSyncRequestNotFound), errors.Is(err, sql.ErrNoRows):
+		WriteJSONError(w, http.StatusNotFound, "sync request not found")
+	case errors.Is(err, peersync.ErrSyncRequestConflict):
+		WriteJSONError(w, http.StatusConflict, "sync request is no longer pending")
+	case errors.Is(err, peersync.ErrSyncRequestInvalid):
+		WriteJSONError(w, http.StatusBadRequest, "invalid sync request")
+	case errors.Is(err, peersync.ErrPlanNotFound):
 		WriteJSONError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, peersync.ErrPlanStale):
 		WriteJSON(w, http.StatusConflict, map[string]string{"error": "plan_stale", "code": "plan_stale"})
@@ -74,6 +115,9 @@ func writeSyncError(w http.ResponseWriter, err error) {
 
 func (s *Server) registerSyncRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sync/overview", s.handleSyncOverview)
+	mux.HandleFunc("GET /api/v1/sync/requests", s.handleSyncRequests)
+	mux.HandleFunc("POST /api/v1/sync/requests/{requestID}/accept", s.handleSyncRequestAccept)
+	mux.HandleFunc("POST /api/v1/sync/requests/{requestID}/decline", s.handleSyncRequestDecline)
 	mux.HandleFunc("GET /api/v1/sync/states", s.handleSyncStates)
 	mux.HandleFunc("GET /api/v1/sync/guards", s.handleSyncGuards)
 	mux.HandleFunc("PUT /api/v1/sync/libraries/{libraryID}/peers/{nodeID}", s.handleSyncSetPeerMode)

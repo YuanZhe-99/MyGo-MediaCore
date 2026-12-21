@@ -966,6 +966,32 @@ ALTER TABLE media_files ADD COLUMN unit_kind TEXT NOT NULL DEFAULT 'feature';
 ALTER TABLE media_files ADD COLUMN unit_index INTEGER NOT NULL DEFAULT 0;
 `},
 	{version: 18, sql: downloadMigration},
+	{
+		version: 19,
+		sql: `
+CREATE TABLE IF NOT EXISTS sync_requests (
+	request_id          TEXT PRIMARY KEY,
+	peer_node_id        TEXT NOT NULL,
+	source_node_id      TEXT NOT NULL,
+	source_library_id   TEXT NOT NULL,
+	source_library_name TEXT NOT NULL DEFAULT '',
+	local_library_id    TEXT NOT NULL DEFAULT '',
+	local_library_name  TEXT NOT NULL DEFAULT '',
+	remote_library_id   TEXT NOT NULL DEFAULT '',
+	remote_library_name TEXT NOT NULL DEFAULT '',
+	direction           TEXT NOT NULL,
+	status              TEXT NOT NULL DEFAULT 'pending',
+	last_error          TEXT NOT NULL DEFAULT '',
+	created_at          INTEGER NOT NULL DEFAULT 0,
+	updated_at          INTEGER NOT NULL DEFAULT 0,
+	responded_at        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sync_requests_peer_status
+	ON sync_requests (peer_node_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sync_requests_local_status
+	ON sync_requests (local_library_id, status, updated_at DESC);
+`,
+	},
 }
 
 const libraryCols = `library_id, name, mode, organize_confirmed, organize_confirm_changes, path_template, unknown_year_label, missing_code_folder, part_format, auto_fetch, backup_mode, av1_enabled, sync_group_id, organize_template_rev, organize_template_node, move_sidecars, sanitize_filenames, fetch_source_scope, fetch_mode, policy_rev, policy_node, created_at, updated_at`

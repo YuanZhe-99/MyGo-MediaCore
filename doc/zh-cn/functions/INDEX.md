@@ -15,7 +15,7 @@
 | `watcher` | 等待连续稳定的文件观察结果 · `Watcher.Poll` |
 | `organize` | 应用已预览方案并记录可撤销移动 · `ApplyPlanWithProgress` |
 | `peer` | 设备配对、节点发现及双向 TLS 请求认证 · `Server.HandleAuthenticated`、`BrowseMetadata` |
-| `peersync` | 文件匹配、冲突处理和双方授权的媒体库同步 · `MatchManifests` |
+| `peersync` | 持久化显式媒体库绑定请求、让接收方选择本机媒体库、文件匹配、冲突处理和双方授权的媒体库同步 · `RequestLibrarySync`、`AcceptSyncRequest`、`MatchManifests` |
 | `backup` | 定向备份、恢复副本及中继用户操作 · `ExportMetadataBundle` |
 | `resolver` | 按设备能力对已授权播放来源排序 · `ResolveCandidatesWithCaps` |
 | `streaming` | 为范围读取和实时转码签发限权票据 · `NewManager` |

@@ -401,6 +401,9 @@ func (s *Store) RemovePairedPeer(ctx context.Context, peerNode identity.NodeID) 
 	if _, err := s.mediaDB.ExecContext(ctx, `DELETE FROM sync_deferred_ops WHERE peer_node_id = ?`, string(peerNode)); err != nil {
 		return err
 	}
+	if err := s.DeleteSyncLibraryRequestsForPeer(ctx, peerNode); err != nil {
+		return err
+	}
 	if _, err := s.mediaDB.ExecContext(ctx, `DELETE FROM paired_peers WHERE node_id = ?`, string(peerNode)); err != nil {
 		return err
 	}

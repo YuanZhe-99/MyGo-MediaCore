@@ -867,6 +867,21 @@ func (c *SyncClient) GetSyncLibraries(ctx context.Context, out any) error {
 	return c.DoJSON(ctx, http.MethodGet, "/peer/v1/sync/libraries", nil, out, 8<<20)
 }
 
+// CreateSyncRequest sends a user-visible library sync request to a paired PC.
+func (c *SyncClient) CreateSyncRequest(ctx context.Context, in, out any) error {
+	return c.DoJSON(ctx, http.MethodPost, "/peer/v1/sync/requests", in, out, 1<<20)
+}
+
+// AcceptSyncRequest confirms a request and names the recipient's selected library.
+func (c *SyncClient) AcceptSyncRequest(ctx context.Context, requestID string, in, out any) error {
+	return c.DoJSON(ctx, http.MethodPost, "/peer/v1/sync/requests/"+url.PathEscape(strings.TrimSpace(requestID))+"/accept", in, out, 1<<20)
+}
+
+// DeclineSyncRequest rejects a user-visible library sync request.
+func (c *SyncClient) DeclineSyncRequest(ctx context.Context, requestID string, out any) error {
+	return c.DoJSON(ctx, http.MethodPost, "/peer/v1/sync/requests/"+url.PathEscape(strings.TrimSpace(requestID))+"/decline", nil, out, 1<<20)
+}
+
 // BindSyncLibrary calls POST /peer/v1/sync/libraries/{libraryID}/bind.
 func (c *SyncClient) BindSyncLibrary(ctx context.Context, libraryID identity.LibraryID, in, out any) error {
 	return c.DoJSON(ctx, http.MethodPost, "/peer/v1/sync/libraries/"+string(libraryID)+"/bind", in, out, 1<<20)
