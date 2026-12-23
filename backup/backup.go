@@ -779,7 +779,7 @@ const maxUserdataScanPerPage = 5000
 
 func (r *receiver) handleUserdataOps(w http.ResponseWriter, req *http.Request) {
 	caller, ok := peer.CallerFromContext(req.Context())
-	if !ok || !caller.CanSyncUserdata {
+	if !ok {
 		http.Error(w, "userdata sync permission denied", http.StatusForbidden)
 		return
 	}
@@ -865,7 +865,7 @@ func (r *receiver) handleUserdataOps(w http.ResponseWriter, req *http.Request) {
 
 func (r *receiver) handleUserdataPush(w http.ResponseWriter, req *http.Request) {
 	caller, ok := peer.CallerFromContext(req.Context())
-	if !ok || !caller.CanSyncUserdata {
+	if !ok {
 		http.Error(w, "userdata sync permission denied", http.StatusForbidden)
 		return
 	}
@@ -906,7 +906,7 @@ func (r *receiver) handleUserdataPush(w http.ResponseWriter, req *http.Request) 
 // scope/permission changes trigger an automatic idempotent backfill pass so
 // previously filtered operations are never permanently missed.
 func PushUserdataToPeer(ctx context.Context, store *storage.Store, localID peer.Identity, remote storage.PairedPeer) (int, error) {
-	if !remote.CanSyncUserdata {
+	if _, err := store.GetPairedPeer(ctx, remote.NodeID); err != nil {
 		return 0, ErrUserdataForbidden
 	}
 	allowedLibs, err := store.AllowedBrowseLibraryIDs(ctx, remote.NodeID)
@@ -1986,7 +1986,7 @@ func RunRestoreDrill(ctx context.Context, store *storage.Store, localID peer.Ide
 // to trigger idempotent backfill replay, and advances the peer cursor cleanly
 // across filtered-out pages.
 func SyncUserdataFromPeer(ctx context.Context, store *storage.Store, localID peer.Identity, peerRec storage.PairedPeer) (int, error) {
-	if !peerRec.CanSyncUserdata {
+	if _, err := store.GetPairedPeer(ctx, peerRec.NodeID); err != nil {
 		return 0, ErrUserdataForbidden
 	}
 	allowedLibs, err := store.AllowedBrowseLibraryIDs(ctx, peerRec.NodeID)

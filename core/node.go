@@ -32,6 +32,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/scanner"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"github.com/YuanZhe-99/MyGo-MediaCore/streaming"
+	"github.com/YuanZhe-99/MyGo-MediaCore/updater"
 	"github.com/YuanZhe-99/MyGo-MediaCore/watcher"
 )
 
@@ -324,7 +325,12 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		OnStateChanged:   n.notify,
 		OnProgress:       n.onPeerSyncProgress,
 	})
-	n.peerSrv = peer.NewServer(pid, cfg.DisplayName, st, func(storage.PairedPeer) { n.notify() })
+	n.peerSrv = peer.NewServer(pid, cfg.DisplayName, st, func(pr storage.PairedPeer) {
+		n.notify()
+		if len(pr.EffectiveAddresses()) > 0 {
+			n.syncNewPeerAsync(pr.NodeID)
+		}
+	})
 	n.peerSrv.SetOnPeerUpdated(n.notify)
 	n.peerSrv.SetAdvertiseAddrs(cfg.PeerAdvertiseAddrs)
 	n.peerSrv.SetDeviceKind(peer.DefaultDeviceKind())
@@ -365,6 +371,9 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 	_, _ = st.ReconcileCatalog(ctx)
 	_, _ = st.PurgeExpiredCaches(ctx)
 	_, _, _ = optimizer.PurgeExpiredRecoveries(ctx, st)
+	if _, err := os.Stat(filepath.Join(dir, "db", ".schema-upgrading")); errors.Is(err, os.ErrNotExist) {
+		_, _, _ = updater.PruneBackups(dir, updater.DefaultMaxBackups)
+	}
 	if cfg.RemoteAccessEnabled {
 		if err := n.peerSrv.Start(cfg.PeerListenAddr); err == nil {
 			_ = n.discovery.Start(ctx)

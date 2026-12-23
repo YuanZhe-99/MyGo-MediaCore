@@ -1,5 +1,9 @@
 # Platform notes
 
+## Windows AV1 encoder probing and default peer grants
+
+On Windows ARM64, deterministic unit tests with a simulated FFmpeg binary verified `ProbeEncoders` using a `256x256` synthetic frame, concurrent probing, hardware-native `nv12` 8-bit fallback, and explicit rate-control arguments for `av1_nvenc` (`-rc vbr -cq`) and `av1_amf` (`-rc cqp -qp_i -qp_p`), alongside `HideWindow` subprocess spawning. Live NVIDIA NVENC and AMD AMF GPU hardware encoding remains unverified on this Windows ARM64 machine and requires physical Windows GPU testing. Paired-device default streaming, downloads, personal-data sync, desktop AV1 assistance, sync-request retry/cancel/failover, and automatic 7-snapshot retention passed across Go unit and two-node loopback suites on Windows ARM64.
+
 ## Library browsing and Android levels
 
 Two paired Windows ARM64 nodes exercised name and year ordering, unknown years, repeatable random pages, combined AV1, library, search and studio filters, a denied library and a 26-work local page boundary. An Android 16 ARM64 emulator browsed two libraries on a Windows node, selected a studio and played a 150-second AVC/AAC test pattern. The window reached 82% brightness and returned to its previous system value on exit. At 56% player volume Android reported −5 dB on both channels. Full and store debug APKs and AABs passed native checks, with the previously verified engine reused for full. Physical hardware was not tested.

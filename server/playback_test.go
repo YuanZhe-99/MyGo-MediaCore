@@ -11,7 +11,6 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/core"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
-	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
 
 func TestTwoNodeRemoteDirectPlayRangeProxyAndPermissionGuard(t *testing.T) {
@@ -67,11 +66,7 @@ func TestTwoNodeRemoteDirectPlayRangeProxyAndPermissionGuard(t *testing.T) {
 	if _, err := nodeA.PairWithPeer(ctx, inv.URI, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := nodeB.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{
-		NodeID: nodeA.Config().NodeID, LibraryID: libB.LibraryID, CanBrowse: true, CanPlay: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Paired peers stream immediately without any extra per-library permission call.
 	if _, err := nodeA.SyncAllPeers(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -100,10 +95,8 @@ func TestTwoNodeRemoteDirectPlayRangeProxyAndPermissionGuard(t *testing.T) {
 		t.Fatalf("remote Range stream = %d %q, want 206 %q", resp.StatusCode, string(chunk), string(payload[:16]))
 	}
 
-	// Revoke can_play on Node B -> immediate HTTP 403!
-	if err := nodeB.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{
-		NodeID: nodeA.Config().NodeID, LibraryID: libB.LibraryID, CanBrowse: true, CanPlay: false,
-	}); err != nil {
+	// Revoke peer on Node B -> immediate HTTP 403!
+	if err := nodeB.RevokePeer(ctx, nodeA.Config().NodeID); err != nil {
 		t.Fatal(err)
 	}
 	resp2, err := http.Get(sess.StreamURL)
@@ -112,6 +105,6 @@ func TestTwoNodeRemoteDirectPlayRangeProxyAndPermissionGuard(t *testing.T) {
 	}
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusForbidden {
-		t.Fatalf("after revoking can_play, status = %d, want 403", resp2.StatusCode)
+		t.Fatalf("after revoking peer, status = %d, want 403", resp2.StatusCode)
 	}
 }

@@ -66,6 +66,24 @@ func (s *Server) handleSyncRequestDecline(w http.ResponseWriter, r *http.Request
 	WriteJSON(w, http.StatusOK, req)
 }
 
+func (s *Server) handleSyncRequestRetry(w http.ResponseWriter, r *http.Request) {
+	req, err := s.node.RetrySyncLibraryRequest(r.Context(), strings.TrimSpace(r.PathValue("requestID")))
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, req)
+}
+
+func (s *Server) handleSyncRequestCancel(w http.ResponseWriter, r *http.Request) {
+	req, err := s.node.CancelSyncLibraryRequest(r.Context(), strings.TrimSpace(r.PathValue("requestID")))
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, req)
+}
+
 func writeSyncError(w http.ResponseWriter, err error) {
 	if err == nil {
 		return
@@ -119,6 +137,8 @@ func (s *Server) registerSyncRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sync/requests", s.handleSyncRequests)
 	mux.HandleFunc("POST /api/v1/sync/requests/{requestID}/accept", s.handleSyncRequestAccept)
 	mux.HandleFunc("POST /api/v1/sync/requests/{requestID}/decline", s.handleSyncRequestDecline)
+	mux.HandleFunc("POST /api/v1/sync/requests/{requestID}/retry", s.handleSyncRequestRetry)
+	mux.HandleFunc("POST /api/v1/sync/requests/{requestID}/cancel", s.handleSyncRequestCancel)
 	mux.HandleFunc("GET /api/v1/sync/states", s.handleSyncStates)
 	mux.HandleFunc("GET /api/v1/sync/guards", s.handleSyncGuards)
 	mux.HandleFunc("PUT /api/v1/sync/libraries/{libraryID}/peers/{nodeID}", s.handleSyncSetPeerMode)

@@ -164,11 +164,11 @@ func (s *Server) handlePeerUserdataPermission(w http.ResponseWriter, r *http.Req
 		WriteJSONError(w, http.StatusBadRequest, "invalid userdata permission payload")
 		return
 	}
-	if err := s.node.SetPeerUserdataPermission(r.Context(), nid, body.CanSyncUserdata); err != nil {
+	if err := s.node.SetPeerUserdataPermission(r.Context(), nid, true); err != nil {
 		WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	WriteJSON(w, http.StatusOK, map[string]any{"canSyncUserdata": body.CanSyncUserdata})
+	WriteJSON(w, http.StatusOK, map[string]any{"canSyncUserdata": true})
 }
 
 func (s *Server) handlePeerProbe(w http.ResponseWriter, r *http.Request) {

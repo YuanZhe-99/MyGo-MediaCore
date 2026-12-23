@@ -14,7 +14,7 @@ Write a purpose sentence on every type, function and method. For nontrivial decl
 
 ## Behavior contract
 
-The host owns naming, matching, localization, storage conventions and platform permissions. Preserve persisted identifiers. Use authenticated peers and independent library grants. Exclude provider-specific code and data. Use only public import paths for consumers. Obtain confirmation before changing a behavior contract. License is AGPL-3.0-only. Record upstream notices and preserve license boundaries.
+The host owns naming, matching, localization, storage conventions and platform permissions. Preserve persisted identifiers. Use authenticated peers where pairing grants streaming, downloads, personal-data sync and remote AV1 worker assistance across regular local libraries (excluding internal offline caches), while symmetric file sync requires explicit two-sided acceptance. Exclude provider-specific code and data. Use only public import paths for consumers. Obtain confirmation before changing a behavior contract. License is AGPL-3.0-only. Record upstream notices and preserve license boundaries.
 
 ## Working with MyGo-UI
 

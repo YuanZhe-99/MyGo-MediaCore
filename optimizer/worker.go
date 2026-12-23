@@ -104,7 +104,8 @@ func MountWorkerRoutes(srv *peer.Server, store *storage.Store, probeFn func(cont
 // MountWorkerRoutesWithRunner registers the complete mutual-TLS 1.3 distributed
 // AV1 worker endpoints (capabilities, job create with dedup, input upload,
 // lease-renewing status poll, verified output download, and cancel/cleanup).
-// Every route is strictly gated by can_av1 = 1 on peer_library_permissions.
+// Every paired peer authenticated over mTLS 1.3 is authorized automatically;
+// revoking a peer immediately denies access with HTTP 403.
 // Side effects: removes leftover job temp directories inside workDir on startup.
 func MountWorkerRoutesWithRunner(
 	srv *peer.Server,
@@ -240,18 +241,7 @@ func (wp *workerPool) authorizeCaller(w http.ResponseWriter, r *http.Request) (s
 		http.Error(w, "unauthorized", http.StatusForbidden)
 		return storage.PairedPeer{}, false
 	}
-	perms, err := wp.store.ListPeerLibraryPermissions(r.Context(), caller.NodeID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return storage.PairedPeer{}, false
-	}
-	for _, p := range perms {
-		if p.CanAV1 {
-			return caller, true
-		}
-	}
-	http.Error(w, "av1 permission denied", http.StatusForbidden)
-	return storage.PairedPeer{}, false
+	return caller, true
 }
 
 func (wp *workerPool) reapExpiredLocked(now time.Time) {
@@ -666,10 +656,11 @@ func FetchPeerCapabilities(ctx context.Context, localID peer.Identity, remote st
 	return rep, nil
 }
 
-// CanUseRemoteAV1 reports whether peerNodeID is authorized for can_av1 on libID.
-func CanUseRemoteAV1(ctx context.Context, store *storage.Store, peerNodeID identity.NodeID, libID identity.LibraryID) bool {
-	p, err := store.GetPeerLibraryPermission(ctx, peerNodeID, libID)
-	return err == nil && p.CanAV1
+// CanUseRemoteAV1 reports whether peerNodeID is a currently paired peer
+// authorized for remote AV1 worker assistance.
+func CanUseRemoteAV1(ctx context.Context, store *storage.Store, peerNodeID identity.NodeID, _ identity.LibraryID) bool {
+	_, err := store.GetPairedPeer(ctx, peerNodeID)
+	return err == nil
 }
 
 // RemoteRunner implements Runner by offloading trial and full AV1 encoding to

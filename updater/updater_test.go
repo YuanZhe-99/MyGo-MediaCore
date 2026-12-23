@@ -6,10 +6,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
@@ -210,5 +212,77 @@ func TestRollbackUpgradeRejectsCorruptBackupAndPreservesLiveDBs(t *testing.T) {
 				t.Fatalf("live database was altered by rejected rollback: got %+v", libs)
 			}
 		})
+	}
+}
+
+func TestPrepareSafeUpgradeAutoPrunesToMaxSeven(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	nodeID := identity.NewNodeID()
+	st, err := storage.Open(ctx, dataDir, nodeID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateLibrary(ctx, storage.Library{Name: "PruneLib", Roots: []string{t.TempDir()}}); err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	created := make([]string, 0, 10)
+	for i := 0; i < 10; i++ {
+		ver := fmt.Sprintf("0.1.%d", i)
+		dir, err := PrepareSafeUpgrade(ctx, st, dataDir, ver)
+		if err != nil {
+			t.Fatalf("PrepareSafeUpgrade(%s): %v", ver, err)
+		}
+		// Give each snapshot a deterministic, strictly increasing mtime so
+		// pruning order is unambiguous even on coarse filesystem clocks.
+		ts := baseTime.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(dir, ts, ts); err != nil {
+			t.Fatalf("Chtimes(%s): %v", dir, err)
+		}
+		created = append(created, dir)
+	}
+
+	backups, err := ListBackups(dataDir)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+	if len(backups) != DefaultMaxBackups {
+		t.Fatalf("expected %d backups kept after 10 upgrades, got %d (%v)", DefaultMaxBackups, len(backups), backups)
+	}
+	// Oldest 3 (0.1.0 .. 0.1.2) must be removed; newest 7 (0.1.3 .. 0.1.9) must remain valid.
+	for i := 0; i < 3; i++ {
+		if _, err := os.Stat(created[i]); !os.IsNotExist(err) {
+			t.Fatalf("expected oldest snapshot %s deleted, stat err=%v", filepath.Base(created[i]), err)
+		}
+	}
+	for i := 3; i < 10; i++ {
+		for _, dbName := range []string{"catalog.db", "media.db", "userdata.db"} {
+			if info, err := os.Stat(filepath.Join(created[i], dbName)); err != nil || info.Size() == 0 {
+				t.Fatalf("expected retained snapshot %s/%s non-empty, err=%v", filepath.Base(created[i]), dbName, err)
+			}
+		}
+	}
+
+	// PruneBackupsKeeping must always preserve protectedBase even if it is older.
+	oldProtected := created[3]
+	if err := os.Chtimes(oldProtected, baseTime.Add(-24*time.Hour), baseTime.Add(-24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	deleted, freed, err := PruneBackupsKeeping(dataDir, 3, filepath.Base(oldProtected))
+	if err != nil {
+		t.Fatalf("PruneBackupsKeeping: %v", err)
+	}
+	if deleted != 4 || freed <= 0 {
+		t.Fatalf("expected 4 deleted and freed>0 when trimming 7->3, got deleted=%d freed=%d", deleted, freed)
+	}
+	if _, err := os.Stat(oldProtected); err != nil {
+		t.Fatalf("expected protected snapshot preserved: %v", err)
+	}
+	after, err := ListBackups(dataDir)
+	if err != nil || len(after) != 3 {
+		t.Fatalf("expected 3 backups remaining, got %d err=%v", len(after), err)
 	}
 }

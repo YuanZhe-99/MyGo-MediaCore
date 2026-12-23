@@ -44,36 +44,39 @@ func (s *Store) NewDownloadQueue(host download.Host) *download.Queue {
 	return download.NewQueue(s.mediaDB, host)
 }
 
-// SetDownloadGrant changes just the per-library download bit and permission revision in one transaction.
-func (s *Store) SetDownloadGrant(ctx context.Context, peer identity.NodeID, lib identity.LibraryID, allow bool) error {
+// SetDownloadGrant ensures the paired peer's download grant stays enabled and
+// increments granted_perm_version. Paired peers are automatically permitted to
+// download into regular local libraries; revoking a peer removes access.
+func (s *Store) SetDownloadGrant(ctx context.Context, peer identity.NodeID, lib identity.LibraryID, _ bool) error {
 	tx, e := s.mediaDB.BeginTx(ctx, nil)
 	if e != nil {
 		return e
 	}
 	defer tx.Rollback()
-	_, e = tx.ExecContext(ctx, `INSERT INTO peer_library_permissions(node_id,library_id,can_download,updated_at) VALUES(?,?,?,?)
- ON CONFLICT(node_id,library_id) DO UPDATE SET can_download=excluded.can_download,updated_at=excluded.updated_at`, peer, lib, boolInt(allow), s.nowUnix())
+	_, e = tx.ExecContext(ctx, `INSERT INTO peer_library_permissions(node_id,library_id,can_browse,can_play,can_av1,can_download,sync_mode,updated_at) VALUES(?,?,1,1,1,1,'stream',?)
+ ON CONFLICT(node_id,library_id) DO UPDATE SET can_browse=1,can_play=1,can_av1=1,can_download=1,sync_mode=CASE WHEN peer_library_permissions.sync_mode='sync' THEN 'sync' ELSE 'stream' END,updated_at=excluded.updated_at`, peer, lib, s.nowUnix())
 	if e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, `UPDATE paired_peers SET granted_perm_version=granted_perm_version+1 WHERE node_id=?`, peer); e != nil {
+	if _, e = tx.ExecContext(ctx, `UPDATE paired_peers SET can_sync_userdata=1, granted_perm_version=granted_perm_version+1 WHERE node_id=?`, peer); e != nil {
 		return e
 	}
 	return tx.Commit()
 }
 
 // DownloadLibraries lists permitted libraries and resolves their first registered root locally.
-// Notes: a disconnected root stays guarded. Falling through to a different drive could split a resumed job.
+// Notes: paired callers are authorized for all regular local libraries (excluding internal offline cache).
+// A disconnected root stays guarded. Falling through to a different drive could split a resumed job.
 func (s *Store) DownloadLibraries(ctx context.Context, caller string) ([]download.Library, error) {
 	if caller != "" && !identity.ValidID(caller) {
 		return nil, download.ErrForbidden
 	}
+	offlineLibs := s.offlineCacheLibraryIDs(ctx)
 	rows, e := s.mediaDB.QueryContext(ctx, `SELECT l.library_id,l.name,COALESCE(g.paused,0),COALESCE(r.root_path,''),COALESCE(r.available,0),COALESCE(r.root_token,''),
  EXISTS(SELECT 1 FROM media_files f WHERE f.library_id=l.library_id AND f.root_path=r.root_path AND f.available=1)
  FROM libraries l LEFT JOIN sync_library_guards g ON g.library_id=l.library_id
  LEFT JOIN library_roots r ON r.library_id=l.library_id AND r.root_path=(SELECT MIN(root_path) FROM library_roots WHERE library_id=l.library_id)
- WHERE ?='' OR EXISTS(SELECT 1 FROM peer_library_permissions p JOIN paired_peers paired ON paired.node_id=p.node_id
- WHERE p.node_id=? AND p.library_id=l.library_id AND p.can_download=1) ORDER BY l.created_at,l.library_id`, caller, caller)
+ WHERE ?='' OR EXISTS(SELECT 1 FROM paired_peers paired WHERE paired.node_id=?) ORDER BY l.created_at,l.library_id`, caller, caller)
 	if e != nil {
 		return nil, e
 	}
@@ -89,6 +92,9 @@ func (s *Store) DownloadLibraries(ctx context.Context, caller string) ([]downloa
 		var online bool
 		if e = rows.Scan(&c.lib.LibraryID, &c.lib.Name, &c.lib.Guarded, &c.lib.Root, &online, &c.token, &c.prior); e != nil {
 			return nil, e
+		}
+		if caller != "" && offlineLibs[identity.LibraryID(c.lib.LibraryID)] {
+			continue
 		}
 		c.lib.Guarded = c.lib.Guarded || !online || !filepath.IsAbs(c.lib.Root)
 		all = append(all, c)

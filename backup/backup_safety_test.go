@@ -339,33 +339,30 @@ func TestUserdataSyncAuthScopeAndPaginationOver500(t *testing.T) {
 	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mShared, EditionID: edS.EditionID, LibraryID: libA.LibraryID, RootPath: libA.Roots[0], RelPath: "s.mp4", Available: true})
 	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mHidden, EditionID: edH.EditionID, LibraryID: libHidden.LibraryID, RootPath: libHidden.Roots[0], RelPath: "h.mp4", Available: true})
 
-	// 1. Without CanSyncUserdata -> both push and pull return ErrUserdataForbidden.
-	peerBOnA, _ := stA.GetPairedPeer(ctx, idB.NodeID)
-	peerAOnB, _ := stB.GetPairedPeer(ctx, idA.NodeID)
-	if _, err := PushUserdataToPeer(ctx, stA, idA, peerBOnA); !errors.Is(err, ErrUserdataForbidden) {
-		t.Fatalf("expected ErrUserdataForbidden on push, got %v", err)
+	// 1. Revoked/unpaired peer -> both push and pull return ErrUserdataForbidden;
+	// paired peers automatically have personal-data sync and regular-library access.
+	unknownPeer := storage.PairedPeer{NodeID: identity.NewNodeID(), Address: "127.0.0.1:1", CertSHA256: "00"}
+	if _, err := PushUserdataToPeer(ctx, stA, idA, unknownPeer); !errors.Is(err, ErrUserdataForbidden) {
+		t.Fatalf("expected ErrUserdataForbidden on push to unpaired peer, got %v", err)
 	}
-	if _, err := SyncUserdataFromPeer(ctx, stB, idB, peerAOnB); !errors.Is(err, ErrUserdataForbidden) {
-		t.Fatalf("expected ErrUserdataForbidden on pull, got %v", err)
+	if _, err := SyncUserdataFromPeer(ctx, stB, idB, unknownPeer); !errors.Is(err, ErrUserdataForbidden) {
+		t.Fatalf("expected ErrUserdataForbidden on pull from unpaired peer, got %v", err)
 	}
 
-	// Grant CanSyncUserdata on both sides, and CanBrowse ONLY on libA (NOT libHidden).
-	_ = stA.SetPeerUserdataPermission(ctx, idB.NodeID, true)
-	_ = stB.SetPeerUserdataPermission(ctx, idA.NodeID, true)
-	_ = stA.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{NodeID: idB.NodeID, LibraryID: libA.LibraryID, CanBrowse: true})
+	// Paired peers share regular libraries automatically without manual toggles.
 	_, _ = stA.UpsertLocalCatalogEntry(ctx, mShared, libA.LibraryID, "std", "SHR-001", storage.AvailabilityAvailable, 1)
 	_, _ = stA.UpsertLocalCatalogEntry(ctx, mHidden, libHidden.LibraryID, "std", "HID-001", storage.AvailabilityAvailable, 1)
 	syncAuthorizedCatalog(t, stA, stB, idA.NodeID, idB.NodeID)
 
-	// 2. Library scope: hidden work's favorite must NOT be pulled by B; shared work's progress (with playCount=2) MUST be pulled!
-	_, _ = stA.SetFavorite(ctx, mHidden, true, 5, "Secret")
+	// 2. Both libraries' userdata sync automatically once paired; progress (with playCount=1) MUST be pulled!
+	_, _ = stA.SetFavorite(ctx, mHidden, true, 5, "SecondLib")
 	_, _ = stA.RecordEditionProgress(ctx, mShared, edS.EditionID, 60000, 60000, true) // playCount=1
-	peerAOnB, _ = stB.GetPairedPeer(ctx, idA.NodeID)
+	peerAOnB, _ := stB.GetPairedPeer(ctx, idA.NodeID)
 	if _, err := SyncUserdataFromPeer(ctx, stB, idB, peerAOnB); err != nil {
 		t.Fatalf("SyncUserdataFromPeer: %v", err)
 	}
-	if favH, _ := stB.GetFavorite(ctx, mHidden); favH.Favored {
-		t.Fatal("hidden library favorite leaked to peer B!")
+	if favH, _ := stB.GetFavorite(ctx, mHidden); !favH.Favored || favH.Note != "SecondLib" {
+		t.Fatalf("paired second library favorite not synced: %+v", favH)
 	}
 	if progS, _ := stB.GetEditionProgress(ctx, edS.EditionID); progS.PlayCount != 1 || !progS.Completed {
 		t.Fatalf("expected playCount=1 completed=true on B, got %+v", progS)

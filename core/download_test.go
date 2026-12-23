@@ -57,7 +57,7 @@ func pairedDownloads(t *testing.T) (*Node, *Node, storage.Library) {
 	return source, target, lib
 }
 
-// TestPairedDownloads covers default denial, independent grants, locked roots, offline replay and revocation.
+// TestPairedDownloads covers default paired download authorization, locked roots, offline replay and revocation.
 func TestPairedDownloads(t *testing.T) {
 	ctx := t.Context()
 	a, b, lib := pairedDownloads(t)
@@ -65,21 +65,13 @@ func TestPairedDownloads(t *testing.T) {
 	q := a.Downloads.Queue
 	dest := string(bid)
 	r := download.Request{RequestID: download.NewID(), LibraryID: string(lib.LibraryID), URI: "https://example.org/sample.mp4"}
-	if _, e := q.Dispatch(ctx, dest, r); !errors.Is(e, download.ErrForbidden) {
-		t.Fatal("default grant", e)
-	}
-	if e := b.SetDownloadGrant(ctx, aid, lib.LibraryID, true); e != nil {
-		t.Fatal(e)
-	}
+	// Paired peer automatically has stream, AV1, and download access on newly created libraries.
 	p, e := b.store.GetPeerLibraryPermission(ctx, aid, lib.LibraryID)
-	if e != nil || !p.CanDownload || p.CanPlay || p.CanBrowse || p.CanSync {
-		t.Fatal("grant leaked", p, e)
+	if e != nil || !p.CanDownload || !p.CanPlay || !p.CanBrowse || !p.CanAV1 || p.CanSync || p.SyncMode != storage.SyncModeStream {
+		t.Fatal("expected default paired stream+download+av1 grant", p, e)
 	}
-	if p, e = b.store.SetPeerLibrarySyncMode(ctx, aid, lib.LibraryID, storage.SyncModeStream, "", "", false); e != nil || !p.CanDownload || !p.CanPlay {
-		t.Fatal("stream changed grant", p, e)
-	}
-	if p, e = b.store.SetPeerLibrarySyncMode(ctx, aid, lib.LibraryID, storage.SyncModeOff, "", "", false); e != nil || !p.CanDownload || p.CanPlay {
-		t.Fatal("mode off changed grant", p, e)
+	if _, e = b.store.SetPeerLibrarySyncMode(ctx, aid, lib.LibraryID, storage.SyncModeOff, "", "", false); e == nil {
+		t.Fatal("expected SyncModeOff rejected for paired peer")
 	}
 	if e = b.store.UpsertSyncLibraryGuard(ctx, storage.SyncLibraryGuard{LibraryID: lib.LibraryID, Paused: true}); e != nil {
 		t.Fatal(e)
@@ -140,11 +132,9 @@ func TestPairedDownloads(t *testing.T) {
 	if e != nil || len(records) != 2 || records[0].RequestID != r.RequestID || records[1].State != download.Paused {
 		t.Fatal("replay", records, e)
 	}
-	if e = b.SetDownloadGrant(ctx, aid, lib.LibraryID, false); e != nil {
+	// Revoking peer B removes trust, clears target jobs, and denies subsequent dispatches.
+	if e = b.RevokePeer(ctx, aid); e != nil {
 		t.Fatal(e)
-	}
-	if all, e := q.Refresh(ctx, dest); e != nil || len(all) != 0 {
-		t.Fatal("revoked offer", all, e)
 	}
 	if tasks, e := b.Downloads.Queue.List(ctx, ""); e != nil || len(tasks) != 0 {
 		t.Fatal("revoked jobs", tasks, e)
@@ -253,10 +243,7 @@ func TestLivePairedDownloads(t *testing.T) {
 		}
 		t.Log("mTLS Range", resp.StatusCode, len(buf))
 	}
-	read(files[0], 403)
-	if _, e = b.store.SetPeerLibrarySyncMode(ctx, aid, lib.LibraryID, storage.SyncModeStream, "", "", false); e != nil {
-		t.Fatal(e)
-	}
+	// Paired peers can immediately stream completed downloads without toggling extra permissions.
 	read(files[0], 206)
 	// The fully staged torrent exercises verification and seeding without contacting a public swarm.
 	var pieces []byte

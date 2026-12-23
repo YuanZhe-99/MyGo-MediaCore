@@ -60,8 +60,8 @@ func TestLegacyPermissionUpdate(t *testing.T) {
 			}
 		}
 	}
-	put("permissions", `{"canPlay":true}`, false)
-	put("permissions", `{"canPlay":true,"canDownload":true}`, false)
+	put("permissions", `{"canPlay":true}`, true)
+	put("permissions", `{"canPlay":true,"canDownload":false}`, true)
 	put("downloads", `{"allowed":true}`, true)
 	job, err := n.Downloads.Queue.Submit(ctx, string(peer), download.Request{RequestID: download.NewID(), LibraryID: string(lib.LibraryID), URI: "https://example.org/video.mp4"})
 	if err != nil {
@@ -72,9 +72,13 @@ func TestLegacyPermissionUpdate(t *testing.T) {
 	if rows, err := n.Downloads.Queue.List(ctx, string(peer)); err != nil || len(rows) != 1 || rows[0].ID != job.ID {
 		t.Fatal("queued work lost", rows, err)
 	}
-	put("downloads", `{"allowed":false}`, false)
+	// Paired peer retains download access until the peer itself is revoked.
+	put("downloads", `{"allowed":false}`, true)
+	if err := n.RevokePeer(ctx, peer); err != nil {
+		t.Fatal(err)
+	}
 	if rows, err := n.Downloads.Queue.List(ctx, ""); err != nil || len(rows) != 0 {
-		t.Fatal("revocation ignored", rows, err)
+		t.Fatal("peer revocation did not clear queued jobs", rows, err)
 	}
 }
 

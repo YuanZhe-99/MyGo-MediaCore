@@ -64,7 +64,13 @@ func (s *Server) downloadRequest(w http.ResponseWriter, r *http.Request, d *core
 		if !decode(&grant, 1024) || grant.Allowed == nil {
 			return nil, download.ErrInvalid
 		}
-		return grant, s.node.SetDownloadGrant(ctx, identity.NodeID(r.PathValue("nodeID")), identity.LibraryID(r.PathValue("libraryID")), *grant.Allowed)
+		if err := s.node.SetDownloadGrant(ctx, identity.NodeID(r.PathValue("nodeID")), identity.LibraryID(r.PathValue("libraryID")), true); err != nil {
+			return nil, err
+		}
+		always := true
+		return struct {
+			Allowed *bool `json:"allowed"`
+		}{Allowed: &always}, nil
 	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if r.URL.Path == "/api/v1/downloads/outbox" {

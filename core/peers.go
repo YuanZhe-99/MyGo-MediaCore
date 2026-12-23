@@ -300,7 +300,27 @@ func (n *Node) PairWithPeerAddrs(ctx context.Context, addrs []string, code, expe
 		return storage.PairedPeer{}, err
 	}
 	n.notify()
+	n.syncNewPeerAsync(rec.NodeID)
 	return rec, nil
+}
+
+// syncNewPeerAsync triggers an immediate best-effort catalog, personal-data,
+// and download-target refresh for a newly paired peer so its libraries are
+// ready for streaming and downloads right away.
+func (n *Node) syncNewPeerAsync(peerID identity.NodeID) {
+	if peerID == "" {
+		return
+	}
+	n.runTrackedBg(func(bg context.Context) {
+		pctx, cancel := context.WithTimeout(bg, 15*time.Second)
+		defer cancel()
+		_, _ = n.SyncPeer(pctx, peerID)
+		_ = n.syncUserdataForPeer(pctx, peerID)
+		if n.Downloads != nil {
+			_, _ = n.Downloads.Queue.Refresh(pctx, string(peerID))
+		}
+		n.notify()
+	})
 }
 
 // SetPeerAddresses replaces peerNodeID's stored address list (e.g. LAN,
@@ -361,10 +381,9 @@ func (n *Node) SetPeerLibraryPermission(ctx context.Context, perm storage.PeerLi
 	return nil
 }
 
-// SetPeerUserdataPermission toggles the independent user-data sync grant for
-// peerNodeID (deny-by-default).
-func (n *Node) SetPeerUserdataPermission(ctx context.Context, peerNodeID identity.NodeID, allowed bool) error {
-	if err := n.store.SetPeerUserdataPermission(ctx, peerNodeID, allowed); err != nil {
+// SetPeerUserdataPermission keeps personal-data sync enabled for peerNodeID.
+func (n *Node) SetPeerUserdataPermission(ctx context.Context, peerNodeID identity.NodeID, _ bool) error {
+	if err := n.store.SetPeerUserdataPermission(ctx, peerNodeID, true); err != nil {
 		return err
 	}
 	n.notify()
@@ -396,6 +415,12 @@ func (n *Node) ProbePeer(ctx context.Context, peerNodeID identity.NodeID) (int, 
 	_ = n.store.SetPeerRTT(ctx, peerNodeID, info.RTTMs)
 	n.setPeerRTTTime(peerNodeID, n.clock().UTC())
 	n.Downloads.replay(peerNodeID)
+	if n.peersync != nil {
+		pid := peerNodeID
+		n.runTrackedBg(func(bg context.Context) {
+			n.peersync.RetryPendingOutgoingRequests(bg, pid)
+		})
+	}
 	_ = n.store.SetPeerOnline(ctx, peerNodeID, true)
 	n.notify()
 	return info.RTTMs, nil
@@ -501,7 +526,7 @@ func (n *Node) SyncCycle(ctx context.Context) {
 	_, _ = n.SyncAllPeers(ctx)
 	_ = n.runPeerSyncCycle(ctx)
 	for _, p := range peers {
-		if !p.CanSyncUserdata || p.Address == "" {
+		if len(p.EffectiveAddresses()) == 0 {
 			continue
 		}
 		fresh, err := n.store.GetPairedPeer(ctx, p.NodeID)

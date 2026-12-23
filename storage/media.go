@@ -992,6 +992,34 @@ CREATE INDEX IF NOT EXISTS idx_sync_requests_local_status
 	ON sync_requests (local_library_id, status, updated_at DESC);
 `,
 	},
+	{
+		version: 20,
+		sql: `
+UPDATE paired_peers
+SET can_sync_userdata = 1,
+    granted_perm_version = granted_perm_version + 1;
+
+INSERT OR IGNORE INTO peer_library_permissions (
+	node_id, library_id, can_browse, can_play, can_edit, can_backup,
+	can_av1, can_files, can_download, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at
+)
+SELECT pp.node_id, l.library_id, 1, 1, 0, 0, 1, 0, 1, 'stream', '', '', 0, 0
+FROM paired_peers pp
+CROSS JOIN libraries l
+WHERE NOT EXISTS (
+	SELECT 1 FROM library_roots lr
+	WHERE lr.library_id = l.library_id
+	  AND LOWER(REPLACE(lr.root_path, '\', '/')) LIKE '%/cache/offline'
+);
+
+UPDATE peer_library_permissions
+SET can_browse   = 1,
+    can_play     = 1,
+    can_av1      = 1,
+    can_download = 1,
+    sync_mode    = CASE WHEN sync_mode = 'sync' THEN 'sync' ELSE 'stream' END;
+`,
+	},
 }
 
 const libraryCols = `library_id, name, mode, organize_confirmed, organize_confirm_changes, path_template, unknown_year_label, missing_code_folder, part_format, auto_fetch, backup_mode, av1_enabled, sync_group_id, organize_template_rev, organize_template_node, move_sidecars, sanitize_filenames, fetch_source_scope, fetch_mode, policy_rev, policy_node, created_at, updated_at`
@@ -1096,6 +1124,20 @@ func (s *Store) CreateLibrary(ctx context.Context, lib Library) (Library, error)
 		cleanRoots = append(cleanRoots, clean)
 	}
 	lib.Roots = cleanRoots
+	if !s.isOfflineCacheLibraryRoots(cleanRoots) {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO peer_library_permissions (
+				node_id, library_id, can_browse, can_play, can_edit, can_backup,
+				can_av1, can_files, can_download, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at
+			)
+			SELECT node_id, ?, 1, 1, 0, 0, 1, 0, 1, 'stream', '', '', 0, ?
+			FROM paired_peers`, string(lib.LibraryID), now); err != nil {
+			return Library{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE paired_peers SET granted_perm_version = granted_perm_version + 1`); err != nil {
+			return Library{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return Library{}, err
 	}

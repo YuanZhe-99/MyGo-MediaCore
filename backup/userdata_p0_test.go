@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -40,88 +42,86 @@ func syncAuthorizedCatalog(t *testing.T, src, dst *storage.Store, srcNode, dstNo
 
 func TestUserdataPushNeverLeaksUnsharedLibraryAndReceiverRejectsUnknown(t *testing.T) {
 	ctx := context.Background()
-	idA, idB, stA, stB, _, _, libA, libB, _, srvB, _, _ := setupTwoBackupNodes(t)
-	libHidden, err := stA.CreateLibrary(ctx, storage.Library{Name: "A-Hidden", Roots: []string{t.TempDir()}})
+	idA, idB, stA, stB, _, _, libA, _, _, srvB, _, _ := setupTwoBackupNodes(t)
+	// Internal offline cache library (<dataDir>/cache/offline) must NEVER be shared with peers.
+	offlineDir := filepath.Join(stA.Dir(), "cache", "offline")
+	if err := os.MkdirAll(offlineDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	libOffline, err := stA.CreateLibrary(ctx, storage.Library{Name: "Offline Cache", Roots: []string{offlineDir}})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// A shares ONLY libA with B; B shares libB with A; both enable CanSyncUserdata.
-	_ = stA.SetPeerUserdataPermission(ctx, idB.NodeID, true)
-	_ = stB.SetPeerUserdataPermission(ctx, idA.NodeID, true)
-	_ = stA.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{NodeID: idB.NodeID, LibraryID: libA.LibraryID, CanBrowse: true})
-	_ = stB.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{NodeID: idA.NodeID, LibraryID: libB.LibraryID, CanBrowse: true})
-
 	mShared, _ := identity.MediaIDForCode("std", "SHR-101")
-	mHidden, _ := identity.MediaIDForCode("std", "HID-101")
+	mOfflineOnly, _ := identity.MediaIDForCode("std", "HID-101")
 	mFilelessShared, _ := identity.MediaIDForCode("std", "FLS-101")
-	mFilelessHidden, _ := identity.MediaIDForCode("std", "FLH-101")
+	mUnowned, _ := identity.MediaIDForCode("std", "FLH-101")
 
 	_, _ = stA.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: mShared, Namespace: "std", Code: "SHR-101", Title: "Shared", Source: storage.SourceUser})
-	_, _ = stA.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: mHidden, Namespace: "std", Code: "HID-101", Title: "Hidden", Source: storage.SourceUser})
+	_, _ = stA.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: mOfflineOnly, Namespace: "std", Code: "HID-101", Title: "OfflineOnly", Source: storage.SourceUser})
 	_, _ = stA.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: mFilelessShared, Namespace: "std", Code: "FLS-101", Title: "Fileless Shared", Source: storage.SourceUser})
-	_, _ = stA.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: mFilelessHidden, Namespace: "std", Code: "FLH-101", Title: "Fileless Hidden", Source: storage.SourceUser})
+	_, _ = stA.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: mUnowned, Namespace: "std", Code: "FLH-101", Title: "Unowned", Source: storage.SourceUser})
 
 	edS, _ := stA.AddEdition(ctx, identity.Edition{MediaID: mShared, Label: "Original", DurationMs: 60000})
-	edH, _ := stA.AddEdition(ctx, identity.Edition{MediaID: mHidden, Label: "Original", DurationMs: 60000})
+	edH, _ := stA.AddEdition(ctx, identity.Edition{MediaID: mOfflineOnly, Label: "Original", DurationMs: 60000})
 	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mShared, EditionID: edS.EditionID, LibraryID: libA.LibraryID, RootPath: libA.Roots[0], RelPath: "s.mp4", Available: true})
-	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mHidden, EditionID: edH.EditionID, LibraryID: libHidden.LibraryID, RootPath: libHidden.Roots[0], RelPath: "h.mp4", Available: true})
+	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mOfflineOnly, EditionID: edH.EditionID, LibraryID: libOffline.LibraryID, RootPath: offlineDir, RelPath: "h.mp4", FileRole: identity.FileRoleOfflineCache, Available: true})
 
 	_, _ = stA.UpsertLocalCatalogEntry(ctx, mShared, libA.LibraryID, "std", "SHR-101", storage.AvailabilityAvailable, 1)
-	_, _ = stA.UpsertLocalCatalogEntry(ctx, mHidden, libHidden.LibraryID, "std", "HID-101", storage.AvailabilityAvailable, 1)
+	_, _ = stA.UpsertLocalCatalogEntry(ctx, mOfflineOnly, libOffline.LibraryID, "std", "HID-101", storage.AvailabilityAvailable, 1)
 	_, _ = stA.UpsertLocalCatalogEntry(ctx, mFilelessShared, libA.LibraryID, "std", "FLS-101", storage.AvailabilityAvailable, 1)
-	_, _ = stA.UpsertLocalCatalogEntry(ctx, mFilelessHidden, libHidden.LibraryID, "std", "FLH-101", storage.AvailabilityAvailable, 1)
 
 	syncAuthorizedCatalog(t, stA, stB, idA.NodeID, idB.NodeID)
 	syncAuthorizedCatalog(t, stB, stA, idB.NodeID, idA.NodeID)
 
-	// Record hidden favorite/note, hidden progress/history, hidden custom list, and fileless hidden favorite.
-	_, _ = stA.SetFavorite(ctx, mHidden, true, 5, "Secret")
-	_, _ = stA.RecordEditionProgress(ctx, mHidden, edH.EditionID, 12000, 60000, false)
-	_, _ = stA.SetFavorite(ctx, mFilelessHidden, true, 5, "HiddenFileless")
+	// Record offline-cache-only favorite/note, progress, custom list, and unowned favorite.
+	_, _ = stA.SetFavorite(ctx, mOfflineOnly, true, 5, "Secret")
+	_, _ = stA.RecordEditionProgress(ctx, mOfflineOnly, edH.EditionID, 12000, 60000, false)
+	_, _ = stA.SetFavorite(ctx, mUnowned, true, 5, "HiddenUnowned")
 	secretList, err := stA.CreateCustomList(ctx, "SecretOnlyList")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stA.SetCustomListItem(ctx, secretList.ListID, mHidden, true); err != nil {
+	if err := stA.SetCustomListItem(ctx, secretList.ListID, mOfflineOnly, true); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. Pull B <- A must not receive hidden work or hidden list.
+	// 1. Pull B <- A must not receive offline-cache-only work or list.
 	peerAOnB, _ := stB.GetPairedPeer(ctx, idA.NodeID)
 	if _, err := SyncUserdataFromPeer(ctx, stB, idB, peerAOnB); err != nil {
 		t.Fatalf("SyncUserdataFromPeer: %v", err)
 	}
-	if favH, _ := stB.GetFavorite(ctx, mHidden); favH.Favored || favH.Note != "" {
-		t.Fatalf("hidden work leaked on pull: %+v", favH)
+	if favH, _ := stB.GetFavorite(ctx, mOfflineOnly); favH.Favored || favH.Note != "" {
+		t.Fatalf("offline-cache work leaked on pull: %+v", favH)
 	}
 	if progH, _ := stB.GetEditionProgress(ctx, edH.EditionID); progH.PositionMs != 0 {
-		t.Fatalf("hidden progress leaked on pull: %+v", progH)
+		t.Fatalf("offline-cache progress leaked on pull: %+v", progH)
 	}
 
-	// 2. Push A -> B MUST filter hidden work on sender before sending!
+	// 2. Push A -> B MUST filter offline-cache/unowned works on sender before sending!
 	peerBOnA, _ := stA.GetPairedPeer(ctx, idB.NodeID)
 	pushed, err := PushUserdataToPeer(ctx, stA, idA, peerBOnA)
 	if err != nil {
 		t.Fatalf("PushUserdataToPeer: %v", err)
 	}
 	if pushed != 0 {
-		t.Fatalf("push applied=%d, want 0 (hidden library ops leaked!)", pushed)
+		t.Fatalf("push applied=%d, want 0 (offline/unowned ops leaked!)", pushed)
 	}
-	if favH, _ := stB.GetFavorite(ctx, mHidden); favH.Favored || favH.Note != "" {
-		t.Fatalf("hidden favorite/note leaked on push: %+v", favH)
+	if favH, _ := stB.GetFavorite(ctx, mOfflineOnly); favH.Favored || favH.Note != "" {
+		t.Fatalf("offline favorite/note leaked on push: %+v", favH)
 	}
-	if favFH, _ := stB.GetFavorite(ctx, mFilelessHidden); favFH.Favored || favFH.Note != "" {
-		t.Fatalf("hidden fileless favorite leaked on push: %+v", favFH)
+	if favFH, _ := stB.GetFavorite(ctx, mUnowned); favFH.Favored || favFH.Note != "" {
+		t.Fatalf("unowned favorite leaked on push: %+v", favFH)
 	}
 	if progH, _ := stB.GetEditionProgress(ctx, edH.EditionID); progH.PositionMs != 0 {
-		t.Fatalf("hidden progress leaked on push: %+v", progH)
+		t.Fatalf("offline progress leaked on push: %+v", progH)
 	}
 	if listsB, _ := stB.ListCustomLists(ctx); len(listsB) != 0 {
-		t.Fatalf("hidden-only custom list leaked to B: %+v", listsB)
+		t.Fatalf("offline-only custom list leaked to B: %+v", listsB)
 	}
 
-	// 3. Direct forged push of an unknown/unshared work to B MUST be rejected by B's receiver!
+	// 3. Direct forged push of an unknown/offline work to B MUST be rejected by B's receiver!
 	mUnknown, _ := identity.MediaIDForCode("std", "UNK-999")
 	cli := peer.NewPinnedHTTPClient(idA, idB.CertSHA256, 10*time.Second)
 	forgedBody, _ := json.Marshal(map[string]any{
@@ -138,7 +138,7 @@ func TestUserdataPushNeverLeaksUnsharedLibraryAndReceiverRejectsUnknown(t *testi
 			{
 				Seq:        1000,
 				EntityKind: "favorite",
-				EntityID:   string(mHidden),
+				EntityID:   string(mOfflineOnly),
 				OpJSON:     `{"favored":true,"rating":5,"note":"ForgedHidden"}`,
 				DeviceID:   idA.NodeID,
 				LogicalRev: 9,
@@ -171,7 +171,7 @@ func TestUserdataPushNeverLeaksUnsharedLibraryAndReceiverRejectsUnknown(t *testi
 	_, _ = stA.RecordEditionProgress(ctx, mShared, edS.EditionID, 25000, 60000, false)
 	sharedList, _ := stA.CreateCustomList(ctx, "Weekend")
 	_ = stA.SetCustomListItem(ctx, sharedList.ListID, mShared, true)
-	// Also add mShared to secretList (now has 1 shared + 1 hidden item: mShared item should sync, mHidden item must NOT).
+	// Also add mShared to secretList (now has 1 shared + 1 offline-only item: mShared item should sync, mOfflineOnly item must NOT).
 	_ = stA.SetCustomListItem(ctx, secretList.ListID, mShared, true)
 
 	pushed2, err := PushUserdataToPeer(ctx, stA, idA, peerBOnA)
@@ -225,7 +225,9 @@ func TestUserdataSyncMobileBidirectionalAndMultiPCIsolation(t *testing.T) {
 	t.Cleanup(func() { _ = stM.Close() })
 
 	libA, _ := stA.CreateLibrary(ctx, storage.Library{Name: "PC-A-Main", Roots: []string{t.TempDir()}})
-	libAHidden, _ := stA.CreateLibrary(ctx, storage.Library{Name: "PC-A-Hidden", Roots: []string{t.TempDir()}})
+	offlineA := filepath.Join(stA.Dir(), "cache", "offline")
+	_ = os.MkdirAll(offlineA, 0o700)
+	libAHidden, _ := stA.CreateLibrary(ctx, storage.Library{Name: "Offline Cache", Roots: []string{offlineA}})
 	libC, _ := stC.CreateLibrary(ctx, storage.Library{Name: "PC-C-Main", Roots: []string{t.TempDir()}})
 
 	srvA := peer.NewServer(idA, "PC-A", stA, nil)
@@ -283,7 +285,7 @@ func TestUserdataSyncMobileBidirectionalAndMultiPCIsolation(t *testing.T) {
 	edAH, _ := stA.AddEdition(ctx, identity.Edition{MediaID: mAHidden, Label: "Original", DurationMs: 90000})
 	edC, _ := stC.AddEdition(ctx, identity.Edition{MediaID: mC, Label: "Original", DurationMs: 90000})
 	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mA, EditionID: edA.EditionID, LibraryID: libA.LibraryID, RootPath: libA.Roots[0], RelPath: "a.mp4", Available: true})
-	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mAHidden, EditionID: edAH.EditionID, LibraryID: libAHidden.LibraryID, RootPath: libAHidden.Roots[0], RelPath: "ah.mp4", Available: true})
+	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mAHidden, EditionID: edAH.EditionID, LibraryID: libAHidden.LibraryID, RootPath: libAHidden.Roots[0], RelPath: "ah.mp4", FileRole: identity.FileRoleOfflineCache, Available: true})
 	_, _ = stC.AddMediaFile(ctx, identity.MediaFile{MediaID: mC, EditionID: edC.EditionID, LibraryID: libC.LibraryID, RootPath: libC.Roots[0], RelPath: "c.mp4", Available: true})
 	_, _ = stA.UpsertLocalCatalogEntry(ctx, mA, libA.LibraryID, "std", "PCA-001", storage.AvailabilityAvailable, 1)
 	_, _ = stA.UpsertLocalCatalogEntry(ctx, mAHidden, libAHidden.LibraryID, "std", "PCA-999", storage.AvailabilityAvailable, 1)
@@ -352,11 +354,6 @@ func TestUserdataSyncMobileBidirectionalAndMultiPCIsolation(t *testing.T) {
 func TestUserdataSyncOver500FilteredOpsAndPermissionExpansionReauth(t *testing.T) {
 	ctx := context.Background()
 	idA, idB, stA, stB, _, _, libA, _, _, _, _, _ := setupTwoBackupNodes(t)
-	libLater, _ := stA.CreateLibrary(ctx, storage.Library{Name: "A-Later", Roots: []string{t.TempDir()}})
-
-	_ = stA.SetPeerUserdataPermission(ctx, idB.NodeID, true)
-	_ = stB.SetPeerUserdataPermission(ctx, idA.NodeID, true)
-	_ = stA.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{NodeID: idB.NodeID, LibraryID: libA.LibraryID, CanBrowse: true})
 
 	mShared, _ := identity.MediaIDForCode("std", "PAG-001")
 	mLater, _ := identity.MediaIDForCode("std", "PAG-002")
@@ -365,13 +362,11 @@ func TestUserdataSyncOver500FilteredOpsAndPermissionExpansionReauth(t *testing.T
 	edS, _ := stA.AddEdition(ctx, identity.Edition{MediaID: mShared, Label: "Original", DurationMs: 60000})
 	edL, _ := stA.AddEdition(ctx, identity.Edition{MediaID: mLater, Label: "Original", DurationMs: 60000})
 	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mShared, EditionID: edS.EditionID, LibraryID: libA.LibraryID, RootPath: libA.Roots[0], RelPath: "s.mp4", Available: true})
-	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mLater, EditionID: edL.EditionID, LibraryID: libLater.LibraryID, RootPath: libLater.Roots[0], RelPath: "l.mp4", Available: true})
 	_, _ = stA.UpsertLocalCatalogEntry(ctx, mShared, libA.LibraryID, "std", "PAG-001", storage.AvailabilityAvailable, 1)
-	_, _ = stA.UpsertLocalCatalogEntry(ctx, mLater, libLater.LibraryID, "std", "PAG-002", storage.AvailabilityAvailable, 1)
 
 	syncAuthorizedCatalog(t, stA, stB, idA.NodeID, idB.NodeID)
 
-	// 1. Emit 520 ops on mLater (unshared -> entire first 500-row page filtered out!), then 1 op on mShared.
+	// 1. Emit 520 ops on mLater (not yet owned in any regular library -> entire first 500-row page filtered out!), then 1 op on mShared.
 	_, _ = stA.SetFavorite(ctx, mLater, true, 5, "EarlySecretNote")
 	for i := 0; i < 519; i++ {
 		_, _ = stA.RecordEditionProgressWithOpts(ctx, mLater, edL.EditionID, int64((i+1)*10), 60000, false, storage.EditionProgressOptions{ForceFlush: true})
@@ -387,7 +382,7 @@ func TestUserdataSyncOver500FilteredOpsAndPermissionExpansionReauth(t *testing.T
 		t.Fatalf("shared op after 520 filtered ops missed: %+v", favS)
 	}
 	if favL, _ := stB.GetFavorite(ctx, mLater); favL.Favored {
-		t.Fatal("mLater leaked before permission grant")
+		t.Fatal("mLater leaked before library ownership existed")
 	}
 	// Repeating push must be a strict 0-op no-op (cursor advanced cleanly across filtered ops).
 	if pushedAgain, err := PushUserdataToPeer(ctx, stA, idA, peerBOnA); err != nil || pushedAgain != 0 {
@@ -400,8 +395,13 @@ func TestUserdataSyncOver500FilteredOpsAndPermissionExpansionReauth(t *testing.T
 		t.Fatalf("SyncUserdataFromPeer initial: %v", err)
 	}
 
-	// 2. Permission expansion: A now grants B CanBrowse on libLater!
-	_ = stA.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{NodeID: idB.NodeID, LibraryID: libLater.LibraryID, CanBrowse: true})
+	// 2. Scope expansion: A creates a new library owning mLater (automatically shared with paired peer B!).
+	libLater, err := stA.CreateLibrary(ctx, storage.Library{Name: "A-Later", Roots: []string{t.TempDir()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mLater, EditionID: edL.EditionID, LibraryID: libLater.LibraryID, RootPath: libLater.Roots[0], RelPath: "l.mp4", Available: true})
+	_, _ = stA.UpsertLocalCatalogEntry(ctx, mLater, libLater.LibraryID, "std", "PAG-002", storage.AvailabilityAvailable, 1)
 	syncAuthorizedCatalog(t, stA, stB, idA.NodeID, idB.NodeID)
 
 	// Push A -> B must NOT permanently miss the earlier mLater favorite/progress!
@@ -420,25 +420,31 @@ func TestUserdataSyncOver500FilteredOpsAndPermissionExpansionReauth(t *testing.T
 		t.Fatalf("post-expansion steady state expected 0, got %d err=%v", pushed0, err)
 	}
 
-	// 3. Revoke libLater -> new note must NOT sync; re-authorize -> new note MUST backfill on pull!
-	_ = stA.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{NodeID: idB.NodeID, LibraryID: libLater.LibraryID, CanBrowse: false})
-	syncAuthorizedCatalog(t, stA, stB, idA.NodeID, idB.NodeID)
-	_, _ = stA.SetFavorite(ctx, mLater, true, 2, "DuringRevoke")
+	// 3. Offline-cache-only media must NOT sync on pull; adding it to a new regular library MUST backfill on pull!
+	mPullLater, _ := identity.MediaIDForCode("std", "PAG-003")
+	_, _ = stA.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: mPullLater, Namespace: "std", Code: "PAG-003", Source: storage.SourceUser})
+	edPL, _ := stA.AddEdition(ctx, identity.Edition{MediaID: mPullLater, Label: "Original", DurationMs: 60000})
+	_, _ = stA.SetFavorite(ctx, mPullLater, true, 2, "BeforeRegularLibrary")
 	peerAOnB, _ = stB.GetPairedPeer(ctx, idA.NodeID)
 	if _, err := SyncUserdataFromPeer(ctx, stB, idB, peerAOnB); err != nil {
-		t.Fatalf("pull during revoke: %v", err)
+		t.Fatalf("pull before regular library: %v", err)
 	}
-	if favL, _ := stB.GetFavorite(ctx, mLater); favL.Note == "DuringRevoke" {
-		t.Fatal("note written while libLater revoked leaked to B on pull")
+	if favPL, _ := stB.GetFavorite(ctx, mPullLater); favPL.Note == "BeforeRegularLibrary" {
+		t.Fatal("note written for unowned media leaked to B on pull")
 	}
 
-	_ = stA.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{NodeID: idB.NodeID, LibraryID: libLater.LibraryID, CanBrowse: true})
+	libPullLater, err := stA.CreateLibrary(ctx, storage.Library{Name: "A-PullLater", Roots: []string{t.TempDir()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = stA.AddMediaFile(ctx, identity.MediaFile{MediaID: mPullLater, EditionID: edPL.EditionID, LibraryID: libPullLater.LibraryID, RootPath: libPullLater.Roots[0], RelPath: "pl.mp4", Available: true})
+	_, _ = stA.UpsertLocalCatalogEntry(ctx, mPullLater, libPullLater.LibraryID, "std", "PAG-003", storage.AvailabilityAvailable, 1)
 	syncAuthorizedCatalog(t, stA, stB, idA.NodeID, idB.NodeID)
 	if _, err := SyncUserdataFromPeer(ctx, stB, idB, peerAOnB); err != nil {
-		t.Fatalf("pull after re-authorization: %v", err)
+		t.Fatalf("pull after new regular library: %v", err)
 	}
-	if favL, _ := stB.GetFavorite(ctx, mLater); favL.Note != "DuringRevoke" || favL.Rating != 2 {
-		t.Fatalf("note missed after re-authorization pull: %+v", favL)
+	if favPL, _ := stB.GetFavorite(ctx, mPullLater); favPL.Note != "BeforeRegularLibrary" || favPL.Rating != 2 {
+		t.Fatalf("note missed after scope-expansion pull: %+v", favPL)
 	}
 
 	// 4. Unpairing / Revoking A on B purges peer cursors and orphaned A-only userdata while preserving B's local data.

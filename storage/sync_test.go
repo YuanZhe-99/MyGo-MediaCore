@@ -185,14 +185,21 @@ func TestMigrationsV2V9V4ToLatest(t *testing.T) {
 		t.Fatalf("device_kind backfill = (%s, %s, %s)", pW.DeviceKind, pA.DeviceKind, pI.DeviceKind)
 	}
 
-	// Verify peer_library_permissions backfill -> stream ONLY, never sync!
+	// Verify peer_library_permissions backfill (Migration 20) -> stream + av1 + download + userdata, never auto-sync!
 	permW, _ := s.GetPeerLibraryPermission(ctx, peerWin, libIdx)
 	permA, _ := s.GetPeerLibraryPermission(ctx, peerAnd, libIdx)
-	if permW.SyncMode != SyncModeStream || permW.CanSync {
-		t.Fatalf("existing browse/backup grant must backfill to stream (never sync), got %+v", permW)
+	permI, _ := s.GetPeerLibraryPermission(ctx, peerIOS, libCustom)
+	if permW.SyncMode != SyncModeStream || permW.CanSync || !permW.CanBrowse || !permW.CanPlay || !permW.CanAV1 || !permW.CanDownload {
+		t.Fatalf("existing browse/backup grant must backfill to stream+av1+download (never sync), got %+v", permW)
 	}
-	if permA.SyncMode != SyncModeOff {
-		t.Fatalf("av1-only grant must stay off, got %+v", permA)
+	if permA.SyncMode != SyncModeStream || permA.CanSync || !permA.CanBrowse || !permA.CanPlay || !permA.CanAV1 || !permA.CanDownload {
+		t.Fatalf("existing paired peer must upgrade to default stream+av1+download, got %+v", permA)
+	}
+	if permI.SyncMode != SyncModeStream || permI.CanSync || !permI.CanDownload {
+		t.Fatalf("previously permissionless paired peer must backfill to stream+download, got %+v", permI)
+	}
+	if !pW.CanSyncUserdata || !pA.CanSyncUserdata || !pI.CanSyncUserdata {
+		t.Fatalf("all paired peers must have can_sync_userdata=true after migration 20")
 	}
 
 	// Verify legacy backup tables preserved intact.

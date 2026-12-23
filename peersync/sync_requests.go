@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
@@ -54,7 +55,7 @@ func (e *Engine) RequestLibrarySync(ctx context.Context, libraryID identity.Libr
 	if peerRec.DeviceKind == storage.DeviceKindMobile {
 		return storage.SyncLibraryRequest{}, ErrMobileSyncUnsupported
 	}
-	if strings.TrimSpace(peerRec.Address) == "" {
+	if len(peerRec.EffectiveAddresses()) == 0 {
 		return storage.SyncLibraryRequest{}, errors.New("peersync: peer has no address")
 	}
 
@@ -90,12 +91,130 @@ func (e *Engine) RequestLibrarySync(ctx context.Context, libraryID identity.Libr
 		if err := e.store.CreateSyncLibraryRequest(ctx, req); err != nil {
 			return storage.SyncLibraryRequest{}, err
 		}
+	} else if name := strings.TrimSpace(lib.Name); name != "" && name != req.SourceLibraryName {
+		req.SourceLibraryName = name
+		req.LocalLibraryName = name
 	}
 
+	return e.deliverSyncRequest(ctx, peerRec, req)
+}
+
+// RetrySyncRequest re-delivers a pending outgoing sync request (for example
+// after a transient network drop or peer offline failure) using the same
+// idempotent request ID and multi-address failover.
+// Inputs: ctx and requestID.
+// Returns: the updated outgoing request and any delivery error.
+func (e *Engine) RetrySyncRequest(ctx context.Context, requestID string) (storage.SyncLibraryRequest, error) {
+	req, err := e.store.GetSyncLibraryRequest(ctx, requestID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storage.SyncLibraryRequest{}, ErrSyncRequestNotFound
+	}
+	if err != nil {
+		return storage.SyncLibraryRequest{}, err
+	}
+	if req.Direction != storage.SyncRequestDirectionOutgoing || req.Status != storage.SyncRequestStatusPending {
+		return storage.SyncLibraryRequest{}, ErrSyncRequestConflict
+	}
+	peerRec, err := e.store.GetPairedPeer(ctx, req.PeerNodeID)
+	if err != nil {
+		return storage.SyncLibraryRequest{}, err
+	}
+	if peerRec.DeviceKind == storage.DeviceKindMobile {
+		return storage.SyncLibraryRequest{}, ErrMobileSyncUnsupported
+	}
+	if len(peerRec.EffectiveAddresses()) == 0 {
+		err := errors.New("peersync: peer has no address")
+		req.LastError = storage.RedactLog(err.Error())
+		req.UpdatedAt = e.now()
+		_ = e.store.CreateSyncLibraryRequest(ctx, req)
+		e.emitStateChanged()
+		return req, err
+	}
+	if lib, lerr := e.store.GetLibrary(ctx, req.LocalLibraryID); lerr == nil && strings.TrimSpace(lib.Name) != "" {
+		req.SourceLibraryName = strings.TrimSpace(lib.Name)
+		req.LocalLibraryName = strings.TrimSpace(lib.Name)
+	}
+	return e.deliverSyncRequest(ctx, peerRec, req)
+}
+
+// CancelSyncRequest withdraws a pending outgoing sync request locally and
+// best-effort notifies the paired recipient so both sides clear the pending card.
+// Inputs: ctx and requestID.
+// Returns: the cancelled request record or an error.
+func (e *Engine) CancelSyncRequest(ctx context.Context, requestID string) (storage.SyncLibraryRequest, error) {
+	req, err := e.store.GetSyncLibraryRequest(ctx, requestID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storage.SyncLibraryRequest{}, ErrSyncRequestNotFound
+	}
+	if err != nil {
+		return storage.SyncLibraryRequest{}, err
+	}
+	if req.Direction != storage.SyncRequestDirectionOutgoing {
+		return storage.SyncLibraryRequest{}, ErrSyncRequestConflict
+	}
+	if req.Status == storage.SyncRequestStatusCancelled {
+		return req, nil
+	}
+	if req.Status != storage.SyncRequestStatusPending {
+		return storage.SyncLibraryRequest{}, ErrSyncRequestConflict
+	}
+
+	req.Status = storage.SyncRequestStatusCancelled
+	req.LastError = ""
+	req.RespondedAt = e.now()
+	req.UpdatedAt = req.RespondedAt
+	if err := e.store.CreateSyncLibraryRequest(ctx, req); err != nil {
+		return storage.SyncLibraryRequest{}, err
+	}
+	if peerRec, perr := e.store.GetPairedPeer(ctx, req.PeerNodeID); perr == nil && len(peerRec.EffectiveAddresses()) > 0 {
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		cli := e.clientFor(peerRec)
+		_ = cli.CancelSyncRequest(cctx, req.RequestID, nil)
+		cli.CloseIdleConnections()
+		cancel()
+	}
+	e.emitStateChanged()
+	return req, nil
+}
+
+// RetryPendingOutgoingRequests best-effort re-delivers outgoing pending sync
+// requests that previously recorded a delivery error (optionally filtered to
+// one peerNodeID, such as when that peer comes back online).
+func (e *Engine) RetryPendingOutgoingRequests(ctx context.Context, peerNodeID identity.NodeID) int {
+	requests, err := e.store.ListSyncLibraryRequests(ctx, storage.SyncRequestStatusPending)
+	if err != nil || len(requests) == 0 {
+		return 0
+	}
+	delivered := 0
+	for _, req := range requests {
+		if ctx.Err() != nil {
+			break
+		}
+		if req.Direction != storage.SyncRequestDirectionOutgoing || strings.TrimSpace(req.LastError) == "" {
+			continue
+		}
+		if peerNodeID != "" && req.PeerNodeID != peerNodeID {
+			continue
+		}
+		peerRec, perr := e.store.GetPairedPeer(ctx, req.PeerNodeID)
+		if perr != nil || len(peerRec.EffectiveAddresses()) == 0 {
+			continue
+		}
+		rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		_, derr := e.deliverSyncRequest(rctx, peerRec, req)
+		cancel()
+		if derr == nil {
+			delivered++
+		}
+	}
+	return delivered
+}
+
+func (e *Engine) deliverSyncRequest(ctx context.Context, peerRec storage.PairedPeer, req storage.SyncLibraryRequest) (storage.SyncLibraryRequest, error) {
 	cli := e.clientFor(peerRec)
 	defer cli.CloseIdleConnections()
 	var resp SyncRequestResponse
-	err = cli.CreateSyncRequest(ctx, SyncRequestCreatePayload{
+	err := cli.CreateSyncRequest(ctx, SyncRequestCreatePayload{
 		RequestID:         req.RequestID,
 		SourceLibraryID:   req.SourceLibraryID,
 		SourceLibraryName: req.SourceLibraryName,
@@ -106,6 +225,10 @@ func (e *Engine) RequestLibrarySync(ctx context.Context, libraryID identity.Libr
 		_ = e.store.CreateSyncLibraryRequest(ctx, req)
 		e.emitStateChanged()
 		return req, err
+	}
+	if resp.Request.Status == storage.SyncRequestStatusDeclined {
+		req.Status = storage.SyncRequestStatusDeclined
+		req.RespondedAt = e.now()
 	}
 	req.LastError = ""
 	req.UpdatedAt = e.now()
@@ -143,8 +266,13 @@ func (e *Engine) AcceptSyncRequest(ctx context.Context, requestID string, localL
 	if peerRec.DeviceKind == storage.DeviceKindMobile {
 		return storage.SyncLibraryRequest{}, ErrMobileSyncUnsupported
 	}
-	if strings.TrimSpace(peerRec.Address) == "" {
-		return storage.SyncLibraryRequest{}, errors.New("peersync: peer has no address")
+	if len(peerRec.EffectiveAddresses()) == 0 {
+		err := errors.New("peersync: peer has no address")
+		req.LastError = storage.RedactLog(err.Error())
+		req.UpdatedAt = e.now()
+		_ = e.store.CreateSyncLibraryRequest(ctx, req)
+		e.emitStateChanged()
+		return req, err
 	}
 
 	cli := e.clientFor(peerRec)
@@ -155,9 +283,13 @@ func (e *Engine) AcceptSyncRequest(ctx context.Context, requestID string, localL
 		TargetLibraryName: strings.TrimSpace(lib.Name),
 	}, &remote)
 	if err != nil {
-		return storage.SyncLibraryRequest{}, err
+		req.LastError = storage.RedactLog(err.Error())
+		req.UpdatedAt = e.now()
+		_ = e.store.CreateSyncLibraryRequest(ctx, req)
+		e.emitStateChanged()
+		return req, err
 	}
-	if _, err := e.SetPeerLibraryMode(ctx, localLibraryID, req.PeerNodeID, storage.SyncModeSync, req.SourceLibraryID, false); err != nil {
+	if _, err := e.SetPeerLibraryMode(ctx, localLibraryID, req.PeerNodeID, storage.SyncModeSync, req.SourceLibraryID, true); err != nil {
 		return storage.SyncLibraryRequest{}, err
 	}
 
@@ -202,7 +334,7 @@ func (e *Engine) DeclineSyncRequest(ctx context.Context, requestID string) (stor
 	if err := e.store.CreateSyncLibraryRequest(ctx, req); err != nil {
 		return storage.SyncLibraryRequest{}, err
 	}
-	if peerRec, perr := e.store.GetPairedPeer(ctx, req.PeerNodeID); perr == nil && strings.TrimSpace(peerRec.Address) != "" {
+	if peerRec, perr := e.store.GetPairedPeer(ctx, req.PeerNodeID); perr == nil && len(peerRec.EffectiveAddresses()) > 0 {
 		cli := e.clientFor(peerRec)
 		_ = cli.DeclineSyncRequest(ctx, req.RequestID, nil)
 		cli.CloseIdleConnections()
@@ -296,7 +428,7 @@ func (e *Engine) handleAcceptSyncRequest(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "source library not found", http.StatusNotFound)
 		return
 	}
-	if _, err := e.SetPeerLibraryMode(r.Context(), req.LocalLibraryID, caller.NodeID, storage.SyncModeSync, body.TargetLibraryID, false); err != nil {
+	if _, err := e.SetPeerLibraryMode(r.Context(), req.LocalLibraryID, caller.NodeID, storage.SyncModeSync, body.TargetLibraryID, true); err != nil {
 		http.Error(w, "failed to enable sync", http.StatusInternalServerError)
 		return
 	}
@@ -340,6 +472,45 @@ func (e *Engine) handleDeclineSyncRequest(w http.ResponseWriter, r *http.Request
 		return
 	}
 	req.Status = storage.SyncRequestStatusDeclined
+	req.LastError = ""
+	req.RespondedAt = e.now()
+	req.UpdatedAt = req.RespondedAt
+	if err := e.store.CreateSyncLibraryRequest(r.Context(), req); err != nil {
+		http.Error(w, "request save failed", http.StatusInternalServerError)
+		return
+	}
+	e.emitStateChanged()
+	writeJSON(w, http.StatusOK, SyncRequestResponse{Request: req})
+}
+
+// handleCancelSyncRequest records a requester-initiated cancellation on the
+// recipient node so stale incoming request cards disappear automatically.
+func (e *Engine) handleCancelSyncRequest(w http.ResponseWriter, r *http.Request) {
+	caller, ok := peer.CallerFromContext(r.Context())
+	if !ok {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	requestID := strings.TrimSpace(r.PathValue("requestID"))
+	req, err := e.store.GetSyncLibraryRequest(r.Context(), requestID)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "sync request not found", http.StatusNotFound)
+		return
+	}
+	if err != nil || req.Direction != storage.SyncRequestDirectionIncoming || req.PeerNodeID != caller.NodeID {
+		http.Error(w, "sync request forbidden", http.StatusForbidden)
+		return
+	}
+	if req.Status == storage.SyncRequestStatusCancelled {
+		writeJSON(w, http.StatusOK, SyncRequestResponse{Request: req})
+		return
+	}
+	if req.Status != storage.SyncRequestStatusPending {
+		http.Error(w, "sync request conflict", http.StatusConflict)
+		return
+	}
+	req.Status = storage.SyncRequestStatusCancelled
+	req.LastError = ""
 	req.RespondedAt = e.now()
 	req.UpdatedAt = req.RespondedAt
 	if err := e.store.CreateSyncLibraryRequest(r.Context(), req); err != nil {

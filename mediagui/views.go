@@ -139,34 +139,32 @@ func IsMobilePeer(pr storage.PairedPeer) bool {
 }
 
 // EffectiveSyncMode returns the normalized per-(peer, library) sharing mode
-// ("off", "stream", or "sync"), honoring legacy CanSync/CanBrowse flags when
-// SyncMode is blank.
+// ("stream" or "sync"), honoring legacy CanSync flags when SyncMode is blank.
+// Paired peers always have at least "stream" access.
 func EffectiveSyncMode(perm storage.PeerLibraryPermission) string {
-	switch strings.ToLower(strings.TrimSpace(perm.SyncMode)) {
-	case storage.SyncModeSync:
-		return storage.SyncModeSync
-	case storage.SyncModeStream:
-		return storage.SyncModeStream
-	case storage.SyncModeOff:
-		return storage.SyncModeOff
-	}
-	if perm.CanSync {
+	if strings.EqualFold(strings.TrimSpace(perm.SyncMode), storage.SyncModeSync) || perm.CanSync {
 		return storage.SyncModeSync
 	}
-	if perm.CanBrowse || perm.CanPlay {
-		return storage.SyncModeStream
-	}
-	return storage.SyncModeOff
+	return storage.SyncModeStream
 }
 
-// FindPermission looks up the permission record for (peerID, libID).
+// FindPermission looks up the permission record for (peerID, libID),
+// defaulting to paired stream/AV1/download access when no explicit row is cached.
 func FindPermission(perms map[identity.NodeID][]storage.PeerLibraryPermission, peerID identity.NodeID, libID identity.LibraryID) storage.PeerLibraryPermission {
 	for _, pr := range perms[peerID] {
 		if pr.LibraryID == libID {
 			return pr
 		}
 	}
-	return storage.PeerLibraryPermission{NodeID: peerID, LibraryID: libID, SyncMode: storage.SyncModeOff}
+	return storage.PeerLibraryPermission{
+		NodeID:      peerID,
+		LibraryID:   libID,
+		SyncMode:    storage.SyncModeStream,
+		CanBrowse:   true,
+		CanPlay:     true,
+		CanAV1:      true,
+		CanDownload: true,
+	}
 }
 
 // FindSyncState looks up the persisted sync state for (peerID, libID).

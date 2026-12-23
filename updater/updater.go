@@ -22,6 +22,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// DefaultMaxBackups is the maximum number of local upgrade-backup-* snapshots
+// retained automatically under <dataDir> after creating a new upgrade snapshot.
+const DefaultMaxBackups = 7
+
 // BackupInfo describes one verified 3-database pre-upgrade snapshot directory
 // stored under <dataDir>/upgrade-backup-*.
 type BackupInfo struct {
@@ -65,7 +69,12 @@ func ListBackups(dataDir string) ([]BackupInfo, error) {
 			out = append(out, BackupInfo{Name: e.Name(), Dir: dir, TotalBytes: total, CreatedAt: mod.UTC()})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].Name > out[j].Name
+	})
 	return out, nil
 }
 
@@ -98,6 +107,15 @@ func DeleteBackup(dataDir, name string) error {
 // PruneBackups deletes local upgrade-backup-* snapshot directories beyond the
 // newest keep entries, returning the number removed and bytes reclaimed.
 func PruneBackups(dataDir string, keep int) (int, int64, error) {
+	return PruneBackupsKeeping(dataDir, keep)
+}
+
+// PruneBackupsKeeping deletes older local upgrade-backup-* snapshot directories
+// beyond keep entries while always preserving any directory whose basename is
+// listed in protectNames (counting protected directories toward keep).
+// Inputs: dataDir, non-negative keep limit, and optional directory basenames to protect.
+// Returns: deleted count, reclaimed bytes, and any removal error.
+func PruneBackupsKeeping(dataDir string, keep int, protectNames ...string) (int, int64, error) {
 	if keep < 0 {
 		return 0, 0, errors.New("updater: keep must be >= 0")
 	}
@@ -105,9 +123,32 @@ func PruneBackups(dataDir string, keep int) (int, int64, error) {
 	if err != nil || len(items) <= keep {
 		return 0, 0, err
 	}
+	protect := make(map[string]bool, len(protectNames))
+	for _, name := range protectNames {
+		if clean := strings.TrimSpace(name); clean != "" {
+			protect[clean] = true
+		}
+	}
+	kept := 0
+	var toDelete []BackupInfo
+	for _, it := range items {
+		if protect[it.Name] {
+			kept++
+		}
+	}
+	for _, it := range items {
+		if protect[it.Name] {
+			continue
+		}
+		if kept < keep {
+			kept++
+			continue
+		}
+		toDelete = append(toDelete, it)
+	}
 	deleted := 0
 	var freed int64
-	for _, it := range items[keep:] {
+	for _, it := range toDelete {
 		if derr := DeleteBackup(dataDir, it.Name); derr != nil {
 			return deleted, freed, derr
 		}
@@ -222,6 +263,7 @@ func PrepareSafeUpgrade(ctx context.Context, store *storage.Store, dataDir, from
 	if hadPrev {
 		_ = os.RemoveAll(prevDir)
 	}
+	_, _, _ = PruneBackupsKeeping(dataDir, DefaultMaxBackups, filepath.Base(backupDir))
 	return backupDir, nil
 }
 

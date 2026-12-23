@@ -1,6 +1,6 @@
 # 下载
 
-宿主提供已认证的调用者、当前媒体库授权、根目录健康状态、暂存目录名、本机索引及设备凭据。对端只提供媒体库 ID、客户端请求 ID 和一个来源。对端无法指定文件路径、程序名、引擎参数或 RPC 密钥。`can_download` 初始关闭，与浏览、播放、编辑和删除权限独立。
+宿主提供已认证的调用者、当前媒体库授权、根目录健康状态、暂存目录名、本机索引及设备凭据。对端只提供媒体库 ID、客户端请求 ID 和一个来源。对端无法指定文件路径、程序名、引擎参数或 RPC 密钥。设备配对后即自动对常规本地媒体库（排除内部离线缓存）启用 `can_download`，移除配对设备会撤销权限并清理待发请求。
 
 ## 窗口接入
 
@@ -10,7 +10,7 @@
 
 ## 协议与投递
 
-只有 `SetDownloadGrant` 和专用的 `downloads` 授权接口会更改下载权限。原 `permissions` 接口返回已保存的授权，即使旧版编辑器提交过期副本也不会覆盖它。更改播放权限会保留排队中的任务。
+已配对节点自动对常规本地媒体库（排除内部离线缓存）拥有下载权限直至移除设备；`SetDownloadGrant` 和 `downloads` 授权接口保持向后兼容并维持已配对节点的授权有效。更改同步模式会保留排队中的任务。
 
 请求通过绑定证书的双向 TLS 访问 `/peer/v1/downloads/`。`GET targets` 返回名称、ID 和暂停保护标记。`POST tasks` 创建任务。`GET tasks` 列出调用者的记录。`POST tasks/{id}/{action}` 支持暂停、继续、取消和重试。`DELETE tasks/{id}` 清除结束的记录，保留去重键与已入库的文件。受保护的库拒绝写入并返回 HTTP 423。同一调用者重复使用请求 ID 时，请求内容必须相同。
 
@@ -18,7 +18,7 @@
 
 ## 执行
 
-带 Bearer 认证的本机 API 在 `/api/v1/downloads/` 下提供 `targets`、`tasks`、`outbox`。通过可选的 `peer` 查询参数投递或控制远端任务。提交 `clientRequestId`、`libraryId` 和 `uri` 或 base64 编码的 `torrent` 二者之一，种子编码前不超过 4 MiB。使用 `POST outbox/{id}/local?library=…` 将尚未发出的请求转为本机任务，或用 `retry`、`cancel` 管理。通过 `PUT /api/v1/peers/{nodeID}/downloads/{libraryID}` 设置授权，请求体为 `{"allowed":true}` 或将字段值改为 `false`。节点协议不开放权限管理和待发队列接口。
+带 Bearer 认证的本机 API 在 `/api/v1/downloads/` 下提供 `targets`、`tasks`、`outbox`。通过可选的 `peer` 查询参数投递或控制远端任务。提交 `clientRequestId`、`libraryId` 和 `uri` 或 base64 编码的 `torrent` 二者之一，种子编码前不超过 4 MiB。使用 `POST outbox/{id}/local?library=…` 将尚未发出的请求转为本机任务，或用 `retry`、`cancel` 管理。`PUT /api/v1/peers/{nodeID}/downloads/{libraryID}` 保留向后兼容，对已配对节点维持下载权限开启。节点协议不开放权限管理和待发队列接口。
 
 托管 RPC 使用独立随机密钥与临时 IPv4 回环端口。HTTP 直链每次连接和重定向都检查实际目标。部分文件须有强校验标识才能续传。暂存区与扫描内容隔离，入库前由宿主再次检查授权与挂载状态。禁止覆盖已有文件。做种期间保留暂存链接，传输结束后清理。
 

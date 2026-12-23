@@ -128,6 +128,22 @@ func (n *Node) DeclineSyncLibraryRequest(ctx context.Context, requestID string) 
 	return n.peersync.DeclineSyncRequest(ctx, requestID)
 }
 
+// RetrySyncLibraryRequest re-attempts delivery of a pending outgoing sync
+// request (for example after an initial offline or network error).
+// Inputs: ctx and requestID.
+// Returns: the updated outgoing request and any delivery error.
+func (n *Node) RetrySyncLibraryRequest(ctx context.Context, requestID string) (storage.SyncLibraryRequest, error) {
+	return n.peersync.RetrySyncRequest(ctx, requestID)
+}
+
+// CancelSyncLibraryRequest withdraws a pending outgoing sync request locally
+// and best-effort notifies the paired recipient.
+// Inputs: ctx and requestID.
+// Returns: the cancelled request record or an error.
+func (n *Node) CancelSyncLibraryRequest(ctx context.Context, requestID string) (storage.SyncLibraryRequest, error) {
+	return n.peersync.CancelSyncRequest(ctx, requestID)
+}
+
 // SetPeerLibraryEncodeDiffPolicy configures how independent alternate encodes
 // are handled for (libraryID, peerID) and clears prior keep-local skips.
 // Inputs: ctx, local libraryID, paired peerID, and policy name.
@@ -242,7 +258,7 @@ func (n *Node) ListRemotePeerLibraries(ctx context.Context, peerID identity.Node
 	if err != nil {
 		return peersync.SyncLibrariesResponse{}, err
 	}
-	if strings.TrimSpace(rec.Address) == "" {
+	if len(rec.EffectiveAddresses()) == 0 {
 		return peersync.SyncLibrariesResponse{}, errors.New("core: peer has no address")
 	}
 	cli := peer.NewSyncClient(n.peerID, rec)
@@ -941,7 +957,7 @@ func (n *Node) notifyPeersForMedia(ctx context.Context, mediaID identity.MediaID
 
 func (n *Node) syncUserdataForPeer(ctx context.Context, peerID identity.NodeID) error {
 	peerRec, err := n.store.GetPairedPeer(ctx, peerID)
-	if err != nil || !peerRec.CanSyncUserdata || strings.TrimSpace(peerRec.Address) == "" {
+	if err != nil || strings.TrimSpace(peerRec.Address) == "" {
 		return err
 	}
 	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)

@@ -15,7 +15,7 @@
 | `watcher` | 等待连续稳定的文件观察结果 · `Watcher.Poll` |
 | `organize` | 应用已预览方案并记录可撤销移动 · `ApplyPlanWithProgress` |
 | `peer` | 设备配对、节点发现及双向 TLS 请求认证 · `Server.HandleAuthenticated`、`BrowseMetadata`、`DownloadSyncFileRangeWithHint` |
-| `peersync` | 持久化显式媒体库绑定请求、让接收方选择本机媒体库、文件匹配、冲突处理、双向实时传输进度追踪与双方授权的媒体库同步 · `RequestLibrarySync`、`AcceptSyncRequest`、`MatchManifests`、`TransferProgress`、`Engine.ActiveTransfers` |
+| `peersync` | 持久化支持重试、取消与自动补发的媒体库绑定请求、让接收方选择本机媒体库、文件匹配、冲突处理、双向实时传输进度追踪与双方授权的媒体库同步 · `RequestLibrarySync`、`RetrySyncRequest`、`CancelSyncRequest`、`AcceptSyncRequest`、`MatchManifests`、`TransferProgress`、`Engine.ActiveTransfers` |
 | `backup` | 定向备份、恢复副本及中继用户操作 · `ExportMetadataBundle` |
 | `resolver` | 按设备能力对已授权播放来源排序 · `ResolveCandidatesWithCaps` |
 | `streaming` | 为范围读取和实时转码签发限权票据 · `NewManager` |
@@ -23,10 +23,10 @@
 | `fetchcore` | 注册适配器，管理限流、验证暂停和字段合并 · `InstallCatalog` |
 | `platform` | 管理系统凭据、自启动和实例锁 · `NewSecretStore` |
 | `privacy` | 执行应用锁并保护通知详情 · `LockState.VerifyPIN` |
-| `updater` | 验证发行文件并准备恢复快照 · `PrepareSafeUpgrade` |
+| `updater` | 验证发行文件、准备恢复快照并自动清理旧快照 · `PrepareSafeUpgrade`、`PruneBackupsKeeping` |
 | `androidhost` | 连接 Android 播放、窗口亮度、密钥存储、折叠姿态和相机接口 · `NewExoPlayerView`、`ExoPlayerView.SetVolume`、`Host.SystemBrightness`、`Host.SetWindowBrightness` |
 | `download` | 安装与运行专用引擎，核对任务和暂存归属，将完成的文件入库 · `Install`、`Queue.Dispatch`、`Queue.Run`、`Queue.openStage`、`Center.Snapshot` |
 | `download/transferhost` | 监听 Wi-Fi、管理前台服务并复制到授权文件夹 · `Host.Watch`、`Host.Foreground`、`Host.Archive` |
-| `core` | 协调节点、任务、授权的对端服务、同步实时进度、媒体库浏览和本地播放 · `Open`、`Node.QueryLibrary`、`Node.LibraryFacets`、`Node.SyncProgress`、`Node.SubscribeSyncProgress`、`Node.CancelPeerLibrarySync` |
+| `core` | 协调节点、任务、授权的对端服务、同步实时进度、媒体库浏览和本地播放 · `Open`、`Node.QueryLibrary`、`Node.LibraryFacets`、`Node.RetrySyncLibraryRequest`、`Node.CancelSyncLibraryRequest`、`Node.SyncProgress`、`Node.SubscribeSyncProgress`、`Node.CancelPeerLibrarySync` |
 | `server` | 保护本机 HTTP API 及宿主扩展路由 · `NewWithToken` |
 | `mediagui` | 绘制下载、设置、任务进度与日志，生成权限和告警视图 · `DownloadPanel.Transfers`、`DownloadDraft`、`DownloadPanel.Preferences`、`DownloadPanel.View`、`GroupTasks` |

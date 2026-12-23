@@ -17,10 +17,11 @@ func TestTaskOrderingAndGuardPresentation(t *testing.T) {
 		len(tasks.Paused) != 1 || len(tasks.Running) != 1 || len(tasks.Finished) != 1 {
 		t.Fatalf("grouping changed the task order or availability: %+v", tasks)
 	}
-	if EffectiveSyncMode(FindPermission(nil, "peer", "library")) != storage.SyncModeOff ||
+	if EffectiveSyncMode(FindPermission(nil, "peer", "library")) != storage.SyncModeStream ||
 		EffectiveSyncMode(storage.PeerLibraryPermission{CanPlay: true}) != storage.SyncModeStream ||
-		EffectiveSyncMode(storage.PeerLibraryPermission{CanSync: true, SyncMode: storage.SyncModeOff}) != storage.SyncModeOff {
-		t.Fatal("unexpected grant while rendering a legacy or missing permission")
+		EffectiveSyncMode(storage.PeerLibraryPermission{CanSync: true}) != storage.SyncModeSync ||
+		EffectiveSyncMode(storage.PeerLibraryPermission{SyncMode: storage.SyncModeSync}) != storage.SyncModeSync {
+		t.Fatal("unexpected sync mode while rendering a paired or legacy permission")
 	}
 	guards := []storage.SyncLibraryGuard{{Paused: true, LibraryID: "library", Reason: storage.GuardReasonMassDeleteGuard}}
 	states := []storage.SyncPeerLibraryState{

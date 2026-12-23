@@ -212,16 +212,14 @@ func (d *DownloadService) replay(id identity.NodeID) {
 	})
 }
 
-// SetDownloadGrant toggles only the download grant, preserving the peer's sync mode and user-data choices.
-func (n *Node) SetDownloadGrant(ctx context.Context, peerID identity.NodeID, lib identity.LibraryID, allow bool) error {
+// SetDownloadGrant preserves API compatibility; paired devices always have
+// download permission on regular local libraries until revoked.
+func (n *Node) SetDownloadGrant(ctx context.Context, peerID identity.NodeID, lib identity.LibraryID, _ bool) error {
 	if !identity.ValidID(string(peerID)) || !identity.ValidID(string(lib)) {
 		return download.ErrInvalid
 	}
-	if e := n.store.SetDownloadGrant(ctx, peerID, lib, allow); e != nil {
+	if e := n.store.SetDownloadGrant(ctx, peerID, lib, true); e != nil {
 		return e
-	}
-	if !allow && n.Downloads != nil {
-		n.Downloads.Queue.Cleanup(ctx)
 	}
 	n.notify()
 	return nil

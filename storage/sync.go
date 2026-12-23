@@ -2557,14 +2557,16 @@ func (s *Store) SetLibraryFetchFieldPriority(ctx context.Context, libraryID iden
 	return err
 }
 
-// SetPeerLibrarySyncMode sets the 3-state sync mode (off|stream|sync) for
+// SetPeerLibrarySyncMode sets the sharing/sync mode (stream|sync) for
 // (nodeID, libraryID), applies the canonical flag mapping (rejecting sync for
-// mobile peers with ErrMobileSyncUnsupported), bumps granted_perm_version, and
-// auto-derives paired_peers.can_sync_userdata from whether any library for
-// nodeID is in 'stream' or 'sync'.
-func (s *Store) SetPeerLibrarySyncMode(ctx context.Context, nodeID identity.NodeID, libraryID identity.LibraryID, mode string, remoteLibraryID identity.LibraryID, syncGroupID string, canAV1 bool) (PeerLibraryPermission, error) {
+// mobile peers with ErrMobileSyncUnsupported), keeps stream/AV1/download and
+// paired_peers.can_sync_userdata enabled, and bumps granted_perm_version.
+func (s *Store) SetPeerLibrarySyncMode(ctx context.Context, nodeID identity.NodeID, libraryID identity.LibraryID, mode string, remoteLibraryID identity.LibraryID, syncGroupID string, _ bool) (PeerLibraryPermission, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode != SyncModeOff && mode != SyncModeStream && mode != SyncModeSync {
+	if mode == "on" {
+		mode = SyncModeStream
+	}
+	if mode != SyncModeStream && mode != SyncModeSync {
 		return PeerLibraryPermission{}, fmt.Errorf("storage: invalid sync mode %q", mode)
 	}
 	tx, err := s.mediaDB.BeginTx(ctx, nil)
@@ -2587,19 +2589,16 @@ func (s *Store) SetPeerLibrarySyncMode(ctx context.Context, nodeID identity.Node
 		SyncMode:        mode,
 		RemoteLibraryID: remoteLibraryID,
 		SyncGroupID:     syncGroupID,
-		CanAV1:          canAV1,
+		CanBrowse:       true,
+		CanPlay:         true,
+		CanAV1:          true,
+		CanDownload:     true,
 	}
 	switch mode {
-	case SyncModeOff:
-		perm.CanAV1 = false
+	case SyncModeStream:
 		perm.RemoteLibraryID = ""
 		perm.SyncGroupID = ""
-	case SyncModeStream:
-		perm.CanBrowse = true
-		perm.CanPlay = true
 	case SyncModeSync:
-		perm.CanBrowse = true
-		perm.CanPlay = true
 		perm.CanEdit = true
 		perm.CanSync = true
 		perm.CanFiles = true
@@ -2608,34 +2607,32 @@ func (s *Store) SetPeerLibrarySyncMode(ctx context.Context, nodeID identity.Node
 
 	now := s.nowUnix()
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO peer_library_permissions (node_id, library_id, can_browse, can_play, can_edit, can_backup, can_av1, can_files, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO peer_library_permissions (node_id, library_id, can_browse, can_play, can_edit, can_backup, can_av1, can_files, can_download, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at)
+		VALUES (?, ?, 1, 1, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?)
 		ON CONFLICT (node_id, library_id) DO UPDATE SET
-			can_browse        = excluded.can_browse,
-			can_play          = excluded.can_play,
+			can_browse        = 1,
+			can_play          = 1,
 			can_edit          = excluded.can_edit,
 			can_backup        = excluded.can_backup,
-			can_av1           = excluded.can_av1,
+			can_av1           = 1,
 			can_files         = excluded.can_files,
+			can_download      = 1,
 			sync_mode         = excluded.sync_mode,
 			remote_library_id = excluded.remote_library_id,
 			sync_group_id     = excluded.sync_group_id,
 			can_sync          = excluded.can_sync,
 			updated_at        = excluded.updated_at`,
 		string(perm.NodeID), string(perm.LibraryID),
-		boolInt(perm.CanBrowse), boolInt(perm.CanPlay), boolInt(perm.CanEdit),
-		boolInt(perm.CanBackup), boolInt(perm.CanAV1), boolInt(perm.CanFiles),
+		boolInt(perm.CanEdit),
+		boolInt(perm.CanBackup), boolInt(perm.CanFiles),
 		perm.SyncMode, string(perm.RemoteLibraryID), perm.SyncGroupID, boolInt(perm.CanSync), now); err != nil {
 		return PeerLibraryPermission{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE paired_peers
 		SET granted_perm_version = granted_perm_version + 1,
-		    can_sync_userdata = CASE WHEN EXISTS (
-		        SELECT 1 FROM peer_library_permissions
-		        WHERE node_id = ? AND sync_mode IN ('stream', 'sync')
-		    ) THEN 1 ELSE 0 END
-		WHERE node_id = ?`, string(nodeID), string(nodeID)); err != nil {
+		    can_sync_userdata = 1
+		WHERE node_id = ?`, string(nodeID)); err != nil {
 		return PeerLibraryPermission{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -2680,15 +2677,18 @@ func scanPeerLibraryPermissions(rows *sql.Rows) ([]PeerLibraryPermission, error)
 		if err := rows.Scan(&p.NodeID, &p.LibraryID, &b, &pl, &ed, &bk, &av, &fl, &p.CanDownload, &p.SyncMode, &p.RemoteLibraryID, &p.SyncGroupID, &sy, &upd); err != nil {
 			return nil, err
 		}
-		p.CanBrowse = b != 0
-		p.CanPlay = pl != 0
+		p.CanBrowse = true
+		p.CanPlay = true
 		p.CanEdit = ed != 0
 		p.CanBackup = bk != 0
-		p.CanAV1 = av != 0
+		p.CanAV1 = true
 		p.CanFiles = fl != 0
+		p.CanDownload = true
 		p.CanSync = sy != 0
-		if p.SyncMode == "" {
-			p.SyncMode = SyncModeOff
+		if strings.EqualFold(strings.TrimSpace(p.SyncMode), SyncModeSync) || p.CanSync {
+			p.SyncMode = SyncModeSync
+		} else {
+			p.SyncMode = SyncModeStream
 		}
 		if upd > 0 {
 			p.UpdatedAt = time.Unix(upd, 0).UTC()

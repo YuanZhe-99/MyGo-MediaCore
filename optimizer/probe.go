@@ -5,14 +5,18 @@
 package optimizer
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -57,20 +61,26 @@ func (r ProbeReport) EncoderBitDepth10(name string) bool {
 	return false
 }
 
+// probeSyntheticInput uses 256x256 (a multiple of 64) so NVIDIA NVENC AV1
+// (min width 145px), AMD AMF AV1 (64x16 macroblock/VCN floor), and Intel QSV
+// AV1 hardware encoders never reject the synthetic test frame for being too small.
+const probeSyntheticInput = "testsrc2=size=256x256:rate=10"
+
 type encoderSpec struct {
-	name    string
-	display string
-	hw      bool
-	pixFmt  string
-	extra   []string
+	name     string
+	display  string
+	hw       bool
+	pixFmt10 string
+	pixFmt8  string
+	extra    []string
 }
 
 var candidateEncoders = []encoderSpec{
-	{name: "av1_nvenc", display: "NVENC AV1", hw: true, pixFmt: "p010le", extra: []string{"-preset", "p4", "-cq", "28"}},
-	{name: "av1_qsv", display: "Intel QSV AV1", hw: true, pixFmt: "p010le", extra: []string{"-global_quality", "28"}},
-	{name: "av1_amf", display: "AMD AMF AV1", hw: true, pixFmt: "p010le", extra: []string{"-quality", "balanced"}},
-	{name: "libsvtav1", display: "SVT-AV1 (CPU)", hw: false, pixFmt: "yuv420p10le", extra: []string{"-preset", "8", "-crf", "32"}},
-	{name: "libaom-av1", display: "libaom-av1 (CPU)", hw: false, pixFmt: "yuv420p10le", extra: []string{"-cpu-used", "8", "-crf", "32", "-b:v", "0"}},
+	{name: "av1_nvenc", display: "NVENC AV1", hw: true, pixFmt10: "p010le", pixFmt8: "nv12", extra: []string{"-preset", "p4", "-rc", "vbr", "-cq", "28"}},
+	{name: "av1_qsv", display: "Intel QSV AV1", hw: true, pixFmt10: "p010le", pixFmt8: "nv12", extra: []string{"-global_quality", "28"}},
+	{name: "av1_amf", display: "AMD AMF AV1", hw: true, pixFmt10: "p010le", pixFmt8: "nv12", extra: []string{"-quality", "balanced", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"}},
+	{name: "libsvtav1", display: "SVT-AV1 (CPU)", hw: false, pixFmt10: "yuv420p10le", pixFmt8: "yuv420p", extra: []string{"-preset", "8", "-crf", "32"}},
+	{name: "libaom-av1", display: "libaom-av1 (CPU)", hw: false, pixFmt10: "yuv420p10le", pixFmt8: "yuv420p", extra: []string{"-cpu-used", "8", "-crf", "32", "-b:v", "0"}},
 }
 
 // ProbeEncoders verifies FFmpeg availability, real synthetic AV1 encoding for
@@ -98,31 +108,37 @@ func ProbeEncoders(ctx context.Context, ffmpegBin string) ProbeReport {
 	rep.FFmpegPath = resolved
 	rep.FFmpegFound = true
 
-	// Probe quality filters with an actual synthetic filter graph.
-	rep.HasLibVMAF = probeFilter(ctx, resolved, "libvmaf")
-	rep.HasSSIM = probeFilter(ctx, resolved, "ssim")
+	// Pre-query compiled encoders solely to skip missing codecs quickly;
+	// every compiled candidate still undergoes a real synthetic encode.
+	compiled := listCompiledVideoEncoders(ctx, resolved)
 
-	for _, c := range candidateEncoders {
-		cap := EncoderCapability{
-			Name:        c.name,
-			DisplayName: c.display,
-			Hardware:    c.hw,
-		}
-		// Try 10-bit first, then 8-bit fallback if 10-bit fails.
-		if ok, reason := probeSyntheticEncode(ctx, resolved, c.name, c.pixFmt, c.extra); ok {
-			cap.Available = true
-			cap.BitDepth10 = true
-		} else if ok8, _ := probeSyntheticEncode(ctx, resolved, c.name, "yuv420p", c.extra); ok8 {
-			cap.Available = true
-			cap.BitDepth10 = false
-		} else {
-			cap.Available = false
-			cap.Reason = reason
-		}
+	results := make([]EncoderCapability, len(candidateEncoders))
+	var wg sync.WaitGroup
+	wg.Add(2 + len(candidateEncoders))
+	go func() {
+		defer wg.Done()
+		rep.HasLibVMAF = probeFilter(ctx, resolved, "libvmaf")
+	}()
+	go func() {
+		defer wg.Done()
+		rep.HasSSIM = probeFilter(ctx, resolved, "ssim")
+	}()
+	for i, cand := range candidateEncoders {
+		idx := i
+		c := cand
+		go func() {
+			defer wg.Done()
+			results[idx] = probeCandidateEncoder(ctx, resolved, c, compiled)
+		}()
+	}
+	wg.Wait()
+
+	rep.Encoders = results
+	for _, cap := range rep.Encoders {
 		if cap.Available && rep.Preferred == "" {
 			rep.Preferred = cap.Name
+			break
 		}
-		rep.Encoders = append(rep.Encoders, cap)
 	}
 	if runtime.GOOS == "darwin" {
 		// Separately probe VideoToolbox H.264/HEVC encode (never counted as AV1 HW
@@ -136,6 +152,84 @@ func ProbeEncoders(ctx context.Context, ffmpegBin string) ProbeReport {
 	return rep
 }
 
+func probeCandidateEncoder(ctx context.Context, ffmpegBin string, c encoderSpec, compiled map[string]bool) EncoderCapability {
+	cap := EncoderCapability{
+		Name:        c.name,
+		DisplayName: c.display,
+		Hardware:    c.hw,
+	}
+	if len(compiled) > 0 && !compiled[strings.ToLower(c.name)] {
+		cap.Reason = "encoder not built into ffmpeg"
+		return cap
+	}
+	ok10, reason10 := probeSyntheticEncode(ctx, ffmpegBin, c.name, c.pixFmt10, c.extra)
+	if ok10 {
+		cap.Available = true
+		cap.BitDepth10 = true
+		return cap
+	}
+	ok8, reason8 := probeSyntheticEncode(ctx, ffmpegBin, c.name, c.pixFmt8, c.extra)
+	if ok8 {
+		cap.Available = true
+		cap.BitDepth10 = false
+		return cap
+	}
+	cap.Available = false
+	cap.Reason = formatProbeFailureReason(c.pixFmt10, reason10, c.pixFmt8, reason8)
+	return cap
+}
+
+func formatProbeFailureReason(pix10, reason10, pix8, reason8 string) string {
+	r10 := strings.TrimSpace(reason10)
+	r8 := strings.TrimSpace(reason8)
+	var combined string
+	switch {
+	case r10 == "" && r8 == "":
+		return ""
+	case r8 == "" || r8 == r10:
+		combined = r10
+	case r10 == "":
+		combined = r8
+	default:
+		combined = fmt.Sprintf("%s: %s; %s: %s", pix10, r10, pix8, r8)
+	}
+	combined = storage.RedactLog(combined)
+	if len(combined) > 240 {
+		combined = combined[:240]
+	}
+	return combined
+}
+
+// listCompiledVideoEncoders parses `ffmpeg -hide_banner -encoders` to build a
+// lookup set of compiled video encoder names. Returns nil if listing fails so
+// callers fall back to probing every candidate directly.
+func listCompiledVideoEncoders(ctx context.Context, ffmpegBin string) map[string]bool {
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, ffmpegBin, "-hide_banner", "-encoders")
+	hideCommandWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	found := map[string]bool{}
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		flags := fields[0]
+		if len(flags) == 6 && flags[0] == 'V' {
+			found[strings.ToLower(fields[1])] = true
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	return found
+}
+
 func probeAV1VideoToolboxDecode(ctx context.Context, ffmpegBin, av1Encoder string) bool {
 	tmpDir, err := os.MkdirTemp("", domain.Current().Scheme+"-av1-hwdec-*")
 	if err != nil {
@@ -145,19 +239,23 @@ func probeAV1VideoToolboxDecode(ctx context.Context, ffmpegBin, av1Encoder strin
 	clip := filepath.Join(tmpDir, "tiny.mp4")
 	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	if err := exec.CommandContext(tctx, ffmpegBin,
+	encCmd := exec.CommandContext(tctx, ffmpegBin,
 		"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
+		"-f", "lavfi", "-i", probeSyntheticInput,
 		"-frames:v", "5", "-pix_fmt", "yuv420p", "-c:v", av1Encoder, clip,
-	).Run(); err != nil {
+	)
+	hideCommandWindow(encCmd)
+	if err := encCmd.Run(); err != nil {
 		return false
 	}
 	// Require actual videotoolbox_vld output so software fallback never masquerades as HW decode.
-	return exec.CommandContext(tctx, ffmpegBin,
+	decCmd := exec.CommandContext(tctx, ffmpegBin,
 		"-hide_banner", "-loglevel", "error",
 		"-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld",
 		"-i", clip, "-f", "null", "-",
-	).Run() == nil
+	)
+	hideCommandWindow(decCmd)
+	return decCmd.Run() == nil
 }
 
 func probeSyntheticEncode(ctx context.Context, ffmpegBin, encoder, pixFmt string, extra []string) (bool, string) {
@@ -165,7 +263,7 @@ func probeSyntheticEncode(ctx context.Context, ffmpegBin, encoder, pixFmt string
 	defer cancel()
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
+		"-f", "lavfi", "-i", probeSyntheticInput,
 		"-frames:v", "5",
 		"-pix_fmt", pixFmt,
 		"-c:v", encoder,
@@ -173,6 +271,7 @@ func probeSyntheticEncode(ctx context.Context, ffmpegBin, encoder, pixFmt string
 	args = append(args, extra...)
 	args = append(args, "-f", "null", "-")
 	cmd := exec.CommandContext(tctx, ffmpegBin, args...)
+	hideCommandWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -193,12 +292,13 @@ func probeFilter(ctx context.Context, ffmpegBin, filterName string) bool {
 	defer cancel()
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
-		"-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
+		"-f", "lavfi", "-i", probeSyntheticInput,
+		"-f", "lavfi", "-i", probeSyntheticInput,
 		"-frames:v", "2",
 		"-lavfi", "[0:v][1:v]" + filterName,
 		"-f", "null", "-",
 	}
 	cmd := exec.CommandContext(tctx, ffmpegBin, args...)
+	hideCommandWindow(cmd)
 	return cmd.Run() == nil
 }

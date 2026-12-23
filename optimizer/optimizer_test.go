@@ -280,20 +280,19 @@ func TestRemoteAV1WorkerPermissionGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = storeB.UpsertPairedPeer(ctx, pairedA)
+	_ = libA
 
-	// Without can_av1 -> 403 ErrWorkerPermissionDenied.
-	if _, err := FetchPeerCapabilities(ctx, idB, pairedA); !errors.Is(err, ErrWorkerPermissionDenied) {
-		t.Fatalf("expected ErrWorkerPermissionDenied before can_av1 grant, got %v", err)
-	}
-
-	// Grant can_av1 = true -> 200 OK with ProbeReport.
-	if err := storeA.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{
-		NodeID: idB.NodeID, LibraryID: libA.LibraryID, CanAV1: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Paired peers are automatically authorized for AV1 assist without any opt-in toggle.
 	rep, err := FetchPeerCapabilities(ctx, idB, pairedA)
 	if err != nil || rep.Preferred != "libsvtav1" {
-		t.Fatalf("expected preferred=libsvtav1 after can_av1 grant, got %+v err=%v", rep, err)
+		t.Fatalf("expected preferred=libsvtav1 immediately after pairing, got %+v err=%v", rep, err)
+	}
+
+	// Revoking the peer immediately returns 403 ErrWorkerPermissionDenied.
+	if err := storeA.RemovePairedPeer(ctx, idB.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FetchPeerCapabilities(ctx, idB, pairedA); !errors.Is(err, ErrWorkerPermissionDenied) {
+		t.Fatalf("expected ErrWorkerPermissionDenied after peer revocation, got %v", err)
 	}
 }

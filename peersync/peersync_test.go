@@ -286,7 +286,7 @@ func TestSyncRequestRecipientChoosesLibraryBeforePermissions(t *testing.T) {
 		t.Fatalf("recipient permission = %+v, err=%v", bPerm, err)
 	}
 	firstPerm, err := b.store.GetPeerLibraryPermission(ctx, a.id.NodeID, first.LibraryID)
-	if err != nil || firstPerm.SyncMode != storage.SyncModeOff {
+	if err != nil || firstPerm.SyncMode != storage.SyncModeStream || firstPerm.CanSync {
 		t.Fatalf("unselected recipient library unexpectedly received sync permission: %+v, err=%v", firstPerm, err)
 	}
 }
@@ -543,12 +543,15 @@ func TestMutualConsentMobileRejectionAndNoRootPathLeak(t *testing.T) {
 		t.Fatalf("expected FileRoleOriginal, got %q", gotB.FileRole)
 	}
 
-	// Downgrading B -> Off must preserve already-synced video on disk.
-	if _, err := b.eng.SetPeerLibraryMode(ctx, libB.LibraryID, a.id.NodeID, storage.SyncModeOff, "", false); err != nil {
+	// Downgrading B -> Stream must preserve already-synced video on disk; Off is rejected.
+	if _, err := b.eng.SetPeerLibraryMode(ctx, libB.LibraryID, a.id.NodeID, storage.SyncModeOff, "", false); !errors.Is(err, ErrInvalidMode) {
+		t.Fatalf("expected ErrInvalidMode for SyncModeOff, got %v", err)
+	}
+	if _, err := b.eng.SetPeerLibraryMode(ctx, libB.LibraryID, a.id.NodeID, storage.SyncModeStream, "", true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(b.rootDir, "SYN-001.mkv")); err != nil {
-		t.Fatalf("downgrade to off must keep local video: %v", err)
+		t.Fatalf("downgrade to stream must keep local video: %v", err)
 	}
 }
 
@@ -914,7 +917,7 @@ func TestGuardLockedNoAutoResumeDeleteUnlinkRebindAndBCIsolation(t *testing.T) {
 	if stAB.InitialDedupDone {
 		t.Fatal("expected initial_dedup_done=0 after rebind")
 	}
-	// Delete again and resolve with "unlink": B's permission drops to off, B's file stays intact.
+	// Delete again and resolve with "unlink": B's permission drops to stream, B's file stays intact.
 	if _, err := a.eng.DeleteLibraryWithGuard(ctx, libA.LibraryID, "remove again"); err != nil {
 		t.Fatal(err)
 	}
@@ -922,8 +925,8 @@ func TestGuardLockedNoAutoResumeDeleteUnlinkRebindAndBCIsolation(t *testing.T) {
 		t.Fatalf("ResolveRemovedLibrary unlink: %v", err)
 	}
 	permB, _ := b.store.GetPeerLibraryPermission(ctx, a.id.NodeID, libB.LibraryID)
-	if permB.SyncMode != storage.SyncModeOff {
-		t.Fatalf("expected B->A downgraded to off after unlink, got %q", permB.SyncMode)
+	if permB.SyncMode != storage.SyncModeStream || permB.CanSync {
+		t.Fatalf("expected B->A downgraded to stream after unlink, got %+v", permB)
 	}
 	if _, err := os.Stat(filepath.Join(b.rootDir, "GRD-001.mkv")); err != nil {
 		t.Fatal("unlink must never delete B's file")

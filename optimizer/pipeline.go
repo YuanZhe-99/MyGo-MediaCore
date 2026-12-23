@@ -124,11 +124,11 @@ func encoderQualityArgs(encoder, profile string, bitDepth10 bool) []string {
 	}
 	switch encoder {
 	case "av1_nvenc":
-		return []string{"-c:v", "av1_nvenc", "-preset", "p5", "-cq", strconv.Itoa(crf), "-pix_fmt", hwPixFmt}
+		return []string{"-c:v", "av1_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", strconv.Itoa(crf), "-pix_fmt", hwPixFmt}
 	case "av1_qsv":
 		return []string{"-c:v", "av1_qsv", "-global_quality", strconv.Itoa(crf), "-pix_fmt", hwPixFmt}
 	case "av1_amf":
-		return []string{"-c:v", "av1_amf", "-quality", "quality", "-qp_i", strconv.Itoa(crf), "-pix_fmt", hwPixFmt}
+		return []string{"-c:v", "av1_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", strconv.Itoa(crf), "-qp_p", strconv.Itoa(crf), "-pix_fmt", hwPixFmt}
 	case "libaom-av1":
 		return []string{"-c:v", "libaom-av1", "-cpu-used", "6", "-crf", strconv.Itoa(crf), "-b:v", "0", "-pix_fmt", swPixFmt}
 	default: // libsvtav1
@@ -179,7 +179,9 @@ func (r FFmpegRunner) TrialEncodeAndEvaluate(ctx context.Context, srcPath, encod
 			extArgs = append(extArgs, "-ss", fmt.Sprintf("%.3f", off))
 		}
 		extArgs = append(extArgs, "-i", srcPath, "-t", fmt.Sprintf("%.3f", clipSec), "-an", "-sn", "-c:v", "copy", refClip)
-		if out, err := exec.CommandContext(ctx, bin, extArgs...).CombinedOutput(); err != nil {
+		extCmd := exec.CommandContext(ctx, bin, extArgs...)
+		hideCommandWindow(extCmd)
+		if out, err := extCmd.CombinedOutput(); err != nil {
 			return TrialResult{}, fmt.Errorf("optimizer: extract trial sample %d: %v (%s)", i, err, strings.TrimSpace(string(out)))
 		}
 		refInfo, err := os.Stat(refClip)
@@ -192,7 +194,9 @@ func (r FFmpegRunner) TrialEncodeAndEvaluate(ctx context.Context, srcPath, encod
 		}
 		args = append(args, encoderQualityArgs(encoder, profile, r.BitDepth10)...)
 		args = append(args, encClip)
-		if out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput(); err != nil {
+		encCmd := exec.CommandContext(ctx, bin, args...)
+		hideCommandWindow(encCmd)
+		if out, err := encCmd.CombinedOutput(); err != nil {
 			return TrialResult{}, fmt.Errorf("optimizer: trial encode (%s): %v (%s)", encoder, err, strings.TrimSpace(string(out)))
 		}
 		encInfo, err := os.Stat(encClip)
@@ -257,6 +261,7 @@ func (r FFmpegRunner) measureQualityAt(ctx context.Context, encPath, refPath str
 	}
 	if r.HasLibVMAF {
 		cmd := exec.CommandContext(ctx, bin, buildArgs("libvmaf")...)
+		hideCommandWindow(cmd)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err == nil {
@@ -268,6 +273,7 @@ func (r FFmpegRunner) measureQualityAt(ctx context.Context, encPath, refPath str
 		}
 	}
 	cmd := exec.CommandContext(ctx, bin, buildArgs("ssim")...)
+	hideCommandWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -295,7 +301,9 @@ func (r FFmpegRunner) FullEncode(ctx context.Context, srcPath, dstPath, encoder,
 	}
 	args = append(args, encoderQualityArgs(encoder, profile, r.BitDepth10)...)
 	args = append(args, "-c:a", "copy", "-c:s", "copy", dstPath)
-	out, err := exec.CommandContext(ctx, r.ffmpeg(), args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, r.ffmpeg(), args...)
+	hideCommandWindow(cmd)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("optimizer: full encode failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -305,7 +313,9 @@ func (r FFmpegRunner) FullEncode(ctx context.Context, srcPath, dstPath, encoder,
 // VerifyDecode decodes the encoded AV1 file to null with -xerror to verify full
 // stream integrity before any replacement or commit occurs.
 func (r FFmpegRunner) VerifyDecode(ctx context.Context, path string) error {
-	out, err := exec.CommandContext(ctx, r.ffmpeg(), "-hide_banner", "-v", "error", "-xerror", "-i", path, "-f", "null", "-").CombinedOutput()
+	cmd := exec.CommandContext(ctx, r.ffmpeg(), "-hide_banner", "-v", "error", "-xerror", "-i", path, "-f", "null", "-")
+	hideCommandWindow(cmd)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("optimizer: decode verification failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -340,7 +350,9 @@ func probeStreams(ctx context.Context, ffprobeBin, path string) (ffprobeSummary,
 	}
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(pctx, ffprobeBin, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path).Output()
+	cmd := exec.CommandContext(pctx, ffprobeBin, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path)
+	hideCommandWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return ffprobeSummary{}, err
 	}

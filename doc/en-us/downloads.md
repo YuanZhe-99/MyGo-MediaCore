@@ -1,6 +1,6 @@
 # Downloads
 
-The host supplies the authenticated caller, current library grants, root health, staging directory name, local indexer and device credentials. A peer supplies a library ID, client request ID and one source. File paths, executable names, engine arguments and RPC secrets never come from a peer. `can_download` starts disabled and does not imply browse, play, edit or delete access.
+The host supplies the authenticated caller, current library grants, root health, staging directory name, local indexer and device credentials. A peer supplies a library ID, client request ID and one source. File paths, executable names, engine arguments and RPC secrets never come from a peer. Pairing enables `can_download` across regular local libraries (excluding internal offline caches) while revoking the peer removes access and pending offers.
 
 ## Window integration
 
@@ -10,7 +10,7 @@ The queue filters separate active transfers, items needing attention and finishe
 
 ## Protocol and delivery
 
-Only `SetDownloadGrant` and the dedicated `downloads` permission route change the download bit. Original `permissions` requests echo the saved grant and cannot change it, even if an older editor sends a stale copy. Changing playback leaves queued jobs intact.
+Paired peers automatically hold download access to regular local libraries (excluding internal offline caches) until the device is revoked; `SetDownloadGrant` and the `downloads` permission route remain backward-compatible and keep paired grants active. Changing sync modes leaves queued jobs intact.
 
 Requests use pinned mutual TLS under `/peer/v1/downloads/`. `GET targets` returns names, IDs and the guard flag. `POST tasks` creates a task. `GET tasks` lists the caller's records. `POST tasks/{id}/{action}` supports pause, resume, cancel and retry. `DELETE tasks/{id}` clears a finished record while retaining its deduplication key and all imported files. A paused library rejects writes with HTTP 423. Requests with the same caller and request ID must carry the same payload.
 
@@ -18,7 +18,7 @@ Requests use pinned mutual TLS under `/peer/v1/downloads/`. `GET targets` return
 
 ## Execution
 
-The bearer-protected local API uses `/api/v1/downloads/` with `targets`, `tasks` and `outbox`. Use the optional `peer` query parameter to dispatch or control a remote task. Submit a `clientRequestId`, `libraryId` and either `uri` or a base64 `torrent` of at most 4 MiB before encoding. Use `POST outbox/{id}/local?library=…` to transfer ownership of an unsent request, or `retry` and `cancel` to manage it. Set a grant using `PUT /api/v1/peers/{nodeID}/downloads/{libraryID}` with `{"allowed":true}` or `false` as the field value. The peer protocol has no permission-management or outbox endpoints.
+The bearer-protected local API uses `/api/v1/downloads/` with `targets`, `tasks` and `outbox`. Use the optional `peer` query parameter to dispatch or control a remote task. Submit a `clientRequestId`, `libraryId` and either `uri` or a base64 `torrent` of at most 4 MiB before encoding. Use `POST outbox/{id}/local?library=…` to transfer ownership of an unsent request, or `retry` and `cancel` to manage it. `PUT /api/v1/peers/{nodeID}/downloads/{libraryID}` remains available for backward compatibility and returns active download access for paired peers. The peer protocol has no permission-management or outbox endpoints.
 
 Managed RPC uses a fresh secret and an ephemeral IPv4 loopback port. Direct HTTP transfers check the actual destination on every connection and redirect. A partial file needs a strong validator to resume. Local staging is separate from scanned content. The host rechecks access and mount health before publication. Existing files are never overwritten. A seeding task retains its staging link until transfer activity ends.
 

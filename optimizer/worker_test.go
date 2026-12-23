@@ -58,16 +58,8 @@ func TestRemoteWorkerDistributedEncodeAndCleanup(t *testing.T) {
 	pol.Enabled = true
 	pol.ReplaceMode = storage.OptModeKeepBoth
 
-	// Without can_av1 -> fails with ErrWorkerPermissionDenied and leaves original intact.
-	rrDenied := &RemoteRunner{LocalID: idCaller, Remote: pairedW, PollInterval: 20 * time.Millisecond}
-	if _, err := OptimizeFileWithOptions(ctx, stC, rrDenied, pol, mfC, midC, "libsvtav1", pairedW.NodeID, nil); !errors.Is(err, ErrWorkerPermissionDenied) {
-		t.Fatalf("expected ErrWorkerPermissionDenied, got %v", err)
-	}
-
-	// Grant can_av1 -> full remote encode succeeds and cleans up worker staging dir.
-	_ = stW.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{
-		NodeID: idCaller.NodeID, LibraryID: libW.LibraryID, CanAV1: true,
-	})
+	// Paired desktop peer can immediately run remote AV1 encode without a separate can_av1 toggle.
+	_ = libW
 	rr := &RemoteRunner{LocalID: idCaller, Remote: pairedW, PollInterval: 20 * time.Millisecond}
 	job, err := OptimizeFileWithOptions(ctx, stC, rr, pol, mfC, midC, "libsvtav1", pairedW.NodeID, nil)
 	if err != nil || job.Stage != "completed" || job.WorkerNodeID != pairedW.NodeID {
@@ -79,6 +71,16 @@ func TestRemoteWorkerDistributedEncodeAndCleanup(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(workDir); len(entries) != 0 {
 		t.Fatalf("expected remote worker workDir cleaned up, found %d entries", len(entries))
+	}
+
+	// Revoking caller immediately denies remote AV1 jobs with ErrWorkerPermissionDenied.
+	if err := stW.RemovePairedPeer(ctx, idCaller.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	_, midC2, mfC2 := seedOptimizerWork(t, stC, rootC, "REM-002.mp4", origBytes)
+	rrDenied := &RemoteRunner{LocalID: idCaller, Remote: pairedW, PollInterval: 20 * time.Millisecond}
+	if _, err := OptimizeFileWithOptions(ctx, stC, rrDenied, pol, mfC2, midC2, "libsvtav1", pairedW.NodeID, nil); !errors.Is(err, ErrWorkerPermissionDenied) {
+		t.Fatalf("expected ErrWorkerPermissionDenied after revocation, got %v", err)
 	}
 }
 

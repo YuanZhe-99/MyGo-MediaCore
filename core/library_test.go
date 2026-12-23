@@ -2,6 +2,8 @@ package core
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -10,11 +12,15 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
 
-// TestLibraryOrderAcrossPeers exercises grant-scoped filters and ordering across page boundaries.
+// TestLibraryOrderAcrossPeers exercises paired-peer filters, internal offline-cache isolation, and ordering across page boundaries.
 func TestLibraryOrderAcrossPeers(t *testing.T) {
 	ctx := t.Context()
 	a, b, lib := pairedDownloads(t)
-	other, err := b.CreateLibrary(ctx, CreateLibraryInput{Name: "Hidden", Roots: []string{t.TempDir()}})
+	offlineDir := filepath.Join(b.DataDir(), "cache", "offline")
+	if err := os.MkdirAll(offlineDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	other, err := b.EnsureOfflineLibrary(ctx, offlineDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,9 +43,7 @@ func TestLibraryOrderAcrossPeers(t *testing.T) {
 	add(b, lib.LibraryID, "Charlie", "2001-03-09", "Second", "av01")
 	add(b, lib.LibraryID, "alpha", "2025", "Second", "h264")
 	add(b, lib.LibraryID, "Delta", "", "Third", "av1")
-	if err = b.SetPeerLibraryPermission(ctx, storage.PeerLibraryPermission{NodeID: a.Config().NodeID, LibraryID: lib.LibraryID, CanBrowse: true, CanPlay: true}); err != nil {
-		t.Fatal(err)
-	}
+	// Paired peer A automatically has browse+play access to B's regular library lib (excluding B's internal Offline Cache).
 	if _, err = a.SyncPeer(ctx, b.Config().NodeID); err != nil {
 		t.Fatal(err)
 	}

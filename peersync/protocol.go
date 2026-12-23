@@ -497,6 +497,7 @@ func (e *Engine) RegisterPeerRoutes(srv *peer.Server) {
 	srv.HandleAuthenticated("POST /peer/v1/sync/requests", e.handleCreateSyncRequest)
 	srv.HandleAuthenticated("POST /peer/v1/sync/requests/{requestID}/accept", e.handleAcceptSyncRequest)
 	srv.HandleAuthenticated("POST /peer/v1/sync/requests/{requestID}/decline", e.handleDeclineSyncRequest)
+	srv.HandleAuthenticated("POST /peer/v1/sync/requests/{requestID}/cancel", e.handleCancelSyncRequest)
 	srv.HandleAuthenticated("POST /peer/v1/sync/libraries/{libraryID}/bind", e.handleBindLibrary)
 	srv.HandleAuthenticated("GET /peer/v1/sync/libraries/{libraryID}/policy", e.handleGetPolicy)
 	srv.HandleAuthenticated("POST /peer/v1/sync/libraries/{libraryID}/fingerprint-index", e.handleFingerprintIndex)

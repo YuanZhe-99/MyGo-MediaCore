@@ -76,7 +76,7 @@ func (n *Node) preferredAV1Encoder() string {
 	if base == nil {
 		base = context.Background()
 	}
-	pctx, cancel := context.WithTimeout(base, 5*time.Second)
+	pctx, cancel := context.WithTimeout(base, 20*time.Second)
 	defer cancel()
 	return n.ProbeAV1Encoders(pctx).Preferred
 }

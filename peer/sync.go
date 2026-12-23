@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
@@ -769,20 +770,32 @@ func (c *cancelReadCloser) Close() error {
 // SyncClient wraps a pinned mTLS 1.3 HTTP client configured specifically for
 // /peer/v1/sync/* RPCs and chunked Range downloads (Client.Timeout == 0 with
 // ResponseHeaderTimeout and per-request/per-chunk context deadlines).
+// Notes: Automatically fails over across all known peer addresses on transport
+// errors and promotes the working endpoint.
 type SyncClient struct {
-	baseURL      string
+	mu           sync.Mutex
+	baseURLs     []string
+	onAddrWorked func(addr string)
 	httpClient   *http.Client
 	rpcTimeout   time.Duration
 	chunkTimeout time.Duration
 }
 
-// NewSyncClient creates a pinned mTLS 1.3 SyncClient targeting peerRec.
+// NewSyncClient creates a pinned mTLS 1.3 SyncClient targeting peerRec's
+// effective addresses in preference order.
 // Notes: Uses NewPinnedStreamingHTTPClient so Client.Timeout is 0 and long
 // chunked transfers are never aborted by NewPinnedHTTPClient's 10s default.
 func NewSyncClient(localID Identity, peerRec storage.PairedPeer) *SyncClient {
 	cli := NewPinnedStreamingHTTPClient(localID, peerRec.CertSHA256, DefaultSyncResponseHeaderTimeout)
+	addrs := peerRec.EffectiveAddresses()
+	urls := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if a = strings.TrimSpace(a); a != "" {
+			urls = append(urls, "https://"+a)
+		}
+	}
 	return &SyncClient{
-		baseURL:      "https://" + strings.TrimSpace(peerRec.Address),
+		baseURLs:     urls,
 		httpClient:   cli,
 		rpcTimeout:   DefaultSyncRPCTimeout,
 		chunkTimeout: DefaultSyncChunkTimeout,
@@ -792,11 +805,56 @@ func NewSyncClient(localID Identity, peerRec storage.PairedPeer) *SyncClient {
 // NewSyncClientWithHTTP creates a SyncClient backed by a caller-supplied base
 // URL (e.g. from httptest.NewTLSServer) and HTTP client.
 func NewSyncClientWithHTTP(baseURL string, cli *http.Client) *SyncClient {
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	var urls []string
+	if u != "" {
+		urls = []string{u}
+	}
 	return &SyncClient{
-		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		baseURLs:     urls,
 		httpClient:   cli,
 		rpcTimeout:   DefaultSyncRPCTimeout,
 		chunkTimeout: DefaultSyncChunkTimeout,
+	}
+}
+
+// SetOnAddressWorked registers an optional callback invoked when a fallback
+// address succeeds so callers can promote it in storage.
+func (c *SyncClient) SetOnAddressWorked(fn func(addr string)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onAddrWorked = fn
+	c.mu.Unlock()
+}
+
+func (c *SyncClient) candidateBaseURLs() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.baseURLs...)
+}
+
+func (c *SyncClient) promoteBaseURL(worked string) {
+	c.mu.Lock()
+	if len(c.baseURLs) == 0 || c.baseURLs[0] == worked {
+		c.mu.Unlock()
+		return
+	}
+	for i, u := range c.baseURLs {
+		if u == worked {
+			copy(c.baseURLs[1:i+1], c.baseURLs[0:i])
+			c.baseURLs[0] = worked
+			break
+		}
+	}
+	cb := c.onAddrWorked
+	c.mu.Unlock()
+	if cb != nil {
+		addr := strings.TrimPrefix(strings.TrimPrefix(worked, "https://"), "http://")
+		if addr != "" {
+			cb(addr)
+		}
 	}
 }
 
@@ -821,45 +879,67 @@ func withMinTimeout(ctx context.Context, d time.Duration) (context.Context, cont
 	return context.WithTimeout(ctx, d)
 }
 
-// DoJSON sends a JSON request to path on the remote peer and decodes the 2xx
-// JSON response into out (when out != nil).
+// DoJSON sends a JSON request to path on the remote peer (failing over across
+// fallback addresses on transport errors) and decodes the 2xx JSON response
+// into out (when out != nil).
 func (c *SyncClient) DoJSON(ctx context.Context, method, path string, in, out any, maxRespBytes int64) error {
-	if c.baseURL == "" || c.baseURL == "https://" {
+	bases := c.candidateBaseURLs()
+	if len(bases) == 0 {
 		return fmt.Errorf("peer: empty address")
 	}
-	rctx, cancel := withMinTimeout(ctx, c.rpcTimeout)
-	defer cancel()
-	var bodyReader io.Reader
+	var payload []byte
 	if in != nil {
-		raw, err := json.Marshal(in)
+		var err error
+		payload, err = json.Marshal(in)
 		if err != nil {
 			return err
 		}
-		bodyReader = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(rctx, method, c.baseURL+path, bodyReader)
-	if err != nil {
-		return err
+	var lastErr error
+	for _, base := range bases {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rctx, cancel := withMinTimeout(ctx, c.rpcTimeout)
+		var bodyReader io.Reader
+		if payload != nil {
+			bodyReader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(rctx, method, base+path, bodyReader)
+		if err != nil {
+			cancel()
+			return err
+		}
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		c.promoteBaseURL(base)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			cancel()
+			return &HTTPError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: b}
+		}
+		if out == nil {
+			_ = resp.Body.Close()
+			cancel()
+			return nil
+		}
+		if maxRespBytes <= 0 {
+			maxRespBytes = 16 << 20
+		}
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, maxRespBytes)).Decode(out)
+		_ = resp.Body.Close()
+		cancel()
+		return decErr
 	}
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return &HTTPError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: b}
-	}
-	if out == nil {
-		return nil
-	}
-	if maxRespBytes <= 0 {
-		maxRespBytes = 16 << 20
-	}
-	return json.NewDecoder(io.LimitReader(resp.Body, maxRespBytes)).Decode(out)
+	return lastErr
 }
 
 // GetSyncLibraries calls GET /peer/v1/sync/libraries.
@@ -880,6 +960,11 @@ func (c *SyncClient) AcceptSyncRequest(ctx context.Context, requestID string, in
 // DeclineSyncRequest rejects a user-visible library sync request.
 func (c *SyncClient) DeclineSyncRequest(ctx context.Context, requestID string, out any) error {
 	return c.DoJSON(ctx, http.MethodPost, "/peer/v1/sync/requests/"+url.PathEscape(strings.TrimSpace(requestID))+"/decline", nil, out, 1<<20)
+}
+
+// CancelSyncRequest withdraws a previously sent library sync request.
+func (c *SyncClient) CancelSyncRequest(ctx context.Context, requestID string, out any) error {
+	return c.DoJSON(ctx, http.MethodPost, "/peer/v1/sync/requests/"+url.PathEscape(strings.TrimSpace(requestID))+"/cancel", nil, out, 1<<20)
 }
 
 // BindSyncLibrary calls POST /peer/v1/sync/libraries/{libraryID}/bind.
@@ -961,45 +1046,55 @@ func (c *SyncClient) DownloadSyncFileRange(ctx context.Context, fileID identity.
 // Inputs: fileID, inclusive byte bounds [start, end], and optional batch hint.
 // Returns: SyncChunkResponse whose Body must be closed by the caller.
 func (c *SyncClient) DownloadSyncFileRangeWithHint(ctx context.Context, fileID identity.FileID, start, end int64, hint SyncProgressHint) (SyncChunkResponse, error) {
-	if c.baseURL == "" || c.baseURL == "https://" {
+	bases := c.candidateBaseURLs()
+	if len(bases) == 0 {
 		return SyncChunkResponse{}, fmt.Errorf("peer: empty address")
 	}
 	path := "/peer/v1/sync/files/" + string(fileID) + "/download"
-	cctx, cancel := withMinTimeout(ctx, c.chunkTimeout)
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, c.baseURL+path, nil)
-	if err != nil {
-		cancel()
-		return SyncChunkResponse{}, err
+	var lastErr error
+	for _, base := range bases {
+		if ctx.Err() != nil {
+			return SyncChunkResponse{}, ctx.Err()
+		}
+		cctx, cancel := withMinTimeout(ctx, c.chunkTimeout)
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			cancel()
+			return SyncChunkResponse{}, err
+		}
+		if start >= 0 && end >= start {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		}
+		if hint.TotalFiles > 0 || hint.TotalBytes > 0 {
+			cf := max(0, hint.CompletedFiles)
+			tf := max(cf, hint.TotalFiles)
+			cb := max(int64(0), hint.CompletedBytes)
+			tb := max(cb, hint.TotalBytes)
+			req.Header.Set(domain.Header("Sync-Progress"), fmt.Sprintf("%d/%d,%d/%d", cf, tf, cb, tb))
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		c.promoteBaseURL(base)
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			cancel()
+			return SyncChunkResponse{}, &HTTPError{Method: http.MethodGet, Path: path, StatusCode: resp.StatusCode, Body: b}
+		}
+		totalSize, _ := strconv.ParseInt(strings.TrimSpace(resp.Header.Get(domain.Header("Size"))), 10, 64)
+		return SyncChunkResponse{
+			StatusCode: resp.StatusCode,
+			Body:       &cancelReadCloser{ReadCloser: resp.Body, cancel: cancel},
+			SHA256:     strings.TrimSpace(resp.Header.Get(domain.Header("SHA256"))),
+			TotalSize:  totalSize,
+			SyncFileID: strings.TrimSpace(resp.Header.Get(domain.Header("Sync-File-ID"))),
+		}, nil
 	}
-	if start >= 0 && end >= start {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	}
-	if hint.TotalFiles > 0 || hint.TotalBytes > 0 {
-		cf := max(0, hint.CompletedFiles)
-		tf := max(cf, hint.TotalFiles)
-		cb := max(int64(0), hint.CompletedBytes)
-		tb := max(cb, hint.TotalBytes)
-		req.Header.Set(domain.Header("Sync-Progress"), fmt.Sprintf("%d/%d,%d/%d", cf, tf, cb, tb))
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		cancel()
-		return SyncChunkResponse{}, err
-	}
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-		cancel()
-		return SyncChunkResponse{}, &HTTPError{Method: http.MethodGet, Path: path, StatusCode: resp.StatusCode, Body: b}
-	}
-	totalSize, _ := strconv.ParseInt(strings.TrimSpace(resp.Header.Get(domain.Header("Size"))), 10, 64)
-	return SyncChunkResponse{
-		StatusCode: resp.StatusCode,
-		Body:       &cancelReadCloser{ReadCloser: resp.Body, cancel: cancel},
-		SHA256:     strings.TrimSpace(resp.Header.Get(domain.Header("SHA256"))),
-		TotalSize:  totalSize,
-		SyncFileID: strings.TrimSpace(resp.Header.Get(domain.Header("Sync-File-ID"))),
-	}, nil
+	return SyncChunkResponse{}, lastErr
 }
 
 // DownloadSyncSidecar fetches GET /peer/v1/sync/libraries/{libraryID}/sidecars/{sidecarHash}.
@@ -1015,33 +1110,47 @@ func (c *SyncClient) DownloadSyncAsset(ctx context.Context, assetName string, li
 }
 
 func (c *SyncClient) downloadBytes(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
-	if c.baseURL == "" || c.baseURL == "https://" {
+	bases := c.candidateBaseURLs()
+	if len(bases) == 0 {
 		return nil, fmt.Errorf("peer: empty address")
 	}
 	if maxBytes <= 0 {
 		maxBytes = 32 << 20
 	}
-	rctx, cancel := withMinTimeout(ctx, c.chunkTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(rctx, http.MethodGet, c.baseURL+path, nil)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for _, base := range bases {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		rctx, cancel := withMinTimeout(ctx, c.chunkTimeout)
+		req, err := http.NewRequestWithContext(rctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		c.promoteBaseURL(base)
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			cancel()
+			return nil, &HTTPError{Method: http.MethodGet, Path: path, StatusCode: resp.StatusCode, Body: b}
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		_ = resp.Body.Close()
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, fmt.Errorf("peer: %s response exceeds %d byte limit", path, maxBytes)
+		}
+		return data, nil
 	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, &HTTPError{Method: http.MethodGet, Path: path, StatusCode: resp.StatusCode, Body: b}
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("peer: %s response exceeds %d byte limit", path, maxBytes)
-	}
-	return data, nil
+	return nil, lastErr
 }

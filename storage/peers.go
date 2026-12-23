@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
+	"github.com/YuanZhe-99/MyGo-MediaCore/safefs"
 )
 
 // Peer device kinds and per-library sync modes.
@@ -220,9 +222,57 @@ func scanPairedPeer(scan func(dest ...any) error) (PairedPeer, error) {
 	return p, nil
 }
 
-// UpsertPairedPeer records or updates a paired peer node in media.db and
-// initializes its peer_cursors row in catalog.db, preserving and merging any
-// previously saved fallback addresses on conflict.
+func (s *Store) isOfflineCacheLibraryRoots(roots []string) bool {
+	if len(roots) == 0 || strings.TrimSpace(s.dir) == "" {
+		return false
+	}
+	offline := filepath.Join(s.dir, "cache", "offline")
+	for _, r := range roots {
+		if !safefs.SamePath(r, offline) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) offlineCacheLibraryIDs(ctx context.Context) map[identity.LibraryID]bool {
+	out := map[identity.LibraryID]bool{}
+	if strings.TrimSpace(s.dir) == "" {
+		return out
+	}
+	rows, err := s.mediaDB.QueryContext(ctx, `SELECT library_id, root_path FROM library_roots`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	byLib := map[identity.LibraryID][]string{}
+	for rows.Next() {
+		var lid, rp string
+		if rows.Scan(&lid, &rp) == nil && lid != "" {
+			byLib[identity.LibraryID(lid)] = append(byLib[identity.LibraryID(lid)], rp)
+		}
+	}
+	for lid, roots := range byLib {
+		if s.isOfflineCacheLibraryRoots(roots) {
+			out[lid] = true
+		}
+	}
+	return out
+}
+
+func (s *Store) isPairedPeer(ctx context.Context, peerNode identity.NodeID) (bool, error) {
+	var exists int
+	err := s.mediaDB.QueryRowContext(ctx, `SELECT 1 FROM paired_peers WHERE node_id = ?`, string(peerNode)).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// UpsertPairedPeer records or updates a paired peer node in media.db,
+// enables personal-data sync automatically, seeds default stream/AV1/download
+// permissions for all existing regular local libraries, and initializes its
+// peer_cursors row in catalog.db while preserving previously saved fallback addresses.
 func (s *Store) UpsertPairedPeer(ctx context.Context, p PairedPeer) error {
 	now := s.nowUnix()
 	explicitKind := strings.TrimSpace(p.DeviceKind) != ""
@@ -237,20 +287,58 @@ func (s *Store) UpsertPairedPeer(ctx context.Context, p PairedPeer) error {
 	mergedAddrs := MergePeerAddresses(decodePeerAddressesJSON(existingJSON), incoming)
 	addrsJSON := encodePeerAddressesJSON(mergedAddrs)
 
-	_, err := s.mediaDB.ExecContext(ctx, `
-		INSERT INTO paired_peers (node_id, display_name, address, addresses_json, cert_sha256, platform, device_kind, paired_at, last_seen_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (node_id) DO UPDATE SET
-			display_name   = excluded.display_name,
-			address        = CASE WHEN excluded.address != '' THEN excluded.address ELSE paired_peers.address END,
-			addresses_json = excluded.addresses_json,
-			cert_sha256    = excluded.cert_sha256,
-			platform       = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE paired_peers.platform END,
-			device_kind    = CASE WHEN ? = 1 OR excluded.platform != '' THEN excluded.device_kind ELSE paired_peers.device_kind END,
-			last_seen_at   = excluded.last_seen_at`,
-		string(p.NodeID), p.DisplayName, primary, addrsJSON, strings.ToLower(p.CertSHA256), p.Platform, kind, now, now, boolInt(explicitKind),
-	)
+	offlineLibs := s.offlineCacheLibraryIDs(ctx)
+
+	tx, err := s.mediaDB.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO paired_peers (node_id, display_name, address, addresses_json, cert_sha256, platform, device_kind, can_sync_userdata, paired_at, last_seen_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		ON CONFLICT (node_id) DO UPDATE SET
+			display_name      = excluded.display_name,
+			address           = CASE WHEN excluded.address != '' THEN excluded.address ELSE paired_peers.address END,
+			addresses_json    = excluded.addresses_json,
+			cert_sha256       = excluded.cert_sha256,
+			platform          = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE paired_peers.platform END,
+			device_kind       = CASE WHEN ? = 1 OR excluded.platform != '' THEN excluded.device_kind ELSE paired_peers.device_kind END,
+			can_sync_userdata = 1,
+			last_seen_at      = excluded.last_seen_at`,
+		string(p.NodeID), p.DisplayName, primary, addrsJSON, strings.ToLower(p.CertSHA256), p.Platform, kind, now, now, boolInt(explicitKind),
+	); err != nil {
+		return err
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT library_id FROM libraries`)
+	if err != nil {
+		return err
+	}
+	var libIDs []identity.LibraryID
+	for rows.Next() {
+		var lid string
+		if rows.Scan(&lid) == nil && lid != "" {
+			id := identity.LibraryID(lid)
+			if !offlineLibs[id] {
+				libIDs = append(libIDs, id)
+			}
+		}
+	}
+	_ = rows.Close()
+	for _, lid := range libIDs {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO peer_library_permissions (
+				node_id, library_id, can_browse, can_play, can_edit, can_backup,
+				can_av1, can_files, can_download, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at
+			) VALUES (?, ?, 1, 1, 0, 0, 1, 0, 1, 'stream', '', '', 0, ?)`,
+			string(p.NodeID), string(lid), now,
+		); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	return s.SetPeerOnline(ctx, p.NodeID, p.Online)
@@ -298,13 +386,13 @@ func (s *Store) ListPairedPeers(ctx context.Context) ([]PairedPeer, error) {
 	return out, rows.Err()
 }
 
-// SetPeerUserdataPermission toggles the independent user-data sync grant for
-// peerNode (deny-by-default).
-func (s *Store) SetPeerUserdataPermission(ctx context.Context, nodeID identity.NodeID, allowed bool) error {
+// SetPeerUserdataPermission keeps personal-data sync enabled for every paired
+// peer (paired devices always synchronize personal data without a toggle).
+func (s *Store) SetPeerUserdataPermission(ctx context.Context, nodeID identity.NodeID, _ bool) error {
 	_, err := s.mediaDB.ExecContext(ctx, `
 		UPDATE paired_peers
-		SET can_sync_userdata = ?, granted_perm_version = granted_perm_version + 1
-		WHERE node_id = ?`, boolInt(allowed), string(nodeID))
+		SET can_sync_userdata = 1, granted_perm_version = granted_perm_version + 1
+		WHERE node_id = ?`, string(nodeID))
 	return err
 }
 
@@ -525,25 +613,17 @@ func (s *Store) DeleteOfflineCacheFilesForOrigin(ctx context.Context, peerNode i
 	return paths, nil
 }
 
-// SetPeerLibraryPermission upserts per-library, per-operation permissions for a
-// paired peer node and bumps granted_perm_version so peers detect additions or
-// revocations immediately on their next sync.
-// Notes: When SyncMode is omitted by legacy callers, it derives from CanSync or
-// CanBrowse/CanPlay (never auto-promoting browse/play into sync). Use
-// SetPeerLibrarySyncMode to change the 3-state sync mode and derive
-// can_sync_userdata automatically. SetDownloadGrant exclusively controls downloads.
-// Omitting that column also preserves concurrent changes from the download switch.
+// SetPeerLibraryPermission upserts per-library permissions for a paired peer
+// node and bumps granted_perm_version.
+// Notes: Paired devices always retain stream (browse + play), AV1 assist, and
+// download access on regular libraries; only symmetric file sync ("sync") is
+// opt-in per (library, computer).
 func (s *Store) SetPeerLibraryPermission(ctx context.Context, perm PeerLibraryPermission) error {
 	mode := strings.TrimSpace(strings.ToLower(perm.SyncMode))
-	if mode == "" {
-		switch {
-		case perm.CanSync:
-			mode = SyncModeSync
-		case perm.CanBrowse || perm.CanPlay:
-			mode = SyncModeStream
-		default:
-			mode = SyncModeOff
-		}
+	if mode == SyncModeSync || perm.CanSync {
+		mode = SyncModeSync
+	} else {
+		mode = SyncModeStream
 	}
 	now := s.nowUnix()
 	tx, err := s.mediaDB.BeginTx(ctx, nil)
@@ -552,58 +632,82 @@ func (s *Store) SetPeerLibraryPermission(ctx context.Context, perm PeerLibraryPe
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO peer_library_permissions (node_id, library_id, can_browse, can_play, can_edit, can_backup, can_av1, can_files, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO peer_library_permissions (node_id, library_id, can_browse, can_play, can_edit, can_backup, can_av1, can_files, can_download, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at)
+		VALUES (?, ?, 1, 1, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?)
 		ON CONFLICT (node_id, library_id) DO UPDATE SET
-			can_browse        = excluded.can_browse,
-			can_play          = excluded.can_play,
+			can_browse        = 1,
+			can_play          = 1,
 			can_edit          = excluded.can_edit,
 			can_backup        = excluded.can_backup,
-			can_av1           = excluded.can_av1,
+			can_av1           = 1,
 			can_files         = excluded.can_files,
+			can_download      = 1,
 			sync_mode         = excluded.sync_mode,
 			remote_library_id = excluded.remote_library_id,
 			sync_group_id     = excluded.sync_group_id,
 			can_sync          = excluded.can_sync,
 			updated_at        = excluded.updated_at`,
 		string(perm.NodeID), string(perm.LibraryID),
-		boolInt(perm.CanBrowse), boolInt(perm.CanPlay), boolInt(perm.CanEdit),
-		boolInt(perm.CanBackup), boolInt(perm.CanAV1), boolInt(perm.CanFiles),
+		boolInt(perm.CanEdit),
+		boolInt(perm.CanBackup), boolInt(perm.CanFiles),
 		mode, string(perm.RemoteLibraryID), perm.SyncGroupID, boolInt(perm.CanSync), now,
 	); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE paired_peers SET granted_perm_version = granted_perm_version + 1 WHERE node_id = ?`, string(perm.NodeID)); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE paired_peers SET can_sync_userdata = 1, granted_perm_version = granted_perm_version + 1 WHERE node_id = ?`, string(perm.NodeID)); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// GetPeerLibraryPermission returns the permission row for (peerNode, libraryID),
-// defaulting to all false / SyncModeOff (deny-by-default) when no row exists.
+// GetPeerLibraryPermission returns the effective permission row for
+// (peerNode, libraryID). Unpaired/revoked nodes receive all-false / SyncModeOff;
+// paired nodes automatically receive at least stream (CanBrowse, CanPlay, CanAV1,
+// CanDownload) on every regular local library (excluding internal offline cache).
 func (s *Store) GetPeerLibraryPermission(ctx context.Context, peerNode identity.NodeID, libraryID identity.LibraryID) (PeerLibraryPermission, error) {
 	p := PeerLibraryPermission{NodeID: peerNode, LibraryID: libraryID, SyncMode: SyncModeOff}
+	paired, err := s.isPairedPeer(ctx, peerNode)
+	if err != nil || !paired {
+		return p, err
+	}
+	if s.offlineCacheLibraryIDs(ctx)[libraryID] {
+		return p, nil
+	}
+	var libExists int
+	if err := s.mediaDB.QueryRowContext(ctx, `SELECT 1 FROM libraries WHERE library_id = ?`, string(libraryID)).Scan(&libExists); errors.Is(err, sql.ErrNoRows) {
+		return p, nil
+	} else if err != nil {
+		return p, err
+	}
+
+	p.SyncMode = SyncModeStream
+	p.CanBrowse = true
+	p.CanPlay = true
+	p.CanAV1 = true
+	p.CanDownload = true
+
 	var b, pl, ed, bk, av, fl, sy int
+	var dl bool
+	var mode string
 	var upd int64
-	err := s.mediaDB.QueryRowContext(ctx, `
+	err = s.mediaDB.QueryRowContext(ctx, `
 		SELECT can_browse, can_play, can_edit, can_backup, can_av1, can_files, can_download, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at
 		FROM peer_library_permissions WHERE node_id = ? AND library_id = ?`,
-		string(peerNode), string(libraryID)).Scan(&b, &pl, &ed, &bk, &av, &fl, &p.CanDownload, &p.SyncMode, &p.RemoteLibraryID, &p.SyncGroupID, &sy, &upd)
+		string(peerNode), string(libraryID)).Scan(&b, &pl, &ed, &bk, &av, &fl, &dl, &mode, &p.RemoteLibraryID, &p.SyncGroupID, &sy, &upd)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, nil
 	}
 	if err != nil {
 		return p, err
 	}
-	p.CanBrowse = b != 0
-	p.CanPlay = pl != 0
 	p.CanEdit = ed != 0
 	p.CanBackup = bk != 0
-	p.CanAV1 = av != 0
 	p.CanFiles = fl != 0
 	p.CanSync = sy != 0
-	if p.SyncMode == "" {
-		p.SyncMode = SyncModeOff
+	if strings.EqualFold(strings.TrimSpace(mode), SyncModeSync) || p.CanSync {
+		p.SyncMode = SyncModeSync
+	} else {
+		p.SyncMode = SyncModeStream
 	}
 	if upd > 0 {
 		p.UpdatedAt = time.Unix(upd, 0).UTC()
@@ -611,11 +715,23 @@ func (s *Store) GetPeerLibraryPermission(ctx context.Context, peerNode identity.
 	return p, nil
 }
 
-// ListPeerLibraryPermissions returns all configured library permissions for peerNode.
+// ListPeerLibraryPermissions returns effective permissions across all regular
+// local libraries for peerNode (empty for unpaired/revoked peers).
 func (s *Store) ListPeerLibraryPermissions(ctx context.Context, peerNode identity.NodeID) ([]PeerLibraryPermission, error) {
+	paired, err := s.isPairedPeer(ctx, peerNode)
+	if err != nil || !paired {
+		return nil, err
+	}
+	offlineLibs := s.offlineCacheLibraryIDs(ctx)
+
 	rows, err := s.mediaDB.QueryContext(ctx, `
-		SELECT node_id, library_id, can_browse, can_play, can_edit, can_backup, can_av1, can_files, can_download, sync_mode, remote_library_id, sync_group_id, can_sync, updated_at
-		FROM peer_library_permissions WHERE node_id = ? ORDER BY library_id ASC`, string(peerNode))
+		SELECT l.library_id,
+		       COALESCE(p.can_edit, 0), COALESCE(p.can_backup, 0), COALESCE(p.can_files, 0),
+		       COALESCE(p.sync_mode, 'stream'), COALESCE(p.remote_library_id, ''),
+		       COALESCE(p.sync_group_id, ''), COALESCE(p.can_sync, 0), COALESCE(p.updated_at, 0)
+		FROM libraries l
+		LEFT JOIN peer_library_permissions p ON p.library_id = l.library_id AND p.node_id = ?
+		ORDER BY l.library_id ASC`, string(peerNode))
 	if err != nil {
 		return nil, err
 	}
@@ -623,20 +739,28 @@ func (s *Store) ListPeerLibraryPermissions(ctx context.Context, peerNode identit
 	var out []PeerLibraryPermission
 	for rows.Next() {
 		var p PeerLibraryPermission
-		var b, pl, ed, bk, av, fl, sy int
+		var ed, bk, fl, sy int
+		var mode string
 		var upd int64
-		if err := rows.Scan(&p.NodeID, &p.LibraryID, &b, &pl, &ed, &bk, &av, &fl, &p.CanDownload, &p.SyncMode, &p.RemoteLibraryID, &p.SyncGroupID, &sy, &upd); err != nil {
+		if err := rows.Scan(&p.LibraryID, &ed, &bk, &fl, &mode, &p.RemoteLibraryID, &p.SyncGroupID, &sy, &upd); err != nil {
 			return nil, err
 		}
-		p.CanBrowse = b != 0
-		p.CanPlay = pl != 0
+		if offlineLibs[p.LibraryID] {
+			continue
+		}
+		p.NodeID = peerNode
+		p.CanBrowse = true
+		p.CanPlay = true
+		p.CanAV1 = true
+		p.CanDownload = true
 		p.CanEdit = ed != 0
 		p.CanBackup = bk != 0
-		p.CanAV1 = av != 0
 		p.CanFiles = fl != 0
 		p.CanSync = sy != 0
-		if p.SyncMode == "" {
-			p.SyncMode = SyncModeOff
+		if strings.EqualFold(strings.TrimSpace(mode), SyncModeSync) || p.CanSync {
+			p.SyncMode = SyncModeSync
+		} else {
+			p.SyncMode = SyncModeStream
 		}
 		if upd > 0 {
 			p.UpdatedAt = time.Unix(upd, 0).UTC()
@@ -646,12 +770,15 @@ func (s *Store) ListPeerLibraryPermissions(ctx context.Context, peerNode identit
 	return out, rows.Err()
 }
 
-// AllowedBrowseLibraryIDs returns the set of local LibraryIDs that peerNode is
-// explicitly authorized to browse.
+// AllowedBrowseLibraryIDs returns all regular local LibraryIDs when peerNode is
+// a currently paired peer, and an empty map for unpaired or revoked nodes.
 func (s *Store) AllowedBrowseLibraryIDs(ctx context.Context, peerNode identity.NodeID) (map[identity.LibraryID]bool, error) {
-	rows, err := s.mediaDB.QueryContext(ctx, `
-		SELECT library_id FROM peer_library_permissions
-		WHERE node_id = ? AND can_browse = 1`, string(peerNode))
+	paired, err := s.isPairedPeer(ctx, peerNode)
+	if err != nil || !paired {
+		return map[identity.LibraryID]bool{}, err
+	}
+	offlineLibs := s.offlineCacheLibraryIDs(ctx)
+	rows, err := s.mediaDB.QueryContext(ctx, `SELECT library_id FROM libraries`)
 	if err != nil {
 		return nil, err
 	}
@@ -662,7 +789,10 @@ func (s *Store) AllowedBrowseLibraryIDs(ctx context.Context, peerNode identity.N
 		if err := rows.Scan(&lid); err != nil {
 			return nil, err
 		}
-		allowed[identity.LibraryID(lid)] = true
+		id := identity.LibraryID(lid)
+		if !offlineLibs[id] {
+			allowed[id] = true
+		}
 	}
 	return allowed, rows.Err()
 }
@@ -679,25 +809,10 @@ func AllowedLibraryIDSlice(m map[identity.LibraryID]bool) []identity.LibraryID {
 	return out
 }
 
-// AllowedPlayLibraryIDs returns the set of local LibraryIDs that peerNode is
-// explicitly authorized to play (stream).
+// AllowedPlayLibraryIDs returns all regular local LibraryIDs when peerNode is a
+// currently paired peer, and an empty map for unpaired or revoked nodes.
 func (s *Store) AllowedPlayLibraryIDs(ctx context.Context, peerNode identity.NodeID) (map[identity.LibraryID]bool, error) {
-	rows, err := s.mediaDB.QueryContext(ctx, `
-		SELECT library_id FROM peer_library_permissions
-		WHERE node_id = ? AND can_play = 1`, string(peerNode))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	allowed := map[identity.LibraryID]bool{}
-	for rows.Next() {
-		var lid string
-		if err := rows.Scan(&lid); err != nil {
-			return nil, err
-		}
-		allowed[identity.LibraryID(lid)] = true
-	}
-	return allowed, rows.Err()
+	return s.AllowedBrowseLibraryIDs(ctx, peerNode)
 }
 
 // OwnedMediaLibraryIDs returns the distinct local non-cache library IDs that
