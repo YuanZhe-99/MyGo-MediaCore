@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"io/fs"
 	"math"
 	"os"
@@ -84,6 +85,9 @@ func (r FFmpegRunner) ffmpeg() string {
 	if r.FFmpegBin != "" {
 		return r.FFmpegBin
 	}
+	if p, _, ok := ffmpegbin.ResolveFFmpeg(); ok {
+		return p
+	}
 	return "ffmpeg"
 }
 
@@ -97,7 +101,7 @@ func (r FFmpegRunner) ffprobe() string {
 			return cand
 		}
 	}
-	if p, err := exec.LookPath("ffprobe"); err == nil {
+	if p, ok := ffmpegbin.ResolveFFprobe(); ok {
 		return p
 	}
 	return ""

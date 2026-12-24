@@ -19,7 +19,8 @@
 | `backup` | 定向备份、恢复副本及中继用户操作 · `ExportMetadataBundle` |
 | `resolver` | 按设备能力对已授权播放来源排序 · `ResolveCandidatesWithCaps` |
 | `streaming` | 为范围读取和实时转码签发限权票据 · `NewManager` |
-| `optimizer` | 探测编码器、校验输出并恢复原片 · `ProbeEncoders` |
+| `ffmpegbin` | 解析、校验并安装桌面私有托管 FFmpeg/FFprobe 可执行文件 · `FindFFmpeg`、`Install`、`Remove` |
+| `optimizer` | 探测编码器、校验输出并恢复原片 · `ProbeEncoders`、`ProbeEncodersInDir` |
 | `fetchcore` | 注册适配器，管理限流、验证暂停和字段合并 · `InstallCatalog` |
 | `platform` | 管理系统凭据、自启动和实例锁 · `NewSecretStore` |
 | `privacy` | 执行应用锁并保护通知详情 · `LockState.VerifyPIN` |
@@ -27,6 +28,6 @@
 | `androidhost` | 连接 Android 播放、窗口亮度、密钥存储、折叠姿态和相机接口 · `NewExoPlayerView`、`ExoPlayerView.SetVolume`、`Host.SystemBrightness`、`Host.SetWindowBrightness` |
 | `download` | 安装与运行专用引擎，核对任务和暂存归属，将完成的文件入库 · `Install`、`Queue.Dispatch`、`Queue.Run`、`Queue.openStage`、`Center.Snapshot` |
 | `download/transferhost` | 监听 Wi-Fi、管理前台服务并复制到授权文件夹 · `Host.Watch`、`Host.Foreground`、`Host.Archive` |
-| `core` | 协调节点、任务、授权的对端服务、同步实时进度、媒体库浏览和本地播放 · `Open`、`Node.QueryLibrary`、`Node.LibraryFacets`、`Node.RetrySyncLibraryRequest`、`Node.CancelSyncLibraryRequest`、`Node.SyncProgress`、`Node.SubscribeSyncProgress`、`Node.CancelPeerLibrarySync` |
+| `core` | 协调节点、任务、授权的对端服务、同步实时进度、FFmpeg 运行时、诊断导出、媒体库浏览和本地播放 · `Open`、`Node.QueryLibrary`、`Node.LibraryFacets`、`Node.RetrySyncLibraryRequest`、`Node.CancelSyncLibraryRequest`、`Node.SyncProgress`、`Node.SubscribeSyncProgress`、`Node.CancelPeerLibrarySync`、`Node.SetFFmpegPath`、`Node.InstallManagedFFmpeg`、`Node.RemoveManagedFFmpeg`、`Node.ExportDiagnosticsBundle` |
 | `server` | 保护本机 HTTP API 及宿主扩展路由 · `NewWithToken` |
 | `mediagui` | 绘制下载、设置、任务进度与日志，生成权限和告警视图 · `DownloadPanel.Transfers`、`DownloadDraft`、`DownloadPanel.Preferences`、`DownloadPanel.View`、`GroupTasks` |

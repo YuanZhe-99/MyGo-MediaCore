@@ -9,10 +9,15 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/backup"
 	"github.com/YuanZhe-99/MyGo-MediaCore/config"
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/optimizer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
+
+// ErrFFmpegInstallInProgress reports that a managed FFmpeg download/install is
+// already running on this node.
+var ErrFFmpegInstallInProgress = errors.New("core: managed FFmpeg installation already in progress")
 
 // RemoteWorkerCap pairs an online peer node with its probed AV1 capabilities.
 type RemoteWorkerCap struct {
@@ -21,12 +26,14 @@ type RemoteWorkerCap struct {
 }
 
 // DeviceAV1Settings carries partial updates to device-local AV1 optimizer
-// hardware and scheduling settings persisted in node.json (never synced).
+// hardware, scheduling, and custom FFmpeg executable settings persisted in
+// node.json (never synced).
 type DeviceAV1Settings struct {
-	MaxThreads   *int  `json:"maxThreads,omitempty"`
-	OnlyOnAC     *bool `json:"onlyOnAc,omitempty"`
-	OnlyWhenIdle *bool `json:"onlyWhenIdle,omitempty"`
-	MinFreeGB    *int  `json:"minFreeGb,omitempty"`
+	MaxThreads   *int    `json:"maxThreads,omitempty"`
+	OnlyOnAC     *bool   `json:"onlyOnAc,omitempty"`
+	OnlyWhenIdle *bool   `json:"onlyWhenIdle,omitempty"`
+	MinFreeGB    *int    `json:"minFreeGb,omitempty"`
+	FFmpegPath   *string `json:"ffmpegPath,omitempty"`
 }
 
 func isHardwareAV1Encoder(enc string) bool {
@@ -54,7 +61,8 @@ func (n *Node) ProbeAV1Encoders(ctx context.Context) optimizer.ProbeReport {
 // ProbeAV1EncodersForce re-runs synthetic AV1 encoder probing regardless of
 // cached state and updates the node's cached report when ctx is not cancelled.
 func (n *Node) ProbeAV1EncodersForce(ctx context.Context) optimizer.ProbeReport {
-	rep := optimizer.ProbeEncoders(ctx, "")
+	cfg := n.Config()
+	rep := optimizer.ProbeEncodersInDir(ctx, cfg.FFmpegPath, n.dir)
 	if ctx == nil || ctx.Err() == nil {
 		n.probeMu.Lock()
 		n.probeReport = rep
@@ -62,6 +70,13 @@ func (n *Node) ProbeAV1EncodersForce(ctx context.Context) optimizer.ProbeReport 
 		n.probeMu.Unlock()
 	}
 	return rep
+}
+
+func (n *Node) invalidateProbeCache() {
+	n.probeMu.Lock()
+	n.probeCached = false
+	n.probeReport = optimizer.ProbeReport{}
+	n.probeMu.Unlock()
 }
 
 func (n *Node) preferredAV1Encoder() string {
@@ -82,10 +97,24 @@ func (n *Node) preferredAV1Encoder() string {
 }
 
 // UpdateDeviceAV1Settings updates device-local AV1 optimizer knobs in node.json
-// (thread cap, AC-only, idle-only, and minimum free disk space).
+// (thread cap, AC-only, idle-only, minimum free disk space, and optional custom
+// FFmpeg path).
 // Inputs: in, partial DeviceAV1Settings where non-nil fields are applied.
 // Returns: the saved normalized NodeConfig or an error.
 func (n *Node) UpdateDeviceAV1Settings(in DeviceAV1Settings) (config.NodeConfig, error) {
+	var resolvedFFmpeg string
+	ffmpegChanged := false
+	if in.FFmpegPath != nil {
+		trimmed := strings.TrimSpace(*in.FFmpegPath)
+		if trimmed != "" {
+			v, err := ffmpegbin.ValidateBinary(trimmed, "ffmpeg")
+			if err != nil {
+				return config.NodeConfig{}, err
+			}
+			resolvedFFmpeg = v
+		}
+		ffmpegChanged = true
+	}
 	n.mu.Lock()
 	cfg := n.cfg
 	if in.MaxThreads != nil {
@@ -108,6 +137,9 @@ func (n *Node) UpdateDeviceAV1Settings(in DeviceAV1Settings) (config.NodeConfig,
 		}
 		cfg.AV1MinFreeGB = g
 	}
+	if ffmpegChanged {
+		cfg.FFmpegPath = resolvedFFmpeg
+	}
 	cfg.AV1DeviceMigrated = true
 	if err := config.Save(n.dir, cfg); err != nil {
 		n.mu.Unlock()
@@ -115,8 +147,128 @@ func (n *Node) UpdateDeviceAV1Settings(in DeviceAV1Settings) (config.NodeConfig,
 	}
 	n.cfg = cfg
 	n.mu.Unlock()
+	if ffmpegChanged {
+		ffmpegbin.Configure(cfg.FFmpegPath, n.dir)
+		n.invalidateProbeCache()
+	}
 	n.notify()
 	return cfg, nil
+}
+
+// SetFFmpegPath updates the device-local custom FFmpeg executable path in
+// node.json (empty string clears the override back to auto-detection) and
+// forces an immediate AV1 encoder re-probe.
+// Inputs: ctx for probing, and path (absolute file or bin folder, or "").
+// Returns: updated NodeConfig, fresh ProbeReport, or a validation/storage error.
+func (n *Node) SetFFmpegPath(ctx context.Context, path string) (config.NodeConfig, optimizer.ProbeReport, error) {
+	p := path
+	cfg, err := n.UpdateDeviceAV1Settings(DeviceAV1Settings{FFmpegPath: &p})
+	if err != nil {
+		return config.NodeConfig{}, optimizer.ProbeReport{}, err
+	}
+	rep := n.ProbeAV1EncodersForce(ctx)
+	return cfg, rep, nil
+}
+
+// InstallManagedFFmpeg downloads and verifies the pinned desktop FFmpeg and
+// FFprobe binaries into <dataDir>/bin, tracks progress in Task Center, clears
+// any broken custom FFmpeg override, and runs a fresh encoder probe.
+// Inputs: ctx for cancellation, optional onProgress callback for UI updates.
+// Returns: fresh ProbeReport after installation, or an error.
+func (n *Node) InstallManagedFFmpeg(ctx context.Context, onProgress func(ffmpegbin.InstallProgress)) (optimizer.ProbeReport, error) {
+	if !ffmpegbin.SupportedPlatform() {
+		return optimizer.ProbeReport{}, ffmpegbin.ErrUnsupportedPlatform
+	}
+	n.ffmpegOpMu.Lock()
+	if n.ffmpegInstalling {
+		n.ffmpegOpMu.Unlock()
+		return optimizer.ProbeReport{}, ErrFFmpegInstallInProgress
+	}
+	n.ffmpegInstalling = true
+	n.ffmpegOpMu.Unlock()
+	defer func() {
+		n.ffmpegOpMu.Lock()
+		n.ffmpegInstalling = false
+		n.ffmpegOpMu.Unlock()
+	}()
+
+	task, _ := n.store.CreateTask(ctx, storage.TaskRecord{
+		Kind:   "ffmpeg",
+		Title:  "Install FFmpeg " + ffmpegbin.DesktopVersion,
+		Detail: "Downloading verified FFmpeg runtime",
+		Status: "running",
+	})
+	n.notify()
+	taskCtx, cleanup := n.registerTaskForLibrary(ctx, task.TaskID, "")
+	defer cleanup()
+
+	lastTaskPct := -1
+	_, err := ffmpegbin.Install(taskCtx, n.dir, func(p ffmpegbin.InstallProgress) {
+		if onProgress != nil {
+			onProgress(p)
+		}
+		if task.TaskID != "" && (p.Percent != lastTaskPct || p.Phase != "downloading") {
+			lastTaskPct = p.Percent
+			detail := p.Phase
+			if p.Phase == "downloading" && p.TotalBytes > 0 {
+				detail = fmt.Sprintf("Downloading %.1f / %.1f MB", float64(p.DownloadedBytes)/(1<<20), float64(p.TotalBytes)/(1<<20))
+			}
+			_ = n.store.UpdateTask(context.Background(), task.TaskID, "running", detail, p.Percent, "")
+		}
+	})
+	if err != nil {
+		status := "failed"
+		detail := storage.RedactLog(err.Error())
+		if errors.Is(err, context.Canceled) || errors.Is(taskCtx.Err(), context.Canceled) {
+			status = "cancelled"
+			detail = "Cancelled by user"
+		}
+		if task.TaskID != "" {
+			_ = n.store.UpdateTask(context.Background(), task.TaskID, status, detail, 0, detail)
+		}
+		n.notify()
+		return optimizer.ProbeReport{}, err
+	}
+
+	// If the user previously had an invalid custom path set, clear it so the
+	// freshly installed managed FFmpeg becomes active immediately.
+	if curCustom := strings.TrimSpace(n.Config().FFmpegPath); curCustom != "" {
+		if _, verr := ffmpegbin.ValidateBinary(curCustom, "ffmpeg"); verr != nil {
+			empty := ""
+			_, _ = n.UpdateDeviceAV1Settings(DeviceAV1Settings{FFmpegPath: &empty})
+		}
+	}
+	ffmpegbin.Configure(n.Config().FFmpegPath, n.dir)
+	n.invalidateProbeCache()
+	rep := n.ProbeAV1EncodersForce(ctx)
+	if task.TaskID != "" {
+		detail := "FFmpeg " + ffmpegbin.DesktopVersion + " ready"
+		if rep.Preferred != "" {
+			detail += " · " + rep.Preferred
+		}
+		_ = n.store.UpdateTask(context.Background(), task.TaskID, "completed", detail, 100, "")
+	}
+	n.notify()
+	return rep, nil
+}
+
+// RemoveManagedFFmpeg deletes only the private FFmpeg/FFprobe binaries under
+// <dataDir>/bin (never modifying system installations) and re-probes encoders.
+func (n *Node) RemoveManagedFFmpeg(ctx context.Context) (optimizer.ProbeReport, error) {
+	n.ffmpegOpMu.Lock()
+	if n.ffmpegInstalling {
+		n.ffmpegOpMu.Unlock()
+		return optimizer.ProbeReport{}, ErrFFmpegInstallInProgress
+	}
+	n.ffmpegOpMu.Unlock()
+	if err := ffmpegbin.Remove(n.dir); err != nil {
+		return optimizer.ProbeReport{}, err
+	}
+	ffmpegbin.Configure(n.Config().FFmpegPath, n.dir)
+	n.invalidateProbeCache()
+	rep := n.ProbeAV1EncodersForce(ctx)
+	n.notify()
+	return rep, nil
 }
 
 // backfillAV1DeviceConfig performs a one-time migration of legacy per-library

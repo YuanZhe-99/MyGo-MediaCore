@@ -1,5 +1,9 @@
 # 版本历史
 
+## v0.1.6
+
+新增 `ffmpegbin` 包，统一桌面端 FFmpeg 与 FFprobe 的解析与发现逻辑（按优先级检查自定义路径、私有托管 `<dataDir>/bin`、随包目录、`PATH`、最新 Windows 注册表 HKCU/HKLM `Path` 及 WinGet/Scoop/Chocolatey 目录、以及 macOS/Linux Homebrew 与常见包管理器目录），并支持经 SHA-256 校验与 PE/ELF/Mach-O 格式验证的一键私有托管安装/移除固定 GPL-3.0 FFmpeg 9.1 归档（Windows/Linux 来自 `BtbN/FFmpeg-Builds`，macOS 来自 Martin Riedl），同时在 `probe`、`peer`、`streaming` 与 `optimizer` 中统一隐藏 Windows 控制台子进程窗口。扩展 `NodeConfig.FFmpegPath`、`ProbeReport`（新增 `FFprobeFound`、`FFmpegSource`、`FFmpegVersion`、`ManagedInstalled`、`CustomPath` 及用于节点与诊断脱敏的 `Redacted()`）、`Node.SetFFmpegPath`、`Node.InstallManagedFFmpeg`、`Node.RemoveManagedFFmpeg` 与本地 API 路由（`POST /api/v1/optimizer/ffmpeg/install`、`DELETE /api/v1/optimizer/ffmpeg` 以及 `/api/v1/optimizer/device-settings` 中的 `ffmpegPath`）。扩充 `Node.ExportDiagnosticsBundle`（`GET /api/v1/diagnostics`），导出严格路径脱敏的 FFmpeg/FFprobe 状态、AV1 编码器探测结果与逐项失败原因、近期任务及优化任务摘要。无需数据库架构迁移。已核对 Go `1.27.5`、MyGo `v1.0.0-beta.15` 与 `MyGo-UI v0.1.1`，版本未变。
+
 ## v0.1.5
 
 在 `media.db` 第 20 步迁移中简化已配对设备权限：设备配对后自动为所有常规本地媒体库（排除内部 `<dataDir>/cache/offline` 离线缓存）启用串流（`stream`）、远端下载、个人资料同步（`can_sync_userdata`）与桌面 AV1 协作，移除媒体库 `off` 模式，同时保留双向文件 `sync` 的显式同意流程与移除设备即撤销权限的语义。修复同步发起失败后卡住的问题，新增 `RetrySyncRequest`、`CancelSyncRequest`、`POST /peer/v1/sync/requests/{requestID}/cancel` 与对应本地 API（`POST /api/v1/sync/requests/{requestID}/retry` 和 `/cancel`）、对端重连及同步周期自动重试，以及 `peer.SyncClient` 多地址故障切换。修复 Windows 平台 NVIDIA（`av1_nvenc`）与 AMD（`av1_amf`）AV1 编码器探测与编码参数（改为 `256x256` 合成输入、并发探测、硬件原生 `nv12` 8-bit 回退、显式 `-rc vbr`/`-rc cqp -qp_i -qp_p` 码率控制、双位深脱敏错误原因、`20s` 节点探测超时及隐藏 Windows 控制台子进程）。新增本地更新快照自动清理，最多保留 7 份 `upgrade-backup-*` 快照（`updater.DefaultMaxBackups`、`PruneBackupsKeeping`，由 `PrepareSafeUpgrade` 与 `core.Open` 自动执行）。已升级 MyGo 至 `v1.0.0-beta.15`；已核对 Go `1.27.5` 与 `MyGo-UI v0.1.1`，版本未变。

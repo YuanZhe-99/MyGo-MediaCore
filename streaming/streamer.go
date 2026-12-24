@@ -10,11 +10,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
@@ -68,11 +68,11 @@ func NewManager(localID peer.Identity) *Manager {
 	}
 }
 
-// CanLiveTranscode reports whether ffmpeg is available on PATH for live
-// remuxing (direct_stream) or on-demand playback transcoding.
+// CanLiveTranscode reports whether ffmpeg is available (custom, managed,
+// bundled, PATH, or system install) for live remuxing or playback transcoding.
 func CanLiveTranscode() bool {
-	_, err := exec.LookPath("ffmpeg")
-	return err == nil
+	_, _, ok := ffmpegbin.ResolveFFmpeg()
+	return ok
 }
 
 // Issue registers a new 128-bit random loopback playback ticket valid for ttl

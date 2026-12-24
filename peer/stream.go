@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
 )
@@ -148,8 +149,8 @@ func (s *Server) handlePeerFileStream(resolveFileFn func(context.Context, identi
 // ServeLiveStream streams a previously authorized local file through the requested FFmpeg profile.
 // Side effects: starts a child process and waits for its exit on completion, disconnection or cancellation.
 func ServeLiveStream(ctx context.Context, w http.ResponseWriter, absPath, mode string, height, bitrate int) {
-	ffmpegPath, lookErr := exec.LookPath("ffmpeg")
-	if lookErr != nil {
+	ffmpegPath, _, ok := ffmpegbin.ResolveFFmpeg()
+	if !ok {
 		http.Error(w, "ffmpeg not installed on source node for live transcoding", http.StatusServiceUnavailable)
 		return
 	}
@@ -157,6 +158,7 @@ func ServeLiveStream(ctx context.Context, w http.ResponseWriter, absPath, mode s
 	child, stop := context.WithCancel(ctx)
 	defer stop()
 	cmd := exec.CommandContext(child, ffmpegPath, args...)
+	ffmpegbin.HideWindow(cmd)
 	stdout, pipeErr := cmd.StdoutPipe()
 	if pipeErr != nil {
 		http.Error(w, "failed to open transcode pipe", http.StatusInternalServerError)

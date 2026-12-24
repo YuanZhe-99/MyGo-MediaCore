@@ -24,7 +24,7 @@ v17 迁移将扩展值默认为空 JSON 对象以及 `feature` / `0`。作品的
 
 `watcher.Poll` 要求连续观测到相同的变化后签名。回到基线时重置计数。遍历期间登记或忘记的文件以新操作为准。根目录不可读或缺失不能成为删除依据。受保护的库保持暂停直至手动恢复。整理与同步在本地复用经验证的文件，记录移动日志，跨卷提交失败时保留原件。电脑之间的新同步关系先写入持久化 `sync_requests` 记录。发起方只提供源媒体库，接收方必须明确选择本机目标媒体库，双方节点之后才会获得 `sync` 权限。发出的请求投递失败后会记录 `last_error` 并保持可重试状态，支持通过 `RetrySyncRequest`、`CancelSyncRequest`、对端上线/同步周期自动补发以及 `peer.SyncClient` 多地址故障切换恢复。拉取传输通过暂存 `.part` 与 `.meta` 在中断后断点续传（在发送端首块回填 SHA-256 时保留已下载分片，并在首次同步拉取文件前持久化 `InitialDedupDone`），节流推送接收与发送双向 `TransferProgress` 实时进度并同步任务中心记录，同时提供 `GET /api/v1/sync/progress` 与 `POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`。
 
-`Store.ApplyPeerUserdataOps` 依次按重看轮次、修订号和设备排序续播位置。历史记录带独立事件 ID，迟到的会话不会回退进度，重复操作不增加日志。`peer.ServeLiveStream` 统一管理本地和远程请求的 FFmpeg 子进程，断流时取消进程、关闭管道并等待回收。永久转码并发探测候选 AV1 编码器，采用 `256x256` 合成输入、硬件原生 `nv12` 8-bit 回退和显式码率控制参数（`av1_nvenc` VBR CQ、`av1_amf` CQP），并另行执行质量、完整性及恢复检查。
+`Store.ApplyPeerUserdataOps` 依次按重看轮次、修订号和设备排序续播位置。历史记录带独立事件 ID，迟到的会话不会回退进度，重复操作不增加日志。`ffmpegbin` 按优先级解析自定义路径、私有托管（`<dataDir>/bin`，按用户请求下载经 SHA-256 校验的 FFmpeg 9.1 归档）、随包目录、`PATH` 及系统包管理器目录中的 FFmpeg/FFprobe（读取最新 Windows 注册表 `Path` 与 macOS Homebrew 前缀），并在 Windows 上隐藏子进程控制台窗口。`peer.ServeLiveStream` 统一管理本地和远程请求的 FFmpeg 子进程，断流时取消进程、关闭管道并等待回收。永久转码并发探测候选 AV1 编码器，采用 `256x256` 合成输入、硬件原生 `nv12` 8-bit 回退和显式码率控制参数（`av1_nvenc` VBR CQ、`av1_amf` CQP），并另行执行质量、完整性及恢复检查。`Node.ExportDiagnosticsBundle` 除数据库与节点计数外，还导出严格路径脱敏的 FFmpeg/FFprobe 状态、AV1 编码器探测结果与失败原因、近期任务及优化任务摘要。
 
 `mediagui` 对任务快照分组、绘制进度和脱敏日志，并计算同步告警与权限。宿主提供本地化文案、颜色、操作和各窗口独立的滚动状态。`androidhost` 提供播放、折叠姿态、扫码和安全存储绑定。应用权限、密钥别名及文件名由宿主保管。
 

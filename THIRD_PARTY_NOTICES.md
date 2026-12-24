@@ -10,6 +10,8 @@ The reusable media implementation by YuanZhe-99 remains under AGPL-3.0-only. And
 
 Desktop installation downloads a separate [Motrix aria2 build](https://github.com/motrixapp/aria2/releases/tag/v1.37.0-motrix.28) at the user's request. An optional refresh reads [ngosang/trackerslist](https://github.com/ngosang/trackerslist) over HTTPS. No tracker list archive is bundled.
 
+Optional desktop FFmpeg installation (`ffmpegbin.Install`) downloads separate checksum-verified GPL-3.0 FFmpeg 9.1 executables at the user's explicit request from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (Windows/Linux) and [Martin Riedl FFmpeg Builds](https://ffmpeg.martin-riedl.de/) (macOS) into the user's private `<dataDir>/bin`. No FFmpeg binary is bundled or redistributed in desktop releases. Archive decompression for `.tar.xz` uses `github.com/ulikunitz/xz` (BSD-3-Clause).
+
 ## MyGo
 
 MIT License

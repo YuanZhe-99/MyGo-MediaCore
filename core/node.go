@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"mime"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -21,6 +20,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/config"
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	fetch "github.com/YuanZhe-99/MyGo-MediaCore/fetchcore"
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/nfo"
 	"github.com/YuanZhe-99/MyGo-MediaCore/optimizer"
@@ -89,6 +89,8 @@ type Node struct {
 	probeMu            sync.Mutex
 	probeCached        bool
 	probeReport        optimizer.ProbeReport
+	ffmpegOpMu         sync.Mutex
+	ffmpegInstalling   bool
 	optAutoMu          sync.Mutex
 	optAutoRunning     map[identity.LibraryID]bool
 	fetchAutoMu        sync.Mutex
@@ -295,6 +297,7 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 	}
 	n.backfillAV1DeviceConfig(ctx)
 	cfg = n.Config()
+	ffmpegbin.Configure(cfg.FFmpegPath, dir)
 	n.watcher = watcher.New(st, 15*time.Second, 2, func(wctx context.Context, libID identity.LibraryID) {
 		if _, err := n.ScanLibrary(wctx, libID); err != nil {
 			return
@@ -336,8 +339,8 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 	n.peerSrv.SetDeviceKind(peer.DefaultDeviceKind())
 	n.peerSrv.SetPreferredAV1EncoderFunc(n.preferredAV1Encoder)
 	n.peerSrv.SetCanTranscodeFunc(func() bool {
-		_, err := exec.LookPath("ffmpeg")
-		return err == nil
+		_, _, ok := ffmpegbin.FindFFmpeg(n.Config().FFmpegPath, n.dir)
+		return ok
 	})
 	n.Downloads = n.newDownloads()
 	n.peerSrv.RegisterCatalogRoutes(n.CoverAssetPath)

@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"os"
 	"os/exec"
@@ -36,17 +37,39 @@ type EncoderCapability struct {
 // ProbeReport summarizes all probed AV1 encoders and quality evaluation filters
 // available on the current machine.
 type ProbeReport struct {
-	FFmpegPath      string              `json:"ffmpegPath,omitempty"`
-	FFmpegFound     bool                `json:"ffmpegFound"`
-	Platform        string              `json:"platform"`
-	HasLibVMAF      bool                `json:"hasLibVmaf"`
-	HasSSIM         bool                `json:"hasSsim"`
-	HasAV1HWDecode  bool                `json:"hasAv1HwDecode"`
-	HasH264HWEncode bool                `json:"hasH264HwEncode"`
-	HasHEVCHWEncode bool                `json:"hasHevcHwEncode"`
-	Preferred       string              `json:"preferred,omitempty"`
-	Encoders        []EncoderCapability `json:"encoders"`
-	ProbedAtUnix    int64               `json:"probedAtUnix"`
+	FFmpegPath       string              `json:"ffmpegPath,omitempty"`
+	FFmpegFound      bool                `json:"ffmpegFound"`
+	FFprobeFound     bool                `json:"ffprobeFound"`
+	FFmpegSource     string              `json:"ffmpegSource,omitempty"`
+	FFmpegVersion    string              `json:"ffmpegVersion,omitempty"`
+	ManagedInstalled bool                `json:"managedInstalled"`
+	CustomPath       string              `json:"customPath,omitempty"`
+	Platform         string              `json:"platform"`
+	HasLibVMAF       bool                `json:"hasLibVmaf"`
+	HasSSIM          bool                `json:"hasSsim"`
+	HasAV1HWDecode   bool                `json:"hasAv1HwDecode"`
+	HasH264HWEncode  bool                `json:"hasH264HwEncode"`
+	HasHEVCHWEncode  bool                `json:"hasHevcHwEncode"`
+	Preferred        string              `json:"preferred,omitempty"`
+	Encoders         []EncoderCapability `json:"encoders"`
+	ProbedAtUnix     int64               `json:"probedAtUnix"`
+}
+
+// Redacted returns a copy of r with local filesystem paths removed and failure
+// reasons scrubbed so it is safe to share with peers or include in diagnostics.
+func (r ProbeReport) Redacted() ProbeReport {
+	out := r
+	out.FFmpegPath = ""
+	out.CustomPath = ""
+	out.FFmpegVersion = storage.RedactLog(r.FFmpegVersion)
+	if len(r.Encoders) > 0 {
+		out.Encoders = make([]EncoderCapability, len(r.Encoders))
+		for i, e := range r.Encoders {
+			e.Reason = storage.RedactLog(e.Reason)
+			out.Encoders[i] = e
+		}
+	}
+	return out
 }
 
 // EncoderBitDepth10 reports whether the probed encoder matching name is
@@ -85,28 +108,70 @@ var candidateEncoders = []encoderSpec{
 
 // ProbeEncoders verifies FFmpeg availability, real synthetic AV1 encoding for
 // each candidate encoder, and VMAF/SSIM filter execution.
-// Inputs: ffmpegBin may be empty to auto-resolve "ffmpeg" from PATH.
+// Inputs: ffmpegBin may be empty to auto-resolve via ffmpegbin (custom path,
+// managed install, bundled dir, PATH, and standard OS install locations).
 // Returns: ProbeReport with honest per-encoder Available flags and reasons.
 func ProbeEncoders(ctx context.Context, ffmpegBin string) ProbeReport {
-	rep := ProbeReport{
-		Platform:     runtime.GOOS + "/" + runtime.GOARCH,
-		ProbedAtUnix: time.Now().UTC().Unix(),
-	}
-	if ffmpegBin == "" {
-		ffmpegBin = "ffmpeg"
-	}
-	resolved, err := exec.LookPath(ffmpegBin)
-	if err != nil {
-		for _, c := range candidateEncoders {
-			rep.Encoders = append(rep.Encoders, EncoderCapability{
-				Name: c.name, DisplayName: c.display, Hardware: c.hw,
-				Available: false, Reason: "ffmpeg not found on PATH",
-			})
+	if strings.TrimSpace(ffmpegBin) != "" {
+		resolved, err := exec.LookPath(ffmpegBin)
+		if err != nil {
+			if v, verr := ffmpegbin.ValidateBinary(ffmpegBin, "ffmpeg"); verr == nil {
+				resolved = v
+				err = nil
+			}
 		}
-		return rep
+		if err != nil {
+			return missingFFmpegReport("", false)
+		}
+		return probeWithResolvedFFmpeg(ctx, resolved, ffmpegbin.SourceCustom, "", false, "")
 	}
-	rep.FFmpegPath = resolved
-	rep.FFmpegFound = true
+	return ProbeEncodersInDir(ctx, ffmpegbin.CustomPath(), ffmpegbin.StateDir())
+}
+
+// ProbeEncodersInDir resolves FFmpeg using explicit customPath and node state
+// directory dir, then probes every candidate AV1 encoder and quality filter.
+func ProbeEncodersInDir(ctx context.Context, customPath, stateDir string) ProbeReport {
+	managed := ffmpegbin.HasManaged(stateDir)
+	resolved, source, ok := ffmpegbin.FindFFmpeg(customPath, stateDir)
+	if !ok {
+		return missingFFmpegReport(strings.TrimSpace(customPath), managed)
+	}
+	return probeWithResolvedFFmpeg(ctx, resolved, source, strings.TrimSpace(customPath), managed, stateDir)
+}
+
+func missingFFmpegReport(customPath string, managed bool) ProbeReport {
+	rep := ProbeReport{
+		Platform:         runtime.GOOS + "/" + runtime.GOARCH,
+		CustomPath:       customPath,
+		ManagedInstalled: managed,
+		ProbedAtUnix:     time.Now().UTC().Unix(),
+	}
+	for _, c := range candidateEncoders {
+		rep.Encoders = append(rep.Encoders, EncoderCapability{
+			Name: c.name, DisplayName: c.display, Hardware: c.hw,
+			Available: false, Reason: "ffmpeg not found",
+		})
+	}
+	return rep
+}
+
+func probeWithResolvedFFmpeg(ctx context.Context, resolved, source, customPath string, managed bool, stateDir string) ProbeReport {
+	rep := ProbeReport{
+		FFmpegPath:       resolved,
+		FFmpegFound:      true,
+		FFmpegSource:     source,
+		ManagedInstalled: managed,
+		CustomPath:       customPath,
+		Platform:         runtime.GOOS + "/" + runtime.GOARCH,
+		ProbedAtUnix:     time.Now().UTC().Unix(),
+	}
+	sibProbe := filepath.Join(filepath.Dir(resolved), ffmpegbin.ExecutableName("ffprobe"))
+	if _, err := os.Stat(sibProbe); err == nil {
+		rep.FFprobeFound = true
+	} else if _, ok := ffmpegbin.FindFFprobe(customPath, stateDir); ok {
+		rep.FFprobeFound = true
+	}
+	rep.FFmpegVersion = storage.RedactLog(ffmpegbin.Version(ctx, resolved))
 
 	// Pre-query compiled encoders solely to skip missing codecs quickly;
 	// every compiled candidate still undergoes a real synthetic encode.

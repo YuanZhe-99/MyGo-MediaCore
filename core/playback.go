@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
@@ -58,7 +59,7 @@ func (n *Node) ResolvePlaybackSources(ctx context.Context, mediaID identity.Medi
 func (n *Node) ResolvePlaybackSourcesWithCaps(ctx context.Context, mediaID identity.MediaID, editionID identity.EditionID, policy string, caps resolver.ClientCaps) ([]resolver.Candidate, error) {
 	var raw []resolver.Candidate
 	cfg := n.Config()
-	localCanTranscode := streaming.CanLiveTranscode()
+	_, _, localCanTranscode := ffmpegbin.FindFFmpeg(cfg.FFmpegPath, n.dir)
 
 	var targetEd identity.Edition
 	var hasTargetEd bool
@@ -237,7 +238,8 @@ func (n *Node) ResolveFailoverWithCaps(ctx context.Context, mediaID identity.Med
 	if err != nil {
 		return resolver.FailoverDecision{}, err
 	}
-	return resolver.ResolveFailoverWithCaps(cands, failedNodeID, activeEdition, policy, streaming.CanLiveTranscode(), caps), nil
+	_, _, localCanTranscode := ffmpegbin.FindFFmpeg(n.Config().FFmpegPath, n.dir)
+	return resolver.ResolveFailoverWithCaps(cands, failedNodeID, activeEdition, policy, localCanTranscode, caps), nil
 }
 
 // OpenPlaybackSession prepares either a direct local file path or a short-lived

@@ -52,6 +52,7 @@ type NodeConfig struct {
 	AV1OnlyWhenIdle        bool            `json:"av1OnlyWhenIdle,omitempty"`
 	AV1MinFreeGB           int             `json:"av1MinFreeGb,omitempty"`
 	AV1DeviceMigrated      bool            `json:"av1DeviceMigrated,omitempty"`
+	FFmpegPath             string          `json:"ffmpegPath,omitempty"`
 	SyncDeleteRecoveryDays *int            `json:"syncDeleteRecoveryDays,omitempty"`
 	SyncPauseWhilePlaying  *bool           `json:"syncPauseWhilePlaying,omitempty"`
 	SyncRateLimitBps       int64           `json:"syncRateLimitBps,omitempty"`

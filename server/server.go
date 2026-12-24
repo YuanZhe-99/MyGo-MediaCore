@@ -199,6 +199,8 @@ func NewWithToken(node *core.Node, overrideToken string, routes ...func(*http.Se
 	mux.HandleFunc("DELETE /api/v1/optimizer/recoveries/{recoveryID}", s.handleOptimizerDeleteRecovery)
 	mux.HandleFunc("GET /api/v1/optimizer/device-settings", s.handleOptimizerDeviceSettings)
 	mux.HandleFunc("PUT /api/v1/optimizer/device-settings", s.handleOptimizerDeviceSettings)
+	mux.HandleFunc("POST /api/v1/optimizer/ffmpeg/install", s.handleOptimizerFFmpegInstall)
+	mux.HandleFunc("DELETE /api/v1/optimizer/ffmpeg", s.handleOptimizerFFmpegRemove)
 	mux.HandleFunc("POST /api/v1/optimizer/purge-expired", s.handleOptimizerPurgeExpired)
 	s.registerSyncRoutes(mux)
 	mux.HandleFunc("GET /api/v1/diagnostics", s.handleDiagnostics)

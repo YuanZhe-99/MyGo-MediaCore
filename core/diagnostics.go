@@ -11,27 +11,75 @@ import (
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	"github.com/YuanZhe-99/MyGo-MediaCore/optimizer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/safefs"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"github.com/YuanZhe-99/MyGo-MediaCore/updater"
 )
 
+// DiagnosticsFFmpeg captures strictly path-redacted FFmpeg runtime discovery
+// and AV1 encoder capability probe details for support diagnostics.
+type DiagnosticsFFmpeg struct {
+	Found            bool                          `json:"found"`
+	FFprobeFound     bool                          `json:"ffprobeFound"`
+	Source           string                        `json:"source,omitempty"`
+	CustomPathSet    bool                          `json:"customPathSet"`
+	ManagedInstalled bool                          `json:"managedInstalled"`
+	Version          string                        `json:"version,omitempty"`
+	HasLibVMAF       bool                          `json:"hasLibVmaf"`
+	HasSSIM          bool                          `json:"hasSsim"`
+	HasAV1HWDecode   bool                          `json:"hasAv1HwDecode,omitempty"`
+	HasH264HWEncode  bool                          `json:"hasH264HwEncode,omitempty"`
+	HasHEVCHWEncode  bool                          `json:"hasHevcHwEncode,omitempty"`
+	PreferredEncoder string                        `json:"preferredEncoder,omitempty"`
+	ProbedAtUnix     int64                         `json:"probedAtUnix,omitempty"`
+	Encoders         []optimizer.EncoderCapability `json:"encoders"`
+}
+
+// DiagnosticsTask summarizes one recent task record with redacted status/detail
+// and no private titles or filesystem paths.
+type DiagnosticsTask struct {
+	Kind        string    `json:"kind"`
+	Status      string    `json:"status"`
+	ProgressPct int       `json:"progressPct"`
+	Detail      string    `json:"detail,omitempty"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
+
+// DiagnosticsOptimizerJob summarizes one recent AV1 optimization job without
+// exposing media IDs, titles, or local paths.
+type DiagnosticsOptimizerJob struct {
+	Stage            string    `json:"stage"`
+	Encoder          string    `json:"encoder,omitempty"`
+	QualityMetric    string    `json:"qualityMetric,omitempty"`
+	QualityScore     float64   `json:"qualityScore,omitempty"`
+	EstSavingsPct    float64   `json:"estSavingsPct,omitempty"`
+	ActualSavingsPct float64   `json:"actualSavingsPct,omitempty"`
+	Detail           string    `json:"detail,omitempty"`
+	UpdatedAt        time.Time `json:"updatedAt"`
+}
+
 // DiagnosticsBundle is a strictly redacted technical health report safe to
 // inspect or export. It never contains tokens, private disk paths, or media titles.
 type DiagnosticsBundle struct {
-	GeneratedAt     time.Time        `json:"generatedAt"`
-	ProductVersion  string           `json:"productVersion"`
-	ProtocolVersion int              `json:"protocolVersion"`
-	Platform        string           `json:"platform"`
-	Telemetry       string           `json:"telemetry"`
-	DatabaseBytes   map[string]int64 `json:"databaseBytes"`
-	LibraryCount    int              `json:"libraryCount"`
-	GlobalWorks     int              `json:"globalWorks"`
-	PairedPeers     int              `json:"pairedPeers"`
-	RedactedLogs    []string         `json:"redactedLogs"`
+	GeneratedAt         time.Time                 `json:"generatedAt"`
+	ProductVersion      string                    `json:"productVersion"`
+	ProtocolVersion     int                       `json:"protocolVersion"`
+	Platform            string                    `json:"platform"`
+	Telemetry           string                    `json:"telemetry"`
+	DatabaseBytes       map[string]int64          `json:"databaseBytes"`
+	LibraryCount        int                       `json:"libraryCount"`
+	GlobalWorks         int                       `json:"globalWorks"`
+	PairedPeers         int                       `json:"pairedPeers"`
+	FFmpeg              DiagnosticsFFmpeg         `json:"ffmpeg"`
+	RecentTasks         []DiagnosticsTask         `json:"recentTasks,omitempty"`
+	RecentOptimizerJobs []DiagnosticsOptimizerJob `json:"recentOptimizerJobs,omitempty"`
+	RedactedLogs        []string                  `json:"redactedLogs"`
 }
 
-// ExportDiagnosticsBundle collects a redacted technical summary of the node.
+// ExportDiagnosticsBundle collects a redacted technical summary of the node,
+// including FFmpeg/FFprobe availability, probed AV1 encoder capabilities and
+// redacted per-encoder failure reasons, recent tasks, and recent optimizer jobs.
 func (n *Node) ExportDiagnosticsBundle(ctx context.Context) (DiagnosticsBundle, error) {
 	st, err := n.Status(ctx)
 	if err != nil {
@@ -43,24 +91,83 @@ func (n *Node) ExportDiagnosticsBundle(ctx context.Context) (DiagnosticsBundle, 
 			dbSizes[name] = info.Size()
 		}
 	}
+	pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	rep := n.ProbeAV1Encoders(pctx).Redacted()
+	cancel()
+
+	cfg := n.Config()
+	src := rep.FFmpegSource
+	if !rep.FFmpegFound {
+		src = "none"
+	}
+	ffDiag := DiagnosticsFFmpeg{
+		Found:            rep.FFmpegFound,
+		FFprobeFound:     rep.FFprobeFound,
+		Source:           src,
+		CustomPathSet:    cfg.FFmpegPath != "",
+		ManagedInstalled: rep.ManagedInstalled,
+		Version:          rep.FFmpegVersion,
+		HasLibVMAF:       rep.HasLibVMAF,
+		HasSSIM:          rep.HasSSIM,
+		HasAV1HWDecode:   rep.HasAV1HWDecode,
+		HasH264HWEncode:  rep.HasH264HWEncode,
+		HasHEVCHWEncode:  rep.HasHEVCHWEncode,
+		PreferredEncoder: rep.Preferred,
+		ProbedAtUnix:     rep.ProbedAtUnix,
+		Encoders:         rep.Encoders,
+	}
+
 	tasks, _ := n.store.ListTasks(ctx, 20)
 	logs := make([]string, 0, len(tasks))
+	recentTasks := make([]DiagnosticsTask, 0, len(tasks))
 	for _, t := range tasks {
+		recentTasks = append(recentTasks, DiagnosticsTask{
+			Kind:        t.Kind,
+			Status:      t.Status,
+			ProgressPct: t.ProgressPct,
+			Detail:      storage.RedactLog(t.Detail),
+			UpdatedAt:   t.UpdatedAt,
+		})
 		if t.RedactedLog != "" {
 			logs = append(logs, storage.RedactLog(t.RedactedLog))
 		}
 	}
+
+	optJobs, _ := n.store.ListOptimizerJobs(ctx, 20)
+	recentJobs := make([]DiagnosticsOptimizerJob, 0, len(optJobs))
+	for _, j := range optJobs {
+		metric := j.OutQualityMetric
+		score := j.OutQualityScore
+		if metric == "" {
+			metric = j.QualityMetric
+			score = j.QualityScore
+		}
+		recentJobs = append(recentJobs, DiagnosticsOptimizerJob{
+			Stage:            j.Stage,
+			Encoder:          j.Encoder,
+			QualityMetric:    metric,
+			QualityScore:     score,
+			EstSavingsPct:    j.EstSavingsPct,
+			ActualSavingsPct: j.ActualSavingsPct,
+			Detail:           storage.RedactLog(j.Detail),
+			UpdatedAt:        j.UpdatedAt,
+		})
+	}
+
 	return DiagnosticsBundle{
-		GeneratedAt:     n.clock().UTC(),
-		ProductVersion:  domain.Current().Version,
-		ProtocolVersion: ProtocolVersion,
-		Platform:        runtime.GOOS + "/" + runtime.GOARCH,
-		Telemetry:       "permanently_off",
-		DatabaseBytes:   dbSizes,
-		LibraryCount:    st.LibraryCount,
-		GlobalWorks:     st.GlobalWorks,
-		PairedPeers:     st.TotalPeers,
-		RedactedLogs:    logs,
+		GeneratedAt:         n.clock().UTC(),
+		ProductVersion:      domain.Current().Version,
+		ProtocolVersion:     ProtocolVersion,
+		Platform:            runtime.GOOS + "/" + runtime.GOARCH,
+		Telemetry:           "permanently_off",
+		DatabaseBytes:       dbSizes,
+		LibraryCount:        st.LibraryCount,
+		GlobalWorks:         st.GlobalWorks,
+		PairedPeers:         st.TotalPeers,
+		FFmpeg:              ffDiag,
+		RecentTasks:         recentTasks,
+		RecentOptimizerJobs: recentJobs,
+		RedactedLogs:        logs,
 	}, nil
 }
 

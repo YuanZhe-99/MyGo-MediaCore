@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 )
 
 const (
@@ -106,7 +108,7 @@ func Analyze(ctx context.Context, path string, computeHash bool) (Info, error) {
 
 	// Optional ffprobe enrichment when installed and fields are still missing.
 	if ctx.Err() == nil && (info.VideoCodec == "" || info.DurationMs == 0 || info.Width == 0) {
-		if ffprobePath, err := exec.LookPath("ffprobe"); err == nil {
+		if ffprobePath, ok := ffmpegbin.ResolveFFprobe(); ok {
 			enrichWithFFprobe(ctx, ffprobePath, path, &info)
 		}
 	}
@@ -379,6 +381,7 @@ func enrichWithFFprobe(ctx context.Context, ffprobePath, path string, info *Info
 		"-show_streams",
 		"-i", path,
 	)
+	ffmpegbin.HideWindow(cmd)
 	cmd.WaitDelay = ffprobeWaitDelay
 	out, err := cmd.Output()
 	if err != nil {

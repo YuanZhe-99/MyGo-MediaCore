@@ -1,5 +1,9 @@
 # 平台说明
 
+## 托管 FFmpeg 安装、发现与诊断导出
+
+在 Windows ARM64 上，`ffmpegbin` 单元测试验证了自定义路径、私有托管 `<dataDir>/bin`、`PATH` 与系统/注册表目录的查找优先级、`.zip` 与 `.tar.xz` 解压、SHA-256 校验失败拒绝、路径穿越拒绝、可执行文件头校验与仅删私有文件的边界；`TestLiveManagedFFmpegInstall` 实网验证了固定 `BtbN/FFmpeg-Builds` `winarm64` FFmpeg 9.1 归档下载、SHA-256 校验、PE ARM64 格式验证、`ffmpeg -version` 执行、同目录 `ffprobe` 与完整卸载。`core` 单元测试验证了 `SetFFmpegPath` 持久化以及包含脱敏 FFmpeg/编码器探测详情与近期任务的 `ExportDiagnosticsBundle` 导出。
+
 ## Windows AV1 编码器探测与配对默认授权
 
 在 Windows ARM64 上，通过模拟 FFmpeg 二进制文件的确定性单元测试验证了 `ProbeEncoders` 使用 `256x256` 合成帧、并发探测、硬件原生 `nv12` 8-bit 回退、`av1_nvenc`（`-rc vbr -cq`）与 `av1_amf`（`-rc cqp -qp_i -qp_p`）显式码率控制参数以及 `HideWindow` 子进程隐藏；因当前 Windows ARM64 机器无 NVIDIA/AMD 独立显卡，真实显卡硬件编码尚待实体 Windows GPU 设备验证。配对后默认串流、下载、个人资料同步、桌面 AV1 协作、同步请求重试/取消/多地址故障切换以及最多保留 7 份本地快照的自动清理均在 Windows ARM64 上通过 Go 单元与双节点回环测试。

@@ -1,5 +1,9 @@
 # Platform notes
 
+## Managed FFmpeg installation, discovery, and diagnostics
+
+On Windows ARM64, `ffmpegbin` unit tests verified discovery priority (custom path, managed `<dataDir>/bin`, PATH, and registry/package-manager directories), `.zip` and `.tar.xz` extraction, SHA-256 mismatch rejection, zip-slip rejection, binary header validation, and private-only removal, while `TestLiveManagedFFmpegInstall` verified the live pinned `BtbN/FFmpeg-Builds` `winarm64` FFmpeg 9.1 archive download, SHA-256 digest, PE ARM64 validation, `ffmpeg -version` execution, sibling `ffprobe`, and clean removal. `core` tests verified `SetFFmpegPath` persistence and path-redacted `ExportDiagnosticsBundle` output including FFmpeg/encoder probe details and recent tasks.
+
 ## Windows AV1 encoder probing and default peer grants
 
 On Windows ARM64, deterministic unit tests with a simulated FFmpeg binary verified `ProbeEncoders` using a `256x256` synthetic frame, concurrent probing, hardware-native `nv12` 8-bit fallback, and explicit rate-control arguments for `av1_nvenc` (`-rc vbr -cq`) and `av1_amf` (`-rc cqp -qp_i -qp_p`), alongside `HideWindow` subprocess spawning. Live NVIDIA NVENC and AMD AMF GPU hardware encoding remains unverified on this Windows ARM64 machine and requires physical Windows GPU testing. Paired-device default streaming, downloads, personal-data sync, desktop AV1 assistance, sync-request retry/cancel/failover, and automatic 7-snapshot retention passed across Go unit and two-node loopback suites on Windows ARM64.

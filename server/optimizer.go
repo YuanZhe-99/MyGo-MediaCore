@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/core"
+	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
@@ -68,6 +69,7 @@ func (s *Server) handleOptimizerDeviceSettings(w http.ResponseWriter, r *http.Re
 			"onlyOnAc":     cfg.AV1OnlyOnAC,
 			"onlyWhenIdle": cfg.AV1OnlyWhenIdle,
 			"minFreeGb":    cfg.EffectiveAV1MinFreeGB(),
+			"ffmpegPath":   cfg.FFmpegPath,
 		})
 		return
 	}
@@ -86,7 +88,37 @@ func (s *Server) handleOptimizerDeviceSettings(w http.ResponseWriter, r *http.Re
 		"onlyOnAc":     cfg.AV1OnlyOnAC,
 		"onlyWhenIdle": cfg.AV1OnlyWhenIdle,
 		"minFreeGb":    cfg.EffectiveAV1MinFreeGB(),
+		"ffmpegPath":   cfg.FFmpegPath,
 	})
+}
+
+func (s *Server) handleOptimizerFFmpegInstall(w http.ResponseWriter, r *http.Request) {
+	rep, err := s.node.InstallManagedFFmpeg(r.Context(), nil)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, core.ErrFFmpegInstallInProgress):
+			status = http.StatusConflict
+		case errors.Is(err, ffmpegbin.ErrUnsupportedPlatform):
+			status = http.StatusNotImplemented
+		}
+		WriteJSONError(w, status, err.Error())
+		return
+	}
+	WriteJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleOptimizerFFmpegRemove(w http.ResponseWriter, r *http.Request) {
+	rep, err := s.node.RemoveManagedFFmpeg(r.Context())
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, core.ErrFFmpegInstallInProgress) {
+			status = http.StatusConflict
+		}
+		WriteJSONError(w, status, err.Error())
+		return
+	}
+	WriteJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) handleOptimizerJobs(w http.ResponseWriter, r *http.Request) {
