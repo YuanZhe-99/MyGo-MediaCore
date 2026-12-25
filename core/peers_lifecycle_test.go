@@ -59,16 +59,22 @@ func TestSymmetricUnpairRePairSessionResetAndErrorRecovery(t *testing.T) {
 	now := time.Date(2026, 12, 24, 21, 30, 0, 0, time.UTC)
 	clk := func() time.Time { return now }
 
-	nodeA, err := Open(ctx, t.TempDir(), clk)
+	dirA := t.TempDir()
+	nodeA, err := Open(ctx, dirA, clk)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = nodeA.Close() })
-	nodeB, err := Open(ctx, t.TempDir(), clk)
+	dirB := t.TempDir()
+	nodeB, err := Open(ctx, dirB, clk)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = nodeB.Close() })
+	t.Cleanup(func() {
+		if nodeB != nil {
+			_ = nodeB.Close()
+		}
+	})
 
 	if err := nodeA.SetDisplayName(ctx, "PC-Alpha"); err != nil {
 		t.Fatal(err)
@@ -107,15 +113,18 @@ func TestSymmetricUnpairRePairSessionResetAndErrorRecovery(t *testing.T) {
 		revokedBy   []string
 		revokedDone = make(chan struct{}, 4)
 	)
-	nodeB.SetPeerRevokedNotifier(func(_ identity.NodeID, displayName string) {
-		revokedMu.Lock()
-		revokedBy = append(revokedBy, displayName)
-		revokedMu.Unlock()
-		select {
-		case revokedDone <- struct{}{}:
-		default:
-		}
-	})
+	attachRevokedNotifier := func(n *Node) {
+		n.SetPeerRevokedNotifier(func(_ identity.NodeID, displayName string) {
+			revokedMu.Lock()
+			revokedBy = append(revokedBy, displayName)
+			revokedMu.Unlock()
+			select {
+			case revokedDone <- struct{}{}:
+			default:
+			}
+		})
+	}
+	attachRevokedNotifier(nodeB)
 
 	// 1. Pair and establish two-way sync via Request -> Accept; sync file A -> B.
 	pairTwoCoreNodes(t, ctx, nodeA, nodeB)
@@ -193,14 +202,23 @@ func TestSymmetricUnpairRePairSessionResetAndErrorRecovery(t *testing.T) {
 	if err := nodeA.StartInitialSync(ctx, libA.LibraryID, idB, plan3.PlanID); err != nil {
 		t.Fatalf("start3: %v", err)
 	}
-	// Take B offline so it misses POST /peer/v1/unpair while A revokes B.
+	// Shut B down completely so no background sync goroutines remain active while A revokes B.
 	if err := nodeB.SetRemoteAccess(ctx, false, ""); err != nil {
 		t.Fatal(err)
 	}
+	if err := nodeB.Close(); err != nil {
+		t.Fatalf("close B for offline unpair step 4: %v", err)
+	}
+	nodeB = nil
 	if err := nodeA.RevokePeer(ctx, idB); err != nil {
 		t.Fatalf("A offline RevokePeer: %v", err)
 	}
-	// Confirm B still has stale Sync permission before re-pairing.
+	nodeB, err = Open(ctx, dirB, clk)
+	if err != nil {
+		t.Fatalf("reopen B for step 4: %v", err)
+	}
+	attachRevokedNotifier(nodeB)
+	// Confirm B still has stale Sync permission persisted on disk before re-pairing.
 	if pStale, _ := nodeB.Store().GetPeerLibraryPermission(ctx, idA, libB.LibraryID); pStale.SyncMode != storage.SyncModeSync {
 		t.Fatalf("precondition failed: expected B to still hold stale sync permission while offline, got %+v", pStale)
 	}
@@ -238,15 +256,32 @@ func TestSymmetricUnpairRePairSessionResetAndErrorRecovery(t *testing.T) {
 		t.Fatalf("expected 0-byte dedup match after re-pair, got %+v", plan4)
 	}
 
-	// 5. Offline unilateral unpair -> B wakes up and probes A -> pinned 403 peer_revoked auto-cleans B.
+	// 5. Offline unilateral unpair -> B is powered off while A revokes B -> B wakes up and probes A -> pinned 403 peer_revoked auto-cleans B.
 	if err := nodeB.SetRemoteAccess(ctx, false, ""); err != nil {
 		t.Fatal(err)
 	}
+	if err := nodeB.Close(); err != nil {
+		t.Fatalf("close B for offline unpair step 5: %v", err)
+	}
+	nodeB = nil
 	if err := nodeA.RevokePeer(ctx, idB); err != nil {
 		t.Fatal(err)
 	}
+	nodeB, err = Open(ctx, dirB, clk)
+	if err != nil {
+		t.Fatalf("reopen B for step 5: %v", err)
+	}
+	attachRevokedNotifier(nodeB)
+	for len(revokedDone) > 0 {
+		<-revokedDone
+	}
 	if _, err := nodeB.ProbePeer(ctx, idA); !errors.Is(err, peer.ErrPeerRevoked) {
 		t.Fatalf("expected ErrPeerRevoked on ProbePeer after remote revoke, got %v", err)
+	}
+	select {
+	case <-revokedDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected PeerRevokedNotifier callback on B after pinned 403 peer_revoked")
 	}
 	if peersB, _ := nodeB.Store().ListPairedPeers(ctx); len(peersB) != 0 {
 		t.Fatalf("expected B to auto-remove revoked peer A on pinned 403, got %+v", peersB)

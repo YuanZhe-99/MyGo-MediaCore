@@ -1,5 +1,9 @@
 # Version history
 
+## v0.1.9
+
+Made offline unilateral-unpair lifecycle tests in `core` close and reopen the simulated offline node (`Node.Close` / `Open`) before unilateral revocation so background outbound sync goroutines cannot race ahead of the post-wake assertions under `-race`. Checked Go `1.27.5`, MyGo `v1.0.0-beta.16`, and `MyGo-UI v0.1.1`, unchanged.
+
 ## v0.1.8
 
 Added symmetric peer unpairing, bilateral `sync → stream` unlinking, clean re-pair session resets, and automatic plus manual sync error recovery across `storage`, `peer`, `peersync`, `core`, and `server` (no database schema migration required).
