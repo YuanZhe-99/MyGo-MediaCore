@@ -192,7 +192,12 @@ func (n *Node) StartInitialSync(ctx context.Context, libraryID identity.LibraryI
 // Inputs: ctx, libraryID, and ResumeOptions.
 // Returns: nil on resume, ErrRootStillUnhealthy/ErrMassDeleteUnconfirmed/ErrGuardRequiresResolve, or an error.
 func (n *Node) ResumeLibrarySync(ctx context.Context, libraryID identity.LibraryID, opts peersync.ResumeOptions) error {
-	return n.peersync.ResumeLibrarySync(ctx, libraryID, opts)
+	if err := n.peersync.ResumeLibrarySync(ctx, libraryID, opts); err != nil {
+		return err
+	}
+	_ = n.store.ResolveSyncTasksForLibrary(ctx, libraryID, "")
+	n.notify()
+	return nil
 }
 
 // ResolveRemovedLibrary resolves a persisted library_removed guard by either
@@ -201,15 +206,52 @@ func (n *Node) ResumeLibrarySync(ctx context.Context, libraryID identity.Library
 // Inputs: ctx, libraryID, and ResolveRemovedOptions.
 // Returns: nil on success or an error.
 func (n *Node) ResolveRemovedLibrary(ctx context.Context, libraryID identity.LibraryID, opts peersync.ResolveRemovedOptions) error {
-	return n.peersync.ResolveRemovedLibrary(ctx, libraryID, opts)
+	if err := n.peersync.ResolveRemovedLibrary(ctx, libraryID, opts); err != nil {
+		return err
+	}
+	_ = n.store.ResolveSyncTasksForLibrary(ctx, libraryID, "")
+	n.notify()
+	return nil
 }
 
-// UnlinkPeerLibrary unilaterally sets (libraryID, peerID) to "off" and clears
-// any paused_warning banner without deleting local video files.
+// UnlinkPeerLibrary unilaterally unlinks (libraryID, peerID) sync (pushing
+// bilateral unlink to the peer) and clears any paused_warning banner without
+// deleting local video files.
 // Inputs: ctx, libraryID, and peerID.
 // Returns: nil on success or an error.
 func (n *Node) UnlinkPeerLibrary(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID) error {
-	return n.peersync.UnlinkPeerLibrary(ctx, libraryID, peerID)
+	if err := n.peersync.UnlinkPeerLibrary(ctx, libraryID, peerID); err != nil {
+		return err
+	}
+	_ = n.store.ResolveSyncTasksForLibrary(ctx, libraryID, "")
+	n.notify()
+	return nil
+}
+
+// ClearSyncPeerLibraryError clears a persisted sync error on (libraryID, peerID),
+// reconciles resolved path conflicts, and removes stale sync error tasks for
+// libraryID.
+func (n *Node) ClearSyncPeerLibraryError(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID) error {
+	if n.peersync != nil {
+		return n.peersync.ClearPeerLibraryError(ctx, libraryID, peerID)
+	}
+	if err := n.store.ClearSyncPeerLibraryError(ctx, peerID, libraryID); err != nil {
+		return err
+	}
+	_ = n.store.ResolveSyncTasksForLibrary(ctx, libraryID, "")
+	n.notify()
+	return nil
+}
+
+// DismissOrphanedLibraryGuard dismisses a paused local sync_library_guards row
+// when zero paired sync peers remain attached to libraryID.
+func (n *Node) DismissOrphanedLibraryGuard(ctx context.Context, libraryID identity.LibraryID) error {
+	if err := n.store.DismissOrphanedLocalGuard(ctx, libraryID); err != nil {
+		return err
+	}
+	_ = n.store.ResolveSyncTasksForLibrary(ctx, libraryID, "")
+	n.notify()
+	return nil
 }
 
 // SyncPeerLibraryNow triggers an immediate symmetric sync pass. When both
@@ -853,6 +895,9 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 			}
 		}
 		_ = n.store.UpdateTask(context.Background(), rec.taskID, status, detail, pct, "")
+		if status == "completed" {
+			_ = n.store.ResolveSyncTasksForLibrary(context.Background(), rec.libID, "")
+		}
 		notifyTasks = true
 	}
 	n.syncTaskMu.Unlock()

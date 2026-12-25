@@ -134,6 +134,7 @@ type Server struct {
 	ln                  net.Listener
 	onPaired            func(storage.PairedPeer)
 	onPeerUpdated       func()
+	onUnpaired          func(identity.NodeID, string)
 	canTranscode        func() bool
 	preferredAV1Encoder func() string
 	deviceKind          string
@@ -153,11 +154,28 @@ var ErrEndpointUnsupported = errors.New("peer: endpoint unsupported (404)")
 // when a private IP collides with another host or a local proxy intercepts TLS).
 var ErrCertPinMismatch = errors.New("peer: certificate pin mismatch")
 
+// IsPeerRevokedBody reports whether an HTTP 403 response body indicates that
+// the remote peer's requirePeer middleware rejected this node's certificate as
+// untrusted or revoked (as opposed to a per-library sync permission denial).
+func IsPeerRevokedBody(body []byte) bool {
+	low := strings.ToLower(string(body))
+	return strings.Contains(low, "peer_revoked") || strings.Contains(low, "untrusted or revoked peer")
+}
+
 // SetOnPeerUpdated registers a callback invoked when an authenticated peer
 // updates persisted peer metadata such as its display name.
 func (s *Server) SetOnPeerUpdated(fn func()) {
 	s.mu.Lock()
 	s.onPeerUpdated = fn
+	s.mu.Unlock()
+}
+
+// SetOnUnpaired registers a callback invoked when an authenticated peer calls
+// POST /peer/v1/unpair so the host node can perform full symmetric cleanup
+// (cancelling transfers, purging caches, and notifying the UI).
+func (s *Server) SetOnUnpaired(fn func(identity.NodeID, string)) {
+	s.mu.Lock()
+	s.onUnpaired = fn
 	s.mu.Unlock()
 }
 
@@ -187,6 +205,7 @@ func NewServer(id Identity, displayName string, store *storage.Store, onPaired f
 		onPaired:    onPaired,
 	}
 	s.mux.HandleFunc("POST /peer/v1/pair", s.handlePair)
+	s.mux.HandleFunc("POST /peer/v1/unpair", s.requirePeer(s.handleUnpair))
 	s.mux.HandleFunc("GET /peer/v1/ping", s.requirePeer(s.handlePing))
 	s.mux.HandleFunc("POST /peer/v1/device/name", s.requirePeer(s.handleSetDisplayName))
 	s.mux.HandleFunc("POST /peer/v1/device/endpoints", s.requirePeer(s.handleSetPeerEndpoints))
@@ -445,7 +464,9 @@ func (s *Server) requirePeer(next http.HandlerFunc) http.HandlerFunc {
 		fp := CertFingerprintHex(r.TLS.PeerCertificates[0].Raw)
 		peerRec, err := s.store.GetPairedPeerByCert(r.Context(), fp)
 		if err != nil {
-			http.Error(w, "untrusted or revoked peer", http.StatusForbidden)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"peer_revoked","message":"untrusted or revoked peer"}`))
 			return
 		}
 		_ = s.store.TouchPeerSeen(r.Context(), peerRec.NodeID, "")
@@ -556,12 +577,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	if peerRec.DisplayName == "" {
 		peerRec.DisplayName = "Peer PC"
 	}
-	if err := s.store.UpsertPairedPeer(r.Context(), peerRec); err != nil {
+	if err := s.store.ResetPeerSessionOnPair(r.Context(), peerRec); err != nil {
 		http.Error(w, "failed to record peer", http.StatusInternalServerError)
 		return
-	}
-	if s.onPaired != nil {
-		s.onPaired(peerRec)
 	}
 
 	srvEndpoints := s.AdvertisedEndpoints()
@@ -583,6 +601,12 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		CertSHA256:          s.id.CertSHA256,
 		Proof:               serverProof,
 	})
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	if s.onPaired != nil {
+		s.onPaired(peerRec)
+	}
 }
 
 // PingInfo carries the authenticated capability payload returned by
@@ -662,6 +686,24 @@ func (s *Server) handleSetPeerEndpoints(w http.ResponseWriter, r *http.Request) 
 		"ok":                  true,
 		"advertisedEndpoints": s.AdvertisedEndpoints(),
 	})
+}
+
+func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
+	caller, ok := CallerFromContext(r.Context())
+	if !ok {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	s.mu.Lock()
+	cb := s.onUnpaired
+	s.mu.Unlock()
+	if cb != nil {
+		cb(caller.NodeID, caller.DisplayName)
+	} else {
+		_ = s.store.RemovePairedPeer(r.Context(), caller.NodeID)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -1323,4 +1365,61 @@ func announceEndpointsAt(ctx context.Context, localID Identity, endpoints []Adve
 		return out.AdvertisedEndpoints, nil
 	}
 	return nil, nil
+}
+
+// NotifyUnpair sends a best-effort authenticated POST /peer/v1/unpair notice
+// to peerRec over pinned mTLS 1.3 before this node deletes peerRec's trust
+// record, allowing online peers to unpair symmetrically without stale bindings.
+func NotifyUnpair(ctx context.Context, localID Identity, peerRec storage.PairedPeer) error {
+	cands := peerRec.EffectiveAddresses()
+	if len(cands) == 0 {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	if len(cands) == 1 {
+		return notifyUnpairAt(probeCtx, localID, cands[0], peerRec.CertSHA256)
+	}
+	ch := make(chan error, len(cands))
+	for _, addr := range cands {
+		a := addr
+		go func() {
+			ch <- notifyUnpairAt(probeCtx, localID, a, peerRec.CertSHA256)
+		}()
+	}
+	var lastErr error
+	for range cands {
+		err := <-ch
+		if err == nil || errors.Is(err, ErrPeerRevoked) || errors.Is(err, ErrEndpointUnsupported) {
+			cancel()
+			return err
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func notifyUnpairAt(ctx context.Context, localID Identity, addr, certSHA256 string) error {
+	cli := NewPinnedHTTPClient(localID, certSHA256, 2500*time.Millisecond)
+	defer cli.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/unpair", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		return ErrPeerRevoked
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrEndpointUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("peer: unpair HTTP %d", resp.StatusCode)
+	}
+	return nil
 }

@@ -199,6 +199,20 @@ func (s *Server) handlePeerProbe(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, map[string]any{"online": true, "rttMs": rtt})
 }
 
+func (s *Server) handlePeerDowngradeStream(w http.ResponseWriter, r *http.Request) {
+	nid := identity.NodeID(r.PathValue("nodeID"))
+	if !identity.ValidID(string(nid)) {
+		WriteJSONError(w, http.StatusBadRequest, "invalid nodeId")
+		return
+	}
+	cnt, err := s.node.DowngradePeerAllSyncToStream(r.Context(), nid)
+	if err != nil {
+		WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"downgraded": cnt})
+}
+
 func (s *Server) handlePeerRevoke(w http.ResponseWriter, r *http.Request) {
 	nid := identity.NodeID(r.PathValue("nodeID"))
 	if !identity.ValidID(string(nid)) {

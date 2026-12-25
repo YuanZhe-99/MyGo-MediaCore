@@ -150,6 +150,41 @@ func (s *Store) DeleteSyncLibraryRequestsForPeer(ctx context.Context, peerID ide
 	return err
 }
 
+// ResolvePendingSyncRequestsForPair closes any pending incoming or outgoing
+// library-link requests for (peerID, localLibID / remoteLibID) with status
+// ("accepted" or "cancelled") and clears their last_error so superseded or
+// delivery-failed request cards do not linger once the pair is bound or unlinked.
+func (s *Store) ResolvePendingSyncRequestsForPair(ctx context.Context, peerID identity.NodeID, localLibID, remoteLibID identity.LibraryID, status string) error {
+	if peerID == "" {
+		return nil
+	}
+	if status != SyncRequestStatusAccepted && status != SyncRequestStatusDeclined {
+		status = SyncRequestStatusCancelled
+	}
+	now := s.nowUnix()
+	if localLibID != "" && remoteLibID != "" {
+		_, err := s.mediaDB.ExecContext(ctx, `
+			UPDATE sync_requests
+			SET status = ?, last_error = '', updated_at = ?, responded_at = ?
+			WHERE status = 'pending'
+			  AND peer_node_id = ?
+			  AND (local_library_id = ? OR source_library_id = ? OR source_library_id = ?)`,
+			status, now, now, string(peerID), string(localLibID), string(localLibID), string(remoteLibID))
+		return err
+	}
+	if localLibID != "" {
+		_, err := s.mediaDB.ExecContext(ctx, `
+			UPDATE sync_requests
+			SET status = ?, last_error = '', updated_at = ?, responded_at = ?
+			WHERE status = 'pending'
+			  AND peer_node_id = ?
+			  AND (local_library_id = ? OR source_library_id = ?)`,
+			status, now, now, string(peerID), string(localLibID), string(localLibID))
+		return err
+	}
+	return nil
+}
+
 func validateSyncLibraryRequest(req SyncLibraryRequest) error {
 	if strings.TrimSpace(req.RequestID) == "" {
 		return errors.New("storage: sync request ID is required")

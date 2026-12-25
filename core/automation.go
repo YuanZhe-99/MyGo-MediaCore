@@ -838,11 +838,17 @@ func (n *Node) ListReviewItemsByLibrary(ctx context.Context, libraryID identity.
 }
 
 // ResolveReviewItem applies the user's chosen field values to the work,
-// optionally locks each chosen field, and marks the review item resolved.
+// optionally locks each chosen field, marks the review item resolved, and
+// clears any associated sync path conflict deferred op so SyncStateConflict
+// clears immediately.
 func (n *Node) ResolveReviewItem(ctx context.Context, reviewID string, chosen map[string]string, lockChosen bool) error {
+	revItem, _ := n.store.GetReviewItem(ctx, reviewID)
 	mid, err := n.store.ResolveReviewItem(ctx, reviewID, "resolved")
 	if err != nil {
 		return err
+	}
+	if revItem.Kind == "sync_path_conflict" || strings.HasPrefix(revItem.ConflictKey, "path_conflict:") || strings.HasPrefix(revItem.ConflictKey, "invalid_platform_path:") || strings.HasPrefix(revItem.ConflictKey, "case_collision:") {
+		_ = n.store.DeleteSyncDeferredConflictByKey(ctx, revItem.LibraryID, mid, revItem.ConflictKey)
 	}
 	if len(chosen) > 0 {
 		in := EditWorkInput{
@@ -880,10 +886,17 @@ func (n *Node) ResolveReviewItem(ctx context.Context, reviewID string, chosen ma
 	return nil
 }
 
-// DismissReviewItem dismisses a pending review item without changing metadata.
+// DismissReviewItem dismisses a pending review item without changing metadata
+// and clears any associated sync path conflict deferred op so SyncStateConflict
+// does not remain stuck.
 func (n *Node) DismissReviewItem(ctx context.Context, reviewID string) error {
-	if _, err := n.store.ResolveReviewItem(ctx, reviewID, "dismissed"); err != nil {
+	revItem, _ := n.store.GetReviewItem(ctx, reviewID)
+	mid, err := n.store.ResolveReviewItem(ctx, reviewID, "dismissed")
+	if err != nil {
 		return err
+	}
+	if revItem.Kind == "sync_path_conflict" || strings.HasPrefix(revItem.ConflictKey, "path_conflict:") || strings.HasPrefix(revItem.ConflictKey, "invalid_platform_path:") || strings.HasPrefix(revItem.ConflictKey, "case_collision:") {
+		_ = n.store.DeleteSyncDeferredConflictByKey(ctx, revItem.LibraryID, mid, revItem.ConflictKey)
 	}
 	n.notify()
 	return nil
@@ -1409,6 +1422,26 @@ func (n *Node) CancelTask(ctx context.Context, taskID string) error {
 // ClearFinishedTasks removes completed and cancelled jobs from Task Center.
 func (n *Node) ClearFinishedTasks(ctx context.Context) error {
 	if err := n.store.ClearFinishedTasks(ctx); err != nil {
+		return err
+	}
+	n.notify()
+	return nil
+}
+
+// DismissTask removes a single non-active task (such as a failed, warning, or
+// needs_attention alert) from Task Center.
+func (n *Node) DismissTask(ctx context.Context, taskID string) error {
+	if err := n.store.DeleteTask(ctx, taskID); err != nil {
+		return err
+	}
+	n.notify()
+	return nil
+}
+
+// ClearAttentionTasks removes all failed, warning, error, and needs_attention
+// task alerts from Task Center.
+func (n *Node) ClearAttentionTasks(ctx context.Context) error {
+	if err := n.store.ClearAttentionTasks(ctx); err != nil {
 		return err
 	}
 	n.notify()

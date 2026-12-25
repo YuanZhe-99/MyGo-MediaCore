@@ -1,33 +1,35 @@
 # Package index
 
-| Package | Purpose |
+Every Go package in `github.com/YuanZhe-99/MyGo-MediaCore` has strictly one row below describing its responsibility and primary exported entry declarations.
+
+| Package | Responsibility & Primary Entry Declarations |
 |---|---|
-| `tools/checkdocs` | Compare language trees and Markdown structure |
-| `guard` | Check repository paths, source and documentation for domain leakage · `TestNoDomainLeak` |
-| `domain` | Install one immutable process policy for naming, identifiers and parsing · `Install` |
-| `identity` | Generate identifiers and compare timelines using host rules · `MediaIDForCode` |
-| `config` | Load node identity and device settings · `LoadOrCreate` |
-| `storage` | Upgrade the three databases, protect edits, replay user operations, track tiered peer endpoints, and order library pages · `Open`, `LibraryKeys`, `LibraryFacets`, `QueryGlobalCatalog`, `SetPeerManualAddresses`, `SyncPeerRemoteEndpoints` |
-| `safefs` | Check mounts, enforce path boundaries and avoid overwrites · `CheckRootHealth` |
-| `nfo` | Read and atomically publish XML sidecars · `ReadFile` |
-| `probe` | Inspect containers, codecs and content digests · `Analyze` |
-| `scanner` | Scan incrementally, preserve associations and guard missing roots · `ScanLibraryWithOptions` |
-| `watcher` | Wait for consecutive stable observations · `Watcher.Poll` |
-| `organize` | Apply a previewed plan and journal reversible moves · `ApplyPlanWithProgress` |
-| `peer` | Pair devices, filter invalid TUN/VM interfaces, discover mDNS/Tailscale/EasyTier domains, bypass Fake-IP hijacking, sync advertised endpoints, and authenticate mutual TLS requests · `Server.HandleAuthenticated`, `Server.AdvertisedEndpoints`, `AnnounceEndpoints`, `BrowseMetadata`, `DownloadSyncFileRangeWithHint` |
-| `peersync` | Persist explicit library-link requests with retry/cancel/auto-retry, let recipients choose a local library, match files, resolve conflicts, track live receive/send progress, and synchronize mutually enabled libraries · `RequestLibrarySync`, `RetrySyncRequest`, `CancelSyncRequest`, `AcceptSyncRequest`, `MatchManifests`, `TransferProgress`, `Engine.ActiveTransfers` |
-| `backup` | Export scoped backups, restore copies and relay private operations · `ExportMetadataBundle` |
-| `resolver` | Rank authorized playback sources by device capabilities · `ResolveCandidatesWithCaps` |
-| `streaming` | Issue scoped tickets for Range requests and live transcoding · `NewManager` |
-| `ffmpegbin` | Resolve, validate, and install private managed desktop FFmpeg/FFprobe binaries · `FindFFmpeg`, `Install`, `Remove` |
-| `optimizer` | Probe encoders, verify output and recover originals · `ProbeEncoders`, `ProbeEncodersInDir` |
-| `fetchcore` | Register adapters and manage limits, challenges and field merges · `InstallCatalog` |
-| `platform` | Handle OS credential storage, startup and instance locks · `NewSecretStore` |
-| `privacy` | Enforce app locking and protect notification details · `LockState.VerifyPIN` |
-| `updater` | Verify releases, prepare recovery snapshots and prune older backups · `PrepareSafeUpgrade`, `PruneBackupsKeeping` |
-| `androidhost` | Connect Android playback, window brightness, key storage, posture and camera APIs · `NewExoPlayerView`, `ExoPlayerView.SetVolume`, `Host.SystemBrightness`, `Host.SetWindowBrightness` |
-| `download` | Install and run the private engine, reconcile requests, verify staging ownership and publish files · `Install`, `Queue.Dispatch`, `Queue.Run`, `Queue.openStage`, `Center.Snapshot` |
-| `download/transferhost` | Observe Wi-Fi, own the foreground service and copy to a granted folder · `Host.Watch`, `Host.Foreground`, `Host.Archive` |
-| `core` | Coordinate a node, its jobs, granted peer services, tiered endpoint sync, live sync progress, FFmpeg runtime, diagnostics, library browsing and local playback · `Open`, `Node.QueryLibrary`, `Node.LibraryFacets`, `Node.SetPeerManualAddresses`, `Node.RefreshLocalEndpoints`, `Node.RetrySyncLibraryRequest`, `Node.CancelSyncLibraryRequest`, `Node.SyncProgress`, `Node.SubscribeSyncProgress`, `Node.CancelPeerLibrarySync`, `Node.SetFFmpegPath`, `Node.InstallManagedFFmpeg`, `Node.RemoveManagedFFmpeg`, `Node.ExportDiagnosticsBundle` |
-| `server` | Protect the local HTTP API and host route extensions · `NewWithToken` |
-| `mediagui` | Render transfers, preferences, task progress and logs, derive permission and warning views · `DownloadPanel.Transfers`, `DownloadDraft`, `DownloadPanel.Preferences`, `DownloadPanel.View`, `GroupTasks` |
+| `tools/checkdocs` | Verify file parity, heading levels, table row counts, and byte-identical fenced code blocks across language trees under `doc/` |
+| `guard` | Scan repository paths, Go source, and documentation for downstream product or domain-term leakage · `TestNoDomainLeak` |
+| `domain` | Freeze one immutable per-process host policy for naming, catalog-code parsing, wire headers, and storage prefixes · `DomainSpec`, `Install`, `Current`, `Default`, `Hidden`, `Header` |
+| `identity` | Derive deterministic catalog-code IDs, mint local entity IDs, and evaluate edition/re-encode timeline compatibility · `MediaIDForCode`, `NewNodeID`, `NewLibraryID`, `ParseCode`, `SameTimeline`, `SameReencode` |
+| `config` | Resolve platform data directories and load or persist `node.json` device configuration · `DefaultDataDir`, `LoadOrCreate`, `Save`, `NodeConfig` |
+| `storage` | Manage the three isolated SQLite WAL databases (`catalog.db`, `media.db`, `userdata.db`), pre-migration snapshots, field locks, user-data oplog replay, tiered peer endpoints, re-pair session resets, task cleanup, and paginated catalog queries · `Open`, `Store.LibraryKeys`, `Store.LibraryFacets`, `Store.QueryGlobalCatalog`, `Store.ApplyPeerUserdataOps`, `Store.SetPeerManualAddresses`, `Store.SyncPeerRemoteEndpoints`, `Store.ResetPeerSessionOnPair`, `Store.DeleteTask`, `Store.ClearAttentionTasks`, `RestoreSnapshot` |
+| `safefs` | Verify library mount markers and mass-delete thresholds, enforce root containment, and execute zero-overwrite moves and staged copies · `CheckRootHealth`, `EnsureRootMarker`, `PathWithinRoot`, `MoveNoOverwrite`, `StageCopyNoOverwrite`, `ValidateRelPathForTargetOS` |
+| `nfo` | Parse and atomically publish Kodi-compatible `<movie>` XML sidecars and locate companion cover artwork · `ReadFile`, `Parse`, `WriteFileAtomic`, `FindCompanionNFO`, `FindCompanionCover` |
+| `probe` | Inspect media containers, video/audio codecs, dimensions, durations, fast fingerprints, and full SHA-256 content digests · `Analyze`, `FastHash`, `HashFile`, `Info` |
+| `scanner` | Walk library roots incrementally without modifying files, extract catalog codes and sidecars, and pause roots when health checks trip · `ScanLibrary`, `ScanLibraryWithOptions`, `ScanReport` |
+| `watcher` | Poll registered library roots and wait for consecutive stable change signatures before triggering incremental scans · `New`, `Watcher.Poll`, `Watcher.Run` |
+| `organize` | Build dry-run path-template plans, execute journaled zero-overwrite moves across volumes, recover interrupted batches, and undo applied batches · `PlanLibrary`, `ApplyPlanWithProgress`, `UndoBatch`, `RecoverInterrupted`, `RenderTemplate` |
+| `peer` | Authenticate mutual-TLS 1.3 peer connections with Ed25519 certificate pinning, pair and symmetrically unpair devices, filter invalid TUN/bridge/Fake-IP addresses, discover mDNS/Tailscale/EasyTier endpoints, and serve remote browse and live streams · `NewServer`, `Server.HandleAuthenticated`, `Server.AdvertisedEndpoints`, `PairWithPeerEndpoints`, `AnnounceEndpoints`, `NotifyUnpair`, `IsPeerRevokedBody`, `BrowseMetadata`, `ServeLiveStream`, `NewSyncClient`, `SyncClient.DownloadSyncFileRangeWithHint` |
+| `peersync` | Persist two-sided library-link requests with retry/cancel/auto-retry, match manifests, reconcile bilateral unlinks, remote guards, and conflicts, report live bidirectional transfer progress, and pull resumable `.part`/`.meta` file ranges · `NewEngine`, `Engine.RequestLibrarySync`, `Engine.RetrySyncRequest`, `Engine.CancelSyncRequest`, `Engine.AcceptSyncRequest`, `Engine.ClearPeerLibraryError`, `MatchManifests`, `TransferProgress`, `Engine.ActiveTransfers` |
+| `backup` | Execute five-mode multi-node mTLS backups and non-destructive restore drills, export/import optional passphrase-encrypted metadata bundles, and synchronize paginated user-data oplogs · `RunRule`, `RunRestoreDrill`, `RestoreBackupCopy`, `ExportMetadataBundle`, `ImportMetadataBundle`, `EncryptFile`, `SyncUserdataFromPeer` |
+| `resolver` | Rank local and authorized remote playback candidates against client decoder capabilities and perform timeline-safe mid-playback failover · `ResolveCandidatesWithCaps`, `ResolveFailoverWithCaps`, `ClientCaps` |
+| `streaming` | Issue ephemeral loopback playback tickets for HTTP `Range` direct play and on-demand FFmpeg live remux/transcode streams · `NewManager`, `Manager`, `Ticket`, `ProbePeerRTT` |
+| `ffmpegbin` | Discover, validate, and optionally install or remove SHA-256-verified private desktop FFmpeg 9.1 and FFprobe binaries · `FindFFmpeg`, `FindFFprobe`, `Install`, `Remove`, `ValidateBinary`, `HideWindow` |
+| `optimizer` | Concurrently probe hardware and CPU AV1 encoders, verify VMAF/SSIM quality and stream integrity, manage recovery-area rollback, and dispatch remote desktop mTLS workers · `ProbeEncoders`, `ProbeEncodersInDir`, `OptimizeFileWithOptions`, `RestoreOriginal`, `MountWorkerRoutesWithOptions` |
+| `fetchcore` | Register host metadata provider catalogs and manage per-host rate limiting, interactive challenges, provenance, and field-lock-aware merges · `InstallCatalog`, `NewEngine`, `LocalSidecarProvider`, `NewHostRateLimiter` |
+| `platform` | Wrap OS native credential stores, generate user-space login autostart descriptors, and acquire exclusive kernel data-directory locks · `NewSecretStore`, `SecretStore.IsAvailable`, `BuildAutostartSpec`, `ApplyAutostart`, `LockDataDir` |
+| `privacy` | Enforce PIN app lock state with brute-force cooldown and format path-redacted desktop notifications · `LockState`, `LockState.VerifyPIN`, `FormatRedactedNotification` |
+| `updater` | Verify Ed25519 release manifests and artifact digests, prepare pre-upgrade triple-database snapshots, roll back failed upgrades, and prune old backups · `VerifyManifest`, `VerifyArtifactSHA256`, `PrepareSafeUpgrade`, `RollbackUpgrade`, `PruneBackupsKeeping` |
+| `androidhost` | Bridge Android Media3 ExoPlayer views, activity brightness and player volume, MediaCodec hardware decoder detection, Material You palettes, foldable hinge posture, Keystore keys, biometrics, and QR scanning · `NewHost`, `NewExoPlayerView`, `ExoPlayerView.SetVolume`, `Host.Decoders`, `Host.SystemBrightness`, `Host.SetWindowBrightness`, `Host.WatchPosture`, `Host.MasterKey` |
+| `download` | Discover or privately install desktop `aria2c`, run local RPC/HTTP transfer queues and encrypted peer outbox delegations, enforce `.owner` staging isolation, and import verified files · `FindEngine`, `Install`, `RemovePrivate`, `NewQueue`, `Queue.Dispatch`, `Queue.Run`, `NewCenter`, `Center.Snapshot`, `RefreshTrackers` |
+| `download/transferhost` | Bridge Android Wi-Fi transport watching, active-only data-sync foreground notifications, and user-granted SAF document-tree archiving · `NewHost`, `Host.WiFi`, `Host.Watch`, `Host.Foreground`, `Host.ChooseTree`, `Host.Archive` |
+| `core` | Coordinate a complete node across storage, scanning, library queries, loopback playback, tiered peer endpoints, symmetric unpair/re-pair and sync lifecycle, live transfer progress, managed FFmpeg, AV1 optimization, downloads, and path-redacted diagnostics · `Open`, `Node.Close`, `Node.CreateLibrary`, `Node.ScanLibrary`, `Node.QueryLibrary`, `Node.LibraryFacets`, `Node.OpenPlaybackSession`, `Node.SetPeerManualAddresses`, `Node.RefreshLocalEndpoints`, `Node.DowngradePeerAllSyncToStream`, `Node.RevokePeer`, `Node.SyncAllNow`, `Node.RequestPeerLibrarySync`, `Node.RetrySyncLibraryRequest`, `Node.CancelSyncLibraryRequest`, `Node.ClearSyncPeerLibraryError`, `Node.DismissTask`, `Node.ClearAttentionTasks`, `Node.SyncProgress`, `Node.SubscribeSyncProgress`, `Node.CancelPeerLibrarySync`, `Node.SetFFmpegPath`, `Node.InstallManagedFFmpeg`, `Node.RemoveManagedFFmpeg`, `Node.ExportDiagnosticsBundle` |
+| `server` | Serve the bearer-authenticated loopback `/api/v1/*` HTTP and SSE API and mount host extension routes · `New`, `NewWithToken`, `Server.Start`, `Server.Token`, `WriteJSON` |
+| `mediagui` | Render host-localized download transfer queues, device preferences, window-local drafts, grouped task progress and redacted logs, and sync guard warnings · `DownloadPanel.Transfers`, `DownloadPanel.Preferences`, `DownloadPanel.View`, `DownloadDraft`, `GroupTasks`, `ProgressBar`, `TaskLog`, `SyncWarnings`, `ReadableRoots` |

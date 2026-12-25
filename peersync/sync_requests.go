@@ -220,6 +220,10 @@ func (e *Engine) deliverSyncRequest(ctx context.Context, peerRec storage.PairedP
 		SourceLibraryName: req.SourceLibraryName,
 	}, &resp)
 	if err != nil {
+		if errors.Is(wrapPeerHTTPError(err), peer.ErrPeerRevoked) {
+			e.notifyRemotePeerRevoked(ctx, peerRec.NodeID)
+			return storage.SyncLibraryRequest{}, peer.ErrPeerRevoked
+		}
 		req.LastError = storage.RedactLog(err.Error())
 		req.UpdatedAt = e.now()
 		_ = e.store.CreateSyncLibraryRequest(ctx, req)
@@ -283,6 +287,10 @@ func (e *Engine) AcceptSyncRequest(ctx context.Context, requestID string, localL
 		TargetLibraryName: strings.TrimSpace(lib.Name),
 	}, &remote)
 	if err != nil {
+		if errors.Is(wrapPeerHTTPError(err), peer.ErrPeerRevoked) {
+			e.notifyRemotePeerRevoked(ctx, peerRec.NodeID)
+			return storage.SyncLibraryRequest{}, peer.ErrPeerRevoked
+		}
 		req.LastError = storage.RedactLog(err.Error())
 		req.UpdatedAt = e.now()
 		_ = e.store.CreateSyncLibraryRequest(ctx, req)

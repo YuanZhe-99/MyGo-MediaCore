@@ -562,6 +562,28 @@ func (s *Store) ListReviewItemsByLibrary(ctx context.Context, libraryID identity
 	return out, rows.Err()
 }
 
+// GetReviewItem loads a single review item by reviewID (joined with work code/title).
+func (s *Store) GetReviewItem(ctx context.Context, reviewID string) (ReviewItem, error) {
+	var it ReviewItem
+	var candJSON string
+	var created, resolved int64
+	err := s.mediaDB.QueryRowContext(ctx, `
+		SELECT r.review_id, r.media_id, r.library_id, COALESCE(w.code,''), COALESCE(w.title,''), r.kind, r.summary, r.candidates_json, r.status, r.logical_rev, r.node_id, r.conflict_key, r.created_at, r.resolved_at
+		FROM review_items r LEFT JOIN works w ON w.media_id = r.media_id
+		WHERE r.review_id = ?`, strings.TrimSpace(reviewID)).Scan(
+		&it.ReviewID, &it.MediaID, &it.LibraryID, &it.WorkCode, &it.WorkTitle, &it.Kind, &it.Summary, &candJSON, &it.Status, &it.LogicalRev, &it.NodeID, &it.ConflictKey, &created, &resolved,
+	)
+	if err != nil {
+		return ReviewItem{}, err
+	}
+	_ = json.Unmarshal([]byte(candJSON), &it.Candidates)
+	it.CreatedAt = time.Unix(created, 0).UTC()
+	if resolved > 0 {
+		it.ResolvedAt = time.Unix(resolved, 0).UTC()
+	}
+	return it, nil
+}
+
 // ResolveReviewItem marks reviewID as resolved or dismissed and clears the
 // work's review_state when no other pending items remain for that work.
 func (s *Store) ResolveReviewItem(ctx context.Context, reviewID, status string) (identity.MediaID, error) {
@@ -871,4 +893,55 @@ func (s *Store) ListTasks(ctx context.Context, limit int) ([]TaskRecord, error) 
 func (s *Store) ClearFinishedTasks(ctx context.Context) error {
 	_, err := s.mediaDB.ExecContext(ctx, `DELETE FROM tasks WHERE status IN ('completed', 'cancelled')`)
 	return err
+}
+
+// DeleteTask removes a single non-active task record (completed, cancelled,
+// failed, needs_attention, error, or warning) from Task Center.
+// Returns: sql.ErrNoRows if absent, or an error if the task is currently running or paused.
+func (s *Store) DeleteTask(ctx context.Context, taskID string) error {
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		return errors.New("storage: taskId is required")
+	}
+	var status string
+	if err := s.mediaDB.QueryRowContext(ctx, `SELECT status FROM tasks WHERE task_id = ?`, tid).Scan(&status); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "paused":
+		return errors.New("storage: cannot dismiss an active task; cancel it first")
+	}
+	_, err := s.mediaDB.ExecContext(ctx, `DELETE FROM tasks WHERE task_id = ?`, tid)
+	return err
+}
+
+// ClearAttentionTasks deletes all non-active failed, warning, error, and
+// needs_attention task records from Task Center.
+func (s *Store) ClearAttentionTasks(ctx context.Context) error {
+	_, err := s.mediaDB.ExecContext(ctx, `DELETE FROM tasks WHERE status IN ('failed', 'needs_attention', 'error', 'warning')`)
+	return err
+}
+
+// ResolveSyncTasksForLibrary removes stale failed/needs_attention sync task
+// records associated with libraryID (or matching titleSubstr when non-empty)
+// after sync recovers, a guard is resolved, or a peer is removed.
+func (s *Store) ResolveSyncTasksForLibrary(ctx context.Context, libraryID identity.LibraryID, titleSubstr string) error {
+	titleSubstr = strings.TrimSpace(titleSubstr)
+	if libraryID != "" {
+		_, err := s.mediaDB.ExecContext(ctx, `
+			DELETE FROM tasks
+			WHERE kind = 'sync'
+			  AND status IN ('failed', 'needs_attention', 'error', 'warning')
+			  AND library_id = ?`, string(libraryID))
+		return err
+	}
+	if titleSubstr != "" {
+		_, err := s.mediaDB.ExecContext(ctx, `
+			DELETE FROM tasks
+			WHERE kind = 'sync'
+			  AND status IN ('failed', 'needs_attention', 'error', 'warning')
+			  AND instr(title, ?) > 0`, titleSubstr)
+		return err
+	}
+	return nil
 }

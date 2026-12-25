@@ -128,7 +128,9 @@ func NewWithToken(node *core.Node, overrideToken string, routes ...func(*http.Se
 	mux.HandleFunc("POST /api/v1/tasks/{taskID}/pause", s.handlePauseTask)
 	mux.HandleFunc("POST /api/v1/tasks/{taskID}/resume", s.handleResumeTask)
 	mux.HandleFunc("POST /api/v1/tasks/{taskID}/cancel", s.handleCancelTask)
+	mux.HandleFunc("DELETE /api/v1/tasks/{taskID}", s.handleDismissTask)
 	mux.HandleFunc("POST /api/v1/tasks/clear", s.handleClearTasks)
+	mux.HandleFunc("POST /api/v1/tasks/clear-attention", s.handleClearAttentionTasks)
 	for _, mount := range routes {
 		mount(mux)
 	}
@@ -144,6 +146,7 @@ func NewWithToken(node *core.Node, overrideToken string, routes ...func(*http.Se
 	mux.HandleFunc("PUT /api/v1/peers/{nodeID}/permissions/{libraryID}", s.handlePeerPermissions)
 	mux.HandleFunc("PUT /api/v1/peers/{nodeID}/userdata", s.handlePeerUserdataPermission)
 	mux.HandleFunc("POST /api/v1/peers/{nodeID}/probe", s.handlePeerProbe)
+	mux.HandleFunc("POST /api/v1/peers/{nodeID}/downgrade-stream", s.handlePeerDowngradeStream)
 	mux.HandleFunc("DELETE /api/v1/peers/{nodeID}", s.handlePeerRevoke)
 	mux.HandleFunc("GET /api/v1/catalog", s.handleCatalog)
 	mux.HandleFunc("GET /api/v1/entities", s.handleListEntities)

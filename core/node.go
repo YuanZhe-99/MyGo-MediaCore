@@ -57,68 +57,69 @@ type TaskNotifier func(kind, title, status string, count int)
 // Node is one complete Media Core node (local management, API server backing,
 // and peer catalog owner).
 type Node struct {
-	Downloads          *DownloadService
-	mu                 sync.RWMutex
-	dir                string
-	cfg                config.NodeConfig
-	store              *storage.Store
-	fetchEng           *fetch.Engine
-	peerID             peer.Identity
-	peerSrv            *peer.Server
-	peersync           *peersync.Engine
-	discovery          *peer.Discovery
-	streams            *streaming.Manager
-	secrets            *platform.SecretStore
-	taskNotifier       TaskNotifier
-	resourceProbe      func() ResourceSnapshot
-	playbackActive     bool
-	clock              func() time.Time
-	bgCtx              context.Context
-	bgCancel           context.CancelFunc
-	watcher            *watcher.Watcher
-	syncWakeMu         sync.Mutex
-	syncWakeClosed     bool
-	syncWakePending    map[identity.LibraryID]bool
-	syncWakeWg         sync.WaitGroup
-	nameSyncMu         sync.Mutex
-	nameAnnounced      map[identity.NodeID]string
-	epSyncMu           sync.Mutex
-	epAnnouncedDig     string
-	scanMu             sync.Mutex
-	scanLocks          map[identity.LibraryID]*sync.Mutex
-	peerRTTMu          sync.Mutex
-	peerRTTAt          map[identity.NodeID]time.Time
-	probeMu            sync.Mutex
-	probeCached        bool
-	probeReport        optimizer.ProbeReport
-	ffmpegOpMu         sync.Mutex
-	ffmpegInstalling   bool
-	optAutoMu          sync.Mutex
-	optAutoRunning     map[identity.LibraryID]bool
-	fetchAutoMu        sync.Mutex
-	fetchAutoClosed    bool
-	fetchAutoRunning   map[identity.LibraryID]bool
-	fetchAutoLastRun   map[identity.LibraryID]time.Time
-	fetchAutoWg        sync.WaitGroup
-	orgOpMu            sync.Mutex
-	orgAutoMu          sync.Mutex
-	orgAutoClosed      bool
-	orgAutoRunning     map[identity.LibraryID]bool
-	orgAutoPending     map[identity.LibraryID]bool
-	orgAutoPendingMeta map[identity.LibraryID]bool
-	orgAutoWg          sync.WaitGroup
-	taskMu             sync.Mutex
-	taskCancels        map[string]context.CancelFunc
-	taskPaused         map[string]bool
-	taskVerifyPaused   map[string]bool
-	taskLibs           map[string]identity.LibraryID
-	syncProgMu         sync.Mutex
-	syncProgSubSeq     uint64
-	syncProgSubs       map[uint64]func([]peersync.TransferProgress)
-	syncTaskMu         sync.Mutex
-	syncTasks          map[string]*activeSyncTask
-	subSeq             uint64
-	subs               map[uint64]func()
+	Downloads           *DownloadService
+	mu                  sync.RWMutex
+	dir                 string
+	cfg                 config.NodeConfig
+	store               *storage.Store
+	fetchEng            *fetch.Engine
+	peerID              peer.Identity
+	peerSrv             *peer.Server
+	peersync            *peersync.Engine
+	discovery           *peer.Discovery
+	streams             *streaming.Manager
+	secrets             *platform.SecretStore
+	taskNotifier        TaskNotifier
+	peerRevokedNotifier func(nodeID identity.NodeID, displayName string)
+	resourceProbe       func() ResourceSnapshot
+	playbackActive      bool
+	clock               func() time.Time
+	bgCtx               context.Context
+	bgCancel            context.CancelFunc
+	watcher             *watcher.Watcher
+	syncWakeMu          sync.Mutex
+	syncWakeClosed      bool
+	syncWakePending     map[identity.LibraryID]bool
+	syncWakeWg          sync.WaitGroup
+	nameSyncMu          sync.Mutex
+	nameAnnounced       map[identity.NodeID]string
+	epSyncMu            sync.Mutex
+	epAnnouncedDig      string
+	scanMu              sync.Mutex
+	scanLocks           map[identity.LibraryID]*sync.Mutex
+	peerRTTMu           sync.Mutex
+	peerRTTAt           map[identity.NodeID]time.Time
+	probeMu             sync.Mutex
+	probeCached         bool
+	probeReport         optimizer.ProbeReport
+	ffmpegOpMu          sync.Mutex
+	ffmpegInstalling    bool
+	optAutoMu           sync.Mutex
+	optAutoRunning      map[identity.LibraryID]bool
+	fetchAutoMu         sync.Mutex
+	fetchAutoClosed     bool
+	fetchAutoRunning    map[identity.LibraryID]bool
+	fetchAutoLastRun    map[identity.LibraryID]time.Time
+	fetchAutoWg         sync.WaitGroup
+	orgOpMu             sync.Mutex
+	orgAutoMu           sync.Mutex
+	orgAutoClosed       bool
+	orgAutoRunning      map[identity.LibraryID]bool
+	orgAutoPending      map[identity.LibraryID]bool
+	orgAutoPendingMeta  map[identity.LibraryID]bool
+	orgAutoWg           sync.WaitGroup
+	taskMu              sync.Mutex
+	taskCancels         map[string]context.CancelFunc
+	taskPaused          map[string]bool
+	taskVerifyPaused    map[string]bool
+	taskLibs            map[string]identity.LibraryID
+	syncProgMu          sync.Mutex
+	syncProgSubSeq      uint64
+	syncProgSubs        map[uint64]func([]peersync.TransferProgress)
+	syncTaskMu          sync.Mutex
+	syncTasks           map[string]*activeSyncTask
+	subSeq              uint64
+	subs                map[uint64]func()
 }
 
 // NodeStatus summarizes node health and library counts for the UI and API.
@@ -317,18 +318,19 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		}
 	})
 	n.peersync = peersync.NewEngine(peersync.Options{
-		Store:            st,
-		LocalID:          pid,
-		Config:           n.Config,
-		Clock:            clock,
-		IsPlaybackActive: n.IsPlaybackActive,
-		CoverAssetPath:   n.CoverAssetPath,
-		SyncUserdata:     n.syncUserdataForPeer,
-		OnNotify:         n.onPeerSyncNotify,
-		OnWarning:        n.onPeerSyncWarning,
-		OnFileMutated:    n.onPeerSyncFileMutated,
-		OnStateChanged:   n.notify,
-		OnProgress:       n.onPeerSyncProgress,
+		Store:               st,
+		LocalID:             pid,
+		Config:              n.Config,
+		Clock:               clock,
+		IsPlaybackActive:    n.IsPlaybackActive,
+		CoverAssetPath:      n.CoverAssetPath,
+		SyncUserdata:        n.syncUserdataForPeer,
+		OnNotify:            n.onPeerSyncNotify,
+		OnWarning:           n.onPeerSyncWarning,
+		OnFileMutated:       n.onPeerSyncFileMutated,
+		OnStateChanged:      n.notify,
+		OnProgress:          n.onPeerSyncProgress,
+		OnPeerRevokedRemote: func(peerID identity.NodeID) { n.handleRemotePeerRevoked(context.Background(), peerID, "") },
 	})
 	n.peerSrv = peer.NewServer(pid, cfg.DisplayName, st, func(pr storage.PairedPeer) {
 		n.notify()
@@ -337,6 +339,9 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		}
 	})
 	n.peerSrv.SetOnPeerUpdated(n.notify)
+	n.peerSrv.SetOnUnpaired(func(peerID identity.NodeID, displayName string) {
+		n.handleRemotePeerRevoked(context.Background(), peerID, displayName)
+	})
 	n.peerSrv.SetAdvertiseAddrs(cfg.PeerAdvertiseAddrs)
 	n.peerSrv.SetDeviceKind(peer.DefaultDeviceKind())
 	n.peerSrv.SetPreferredAV1EncoderFunc(n.preferredAV1Encoder)

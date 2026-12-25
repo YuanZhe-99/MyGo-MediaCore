@@ -25,21 +25,22 @@ import (
 // Notes: Only Store and LocalID are required; all callbacks default to safe
 // no-ops or standard storage/peer helpers so unit tests stay self-contained.
 type Options struct {
-	Store            *storage.Store
-	LocalID          peer.Identity
-	Config           func() config.NodeConfig
-	Clock            func() time.Time
-	IsPlaybackActive func() bool
-	CoverAssetPath   func(name string) (string, error)
-	SyncUserdata     func(ctx context.Context, peerID identity.NodeID) error
-	OnNotify         func(libraryID identity.LibraryID, kind string)
-	OnWarning        func(guard storage.SyncLibraryGuard)
-	OnFileMutated    func(libraryID identity.LibraryID, absPath string, removed bool)
-	OnStateChanged   func()
-	OnProgress       func([]TransferProgress)
-	ChunkSize        int64
-	ClientFactory    func(localID peer.Identity, remote storage.PairedPeer) *peer.SyncClient
-	TargetOS         string
+	Store               *storage.Store
+	LocalID             peer.Identity
+	Config              func() config.NodeConfig
+	Clock               func() time.Time
+	IsPlaybackActive    func() bool
+	CoverAssetPath      func(name string) (string, error)
+	SyncUserdata        func(ctx context.Context, peerID identity.NodeID) error
+	OnNotify            func(libraryID identity.LibraryID, kind string)
+	OnWarning           func(guard storage.SyncLibraryGuard)
+	OnFileMutated       func(libraryID identity.LibraryID, absPath string, removed bool)
+	OnStateChanged      func()
+	OnProgress          func([]TransferProgress)
+	OnPeerRevokedRemote func(peerID identity.NodeID)
+	ChunkSize           int64
+	ClientFactory       func(localID peer.Identity, remote storage.PairedPeer) *peer.SyncClient
+	TargetOS            string
 }
 
 type syncPairKey struct {
@@ -160,6 +161,18 @@ func (e *Engine) emitWarning(g storage.SyncLibraryGuard) {
 	}
 }
 
+func (e *Engine) notifyRemotePeerRevoked(ctx context.Context, peerID identity.NodeID) {
+	if peerID == "" {
+		return
+	}
+	if e.opts.OnPeerRevokedRemote != nil {
+		e.opts.OnPeerRevokedRemote(peerID)
+		return
+	}
+	e.OnPeerRevoked(ctx, peerID)
+	_ = e.store.RemovePairedPeer(ctx, peerID)
+}
+
 // Startup recovers any interrupted sync_move_journal entries and purges expired
 // sync_recovery records on healthy roots.
 // Notes: Strictly NEVER auto-resumes any paused_warning guard or peer state.
@@ -229,6 +242,13 @@ func (e *Engine) SetPeerLibraryMode(ctx context.Context, libraryID identity.Libr
 	}
 
 	prevPerm, _ := e.store.GetPeerLibraryPermission(ctx, peerID, libraryID)
+	prevRemoteLibID := prevPerm.RemoteLibraryID
+	prevSyncGroupID := prevPerm.SyncGroupID
+	if prevSyncGroupID == "" {
+		if lib, lerr := e.store.GetLibrary(ctx, libraryID); lerr == nil {
+			prevSyncGroupID = lib.SyncGroupID
+		}
+	}
 	var syncGroupID string
 	if normMode == storage.SyncModeSync {
 		if lib, lerr := e.store.GetLibrary(ctx, libraryID); lerr == nil && lib.SyncGroupID != "" {
@@ -247,6 +267,7 @@ func (e *Engine) SetPeerLibraryMode(ctx context.Context, libraryID identity.Libr
 		// initial_dedup_done overwritten by a stale upsert below.
 		st, _, _ := e.store.GetSyncPeerLibraryState(ctx, peerID, libraryID)
 		st.RemoteLibraryID = remoteLibraryID
+		st.LastError = ""
 		if st.State != storage.SyncStatePausedWarning {
 			st.State = storage.SyncStateAwaitingPeer
 		}
@@ -275,19 +296,48 @@ func (e *Engine) SetPeerLibraryMode(ctx context.Context, libraryID identity.Libr
 	case storage.SyncModeStream:
 		st.State = storage.SyncStateStreamOnly
 		st.RemoteLibraryID = ""
+		st.LastError = ""
+		st.ConflictCount = 0
+		st.PendingFiles = 0
+		st.PendingBytes = 0
+		st.InitialDedupDone = false
+		st.LastFileSeq = 0
+		st.LastMetaSeq = 0
 		st.PauseReason = ""
 		st.PauseOriginNodeID = ""
 		st.InitialPlanID = ""
 		st.InitialPlanHash = ""
 		st.InitialPlanJSON = ""
 		_ = e.store.UpsertSyncPeerLibraryState(ctx, st)
+		_ = e.store.ResolvePendingSyncRequestsForPair(ctx, peerID, libraryID, prevRemoteLibID, storage.SyncRequestStatusCancelled)
+		_ = e.store.ResolveSyncTasksForLibrary(ctx, libraryID, "")
+		if prevPerm.SyncMode == storage.SyncModeSync {
+			// Push bilateral unlink so the peer downgrades to Stream symmetrically
+			// instead of getting stranded in half-open Sync (awaiting_peer).
+			e.pushGuardToBindings(ctx, []storage.SyncPeerBinding{{
+				NodeID:          peerID,
+				RemoteLibraryID: prevRemoteLibID,
+				SyncGroupID:     prevSyncGroupID,
+			}}, GuardPayload{
+				State:        storage.SyncStateStreamOnly,
+				LibraryID:    libraryID,
+				SyncGroupID:  prevSyncGroupID,
+				Paused:       false,
+				Action:       GuardActionUnlinked,
+				OriginNodeID: e.localNode,
+			})
+		}
 	case storage.SyncModeSync:
-		if prevPerm.SyncMode == storage.SyncModeSync && (st.RemoteLibraryID != remoteLibraryID || st.State == storage.SyncStateOff || st.State == storage.SyncStateStreamOnly) {
+		if prevPerm.SyncMode == storage.SyncModeSync && (st.RemoteLibraryID != remoteLibraryID || st.State == storage.SyncStateOff || st.State == storage.SyncStateStreamOnly || st.State == storage.SyncStateError) {
 			st.RemoteLibraryID = remoteLibraryID
-			if st.State == storage.SyncStateOff || st.State == storage.SyncStateStreamOnly {
+			st.LastError = ""
+			if st.State == storage.SyncStateOff || st.State == storage.SyncStateStreamOnly || st.State == storage.SyncStateError {
 				st.State = storage.SyncStateAwaitingPeer
 			}
 			_ = e.store.UpsertSyncPeerLibraryState(ctx, st)
+		}
+		if remoteLibraryID != "" {
+			_ = e.store.ResolvePendingSyncRequestsForPair(ctx, peerID, libraryID, remoteLibraryID, storage.SyncRequestStatusAccepted)
 		}
 	}
 
@@ -812,6 +862,7 @@ func (e *Engine) HandleGuardPush(ctx context.Context, caller storage.PairedPeer,
 			st.PauseReason = ""
 			st.PauseOriginNodeID = ""
 			st.PauseGuardRev = payload.GuardRev
+			st.LastError = ""
 			if payload.Reason == storage.GuardReasonLibraryRemoved {
 				// Rebound remote library requires fresh initial dedup/plan.
 				st.InitialDedupDone = false
@@ -824,20 +875,126 @@ func (e *Engine) HandleGuardPush(ctx context.Context, caller storage.PairedPeer,
 			if err := e.store.UpsertSyncPeerLibraryState(ctx, st); err != nil {
 				return err
 			}
+			_ = e.store.ResolveSyncTasksForLibrary(ctx, localLibID, "")
 
 		case GuardActionUnlinked:
-			e.CancelPeerLibrary(caller.NodeID, localLibID)
-			_, _ = e.store.SetPeerLibrarySyncMode(ctx, caller.NodeID, localLibID, storage.SyncModeStream, "", "", true)
-			st.State = storage.SyncStateStreamOnly
-			st.RemoteLibraryID = ""
-			st.PauseReason = ""
-			st.PauseOriginNodeID = ""
-			st.PauseGuardRev = payload.GuardRev
-			if err := e.store.UpsertSyncPeerLibraryState(ctx, st); err != nil {
+			if err := e.applyLocalUnlink(ctx, caller.NodeID, localLibID, payload.GuardRev, true); err != nil {
 				return err
 			}
 		}
 	}
+	e.emitStateChanged()
+	return nil
+}
+
+// applyLocalUnlink cleanly downgrades (peerID, libraryID) to Stream mode on
+// this node without pushing back to peerID (used when processing an inbound
+// GuardActionUnlinked push or reconciling an offline peer unlink).
+// Inputs: cancelActive cancels any in-flight sync pass for (peerID, libraryID)
+// when called externally; pass false when already executing inside that pass.
+func (e *Engine) applyLocalUnlink(ctx context.Context, peerID identity.NodeID, libraryID identity.LibraryID, guardRev int64, cancelActive bool) error {
+	if cancelActive {
+		e.CancelPeerLibrary(peerID, libraryID)
+	}
+	dbCtx := context.WithoutCancel(ctx)
+	e.cleanLibraryStaging(dbCtx, libraryID)
+	if ops, oerr := e.store.ListSyncDeferredOps(dbCtx, libraryID); oerr == nil {
+		for _, op := range ops {
+			if op.PeerNodeID == peerID {
+				_ = e.store.DeleteSyncDeferredOp(dbCtx, libraryID, op.SyncFileID, op.OpKind)
+			}
+		}
+	}
+	prevPerm, _ := e.store.GetPeerLibraryPermission(dbCtx, peerID, libraryID)
+	if _, err := e.store.SetPeerLibrarySyncMode(dbCtx, peerID, libraryID, storage.SyncModeStream, "", "", true); err != nil {
+		return err
+	}
+	st, _, _ := e.store.GetSyncPeerLibraryState(dbCtx, peerID, libraryID)
+	st.State = storage.SyncStateStreamOnly
+	st.RemoteLibraryID = ""
+	st.LastError = ""
+	st.ConflictCount = 0
+	st.PendingFiles = 0
+	st.PendingBytes = 0
+	st.InitialDedupDone = false
+	st.LastFileSeq = 0
+	st.LastMetaSeq = 0
+	st.PauseReason = ""
+	st.PauseOriginNodeID = ""
+	st.InitialPlanID = ""
+	st.InitialPlanHash = ""
+	st.InitialPlanJSON = ""
+	if guardRev > 0 {
+		st.PauseGuardRev = guardRev
+	}
+	if err := e.store.UpsertSyncPeerLibraryState(dbCtx, st); err != nil {
+		return err
+	}
+	_ = e.store.ResolvePendingSyncRequestsForPair(dbCtx, peerID, libraryID, prevPerm.RemoteLibraryID, storage.SyncRequestStatusCancelled)
+	_ = e.store.ResolveSyncTasksForLibrary(dbCtx, libraryID, "")
+	return nil
+}
+
+// reconcileRemotePausedState queries a remote peer's GET /peer/v1/sync/libraries
+// ONLY for a remote-originated paused_warning mirror (st.PauseOriginNodeID ==
+// peerID, never a local guard) so peers that were offline when the remote user
+// clicked Resume or Unlink clear their stale warning automatically on reconnect.
+// Returns: (canProceedSync, wasUnlinked).
+func (e *Engine) reconcileRemotePausedState(ctx context.Context, lib storage.Library, perm storage.PeerLibraryPermission, st storage.SyncPeerLibraryState) (bool, bool) {
+	if st.State != storage.SyncStatePausedWarning {
+		return true, false
+	}
+	// Never auto-resume a local guard; only reconcile remote-originated mirrors.
+	if st.PauseOriginNodeID == "" || st.PauseOriginNodeID == e.localNode || st.PauseOriginNodeID != perm.NodeID {
+		return false, false
+	}
+	peerRec, err := e.store.GetPairedPeer(ctx, perm.NodeID)
+	if err != nil || len(peerRec.EffectiveAddresses()) == 0 {
+		return false, false
+	}
+	cli := e.clientFor(peerRec)
+	defer cli.CloseIdleConnections()
+	var offers SyncLibrariesResponse
+	if err := cli.GetSyncLibraries(ctx, &offers); err != nil {
+		if errors.Is(wrapPeerHTTPError(err), peer.ErrPeerRevoked) {
+			e.notifyRemotePeerRevoked(ctx, perm.NodeID)
+			return false, true
+		}
+		return false, false
+	}
+	syncGroupID := firstNonEmpty(lib.SyncGroupID, perm.SyncGroupID)
+	offer, found := matchRemoteOffer(offers.Libraries, firstLibraryID(perm.RemoteLibraryID, st.RemoteLibraryID), syncGroupID, lib.LibraryID)
+	if found && offer.Guard != nil && offer.Guard.Paused {
+		return false, false // remote library is still paused
+	}
+	if !found || offer.SyncMode != storage.SyncModeSync {
+		// Remote peer unlinked or deleted+unlinked the library while we were offline.
+		_ = e.applyLocalUnlink(ctx, perm.NodeID, lib.LibraryID, 0, false)
+		e.emitStateChanged()
+		return false, true
+	}
+	// Remote guard was manually resumed on the origin node while we were offline.
+	_ = e.HandleGuardPush(ctx, peerRec, GuardPayload{
+		LibraryID:    offer.LibraryID,
+		SyncGroupID:  firstNonEmpty(offer.SyncGroupID, syncGroupID),
+		Paused:       false,
+		Action:       GuardActionResumed,
+		Reason:       st.PauseReason,
+		OriginNodeID: peerRec.NodeID,
+		GuardRev:     st.PauseGuardRev + 1,
+	})
+	return true, false
+}
+
+// ClearPeerLibraryError clears a persisted sync error on (libraryID, peerID),
+// reconciles resolved path conflicts, clears stale sync error tasks for
+// libraryID, and notifies UI subscribers.
+func (e *Engine) ClearPeerLibraryError(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID) error {
+	e.reconcileConflictDeferredOps(ctx, libraryID, peerID)
+	if err := e.store.ClearSyncPeerLibraryError(ctx, peerID, libraryID); err != nil {
+		return err
+	}
+	_ = e.store.ResolveSyncTasksForLibrary(ctx, libraryID, "")
 	e.emitStateChanged()
 	return nil
 }
@@ -876,10 +1033,15 @@ func (e *Engine) SyncCycle(ctx context.Context) error {
 			}
 			st, _, _ := e.store.GetSyncPeerLibraryState(ctx, perm.NodeID, lib.LibraryID)
 			if st.State == storage.SyncStatePausedWarning {
-				continue // #21: never auto-resume paused_warning
+				// #21: never auto-resume local guards, but reconcile remote-originated
+				// mirrors so peers that missed a remote Resume/Unlink while offline catch up.
+				canProceed, _ := e.reconcileRemotePausedState(ctx, lib, perm, st)
+				if !canProceed {
+					continue
+				}
 			}
 			if serr := e.SyncPeerLibrary(ctx, lib.LibraryID, perm.NodeID); serr != nil &&
-				!errors.Is(serr, ErrLibraryPaused) && !errors.Is(serr, ErrPlaybackPaused) && firstErr == nil {
+				!errors.Is(serr, ErrLibraryPaused) && !errors.Is(serr, ErrPlaybackPaused) && !errors.Is(serr, peer.ErrPeerRevoked) && firstErr == nil {
 				firstErr = serr
 			}
 		}
@@ -909,10 +1071,6 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 	if err != nil {
 		return err
 	}
-	if st.State == storage.SyncStatePausedWarning {
-		return ErrLibraryPaused
-	}
-
 	lib, err := e.store.GetLibrary(pctx, libraryID)
 	if err != nil {
 		return err
@@ -920,6 +1078,19 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 	perm, err := e.store.GetPeerLibraryPermission(pctx, peerID, libraryID)
 	if err != nil || perm.SyncMode != storage.SyncModeSync {
 		return nil
+	}
+	if st.State == storage.SyncStatePausedWarning {
+		canProceed, unlinked := e.reconcileRemotePausedState(pctx, lib, perm, st)
+		if unlinked {
+			return nil
+		}
+		if !canProceed {
+			return ErrLibraryPaused
+		}
+		st, _, err = e.store.GetSyncPeerLibraryState(pctx, peerID, libraryID)
+		if err != nil {
+			return err
+		}
 	}
 	peerRec, err := e.store.GetPairedPeer(pctx, peerID)
 	if err != nil {
@@ -949,9 +1120,15 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 	// Preflight remote offers (includes protocolVersion, guards, deleteRecoveryDays).
 	var offers SyncLibrariesResponse
 	if err := cli.GetSyncLibraries(pctx, &offers); err != nil {
+		werr := wrapPeerHTTPError(err)
+		if errors.Is(werr, peer.ErrPeerRevoked) {
+			e.notifyRemotePeerRevoked(pctx, peerID)
+			return peer.ErrPeerRevoked
+		}
 		st.State = storage.SyncStateOffline
 		st.LastError = storage.RedactLog(err.Error())
 		_ = e.store.UpsertSyncPeerLibraryState(pctx, st)
+		e.emitStateChanged()
 		return err
 	}
 	if offers.ProtocolVersion < 2 {
@@ -965,14 +1142,26 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 	offer, found := matchRemoteOffer(offers.Libraries, firstLibraryID(perm.RemoteLibraryID, st.RemoteLibraryID), syncGroupID, libraryID)
 	if found && offer.Guard != nil && offer.Guard.Paused {
 		st.RemoteLibraryID = offer.LibraryID
+		st.LastError = ""
 		_ = e.store.UpsertSyncPeerLibraryState(pctx, st)
 		_ = e.HandleGuardPush(pctx, peerRec, *offer.Guard)
 		return &GuardLockedError{Guard: *offer.Guard}
 	}
 	if !found || EffectiveSyncMode(perm.SyncMode, offer.SyncMode) != storage.SyncModeSync {
+		// If this library was previously mutually synced and the peer has now
+		// switched back to Stream (without a paused guard), converge cleanly to
+		// Stream so offline peers do not stay stranded in half-open Sync.
+		if st.InitialDedupDone || !st.LastSyncAt.IsZero() {
+			if err := e.applyLocalUnlink(pctx, peerID, libraryID, 0, false); err != nil {
+				return err
+			}
+			e.emitStateChanged()
+			return nil
+		}
 		st.State = storage.SyncStateAwaitingPeer
 		st.LastError = ""
 		_ = e.store.UpsertSyncPeerLibraryState(pctx, st)
+		e.emitStateChanged()
 		return nil
 	}
 
@@ -1069,6 +1258,7 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 
 	conflicts, _ := e.store.CountSyncDeferredConflicts(pctx, libraryID)
 	st.ConflictCount = conflicts
+	st.LastError = ""
 	st.LastSyncAt = e.now()
 	switch {
 	case playbackPaused:
@@ -1084,6 +1274,10 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 	}
 	if err := e.store.UpsertSyncPeerLibraryState(pctx, st); err != nil {
 		return err
+	}
+	_ = e.store.ResolvePendingSyncRequestsForPair(pctx, peerID, libraryID, remoteLibID, storage.SyncRequestStatusAccepted)
+	if st.State == storage.SyncStateIdle {
+		_ = e.store.ResolveSyncTasksForLibrary(pctx, libraryID, "")
 	}
 	e.emitStateChanged()
 	return nil
@@ -1239,6 +1433,10 @@ func (e *Engine) pushGuardToBindings(ctx context.Context, bindings []storage.Syn
 
 func (e *Engine) handleSyncRPCFailure(ctx context.Context, peerRec storage.PairedPeer, st *storage.SyncPeerLibraryState, err error) error {
 	werr := wrapPeerHTTPError(err)
+	if errors.Is(werr, peer.ErrPeerRevoked) {
+		e.notifyRemotePeerRevoked(ctx, peerRec.NodeID)
+		return peer.ErrPeerRevoked
+	}
 	var ge *GuardLockedError
 	if errors.As(werr, &ge) {
 		_ = e.HandleGuardPush(ctx, peerRec, ge.Guard)
@@ -1248,6 +1446,7 @@ func (e *Engine) handleSyncRPCFailure(ctx context.Context, peerRec storage.Paire
 		st.State = storage.SyncStateAwaitingPeer
 		st.LastError = ""
 		_ = e.store.UpsertSyncPeerLibraryState(ctx, *st)
+		e.emitStateChanged()
 		return nil
 	}
 	return e.recordSyncError(ctx, st, werr)
@@ -1305,6 +1504,9 @@ func wrapPeerHTTPError(err error) error {
 	}
 	switch he.StatusCode {
 	case http.StatusForbidden:
+		if peer.IsPeerRevokedBody(he.Body) {
+			return peer.ErrPeerRevoked
+		}
 		return ErrSyncForbidden
 	case http.StatusLocked:
 		var gp GuardPayload

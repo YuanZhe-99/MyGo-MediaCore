@@ -1,12 +1,31 @@
-# MyGo-MediaCore
+# MyGo-MediaCore Documentation
 
-Reusable local media, transport and download services.
+MyGo-MediaCore (`github.com/YuanZhe-99/MyGo-MediaCore`) provides domain-neutral local media library storage, non-destructive scanning and organization, loopback and mutual-TLS 1.3 peer streaming, bilateral synchronization, multi-node backups, permanent AV1 optimization, managed FFmpeg and download transfer services, reusable reactive UI components, and Android native bindings for **Windows, macOS, Linux, and Android**.
 
-* [architecture](architecture.md)
-* [downloads](downloads.md)
-* [development](development.md)
-* [third-party](third-party.md)
-* [translation-guide](translation-guide.md)
-* [platform-notes](platform-notes.md)
-* [version-history](version-history.md)
-* [functions/INDEX](functions/INDEX.md)
+`doc/en-us/` is the primary English reference and `doc/zh-cn/` is its complete Simplified Chinese structural mirror.
+
+## Guides and Reference
+
+| Document | Audience | Covers |
+|---|---|---|
+| [user-guide.md](user-guide.md) | Integrators & Operators | Host bootstrap, library management, scanning & template organization, loopback API & streaming, managed FFmpeg & AV1 optimization, mTLS pairing & bilateral sync, downloads, UI panels, Android bindings, diagnostics |
+| [architecture.md](architecture.md) | Developers | Host policy freeze (`domain`), triple-SQLite schema & snapshot upgrade boundary, scanning & root guards, tiered mTLS peer mesh, bilateral sync lifecycle, streaming & AV1 pipeline, mobile & UI bridges |
+| [downloads.md](downloads.md) | Integrators & Developers | Window-local `DownloadPanel` & `DownloadDraft` mounts, mTLS peer delegation protocol & encrypted outbox, managed/external aria2 & direct HTTP execution, `.owner` staging isolation, Android `full` vs. `store` builds |
+| [platform-notes.md](platform-notes.md) | Integrators & Developers | Per-platform OS mechanisms for Windows, macOS, Linux, and Android (zero-overwrite renames, locks, secret stores, autostart, subprocesses, native bridges), verification scope, and real platform limitations |
+| [development.md](development.md) | Developers | Toolchain prerequisites, standalone `GOWORK=off` verification gate, 50,000-row SQLite race deadline, `guard` domain-isolation checks, external `go.work` joint development workflow |
+| [third-party.md](third-party.md) | Integrators & Redistributors | AGPL-3.0-only module license, MIT / BSD-3-Clause / Apache-2.0 library dependencies, and separate optional FFmpeg & aria2 runtime boundaries |
+| [translation-guide.md](translation-guide.md) | Contributors | `tools/checkdocs` structural mirror rules between `doc/en-us/` and `doc/zh-cn/`, host catalog checks, and English–Chinese terminology glossary |
+| [version-history.md](version-history.md) | Integrators & Developers | Release notes and checked Go, MyGo, and MyGo-UI versions across module releases |
+| [functions/INDEX.md](functions/INDEX.md) | Developers | Package-by-package directory of responsibilities and primary exported entry declarations |
+
+## Pinned Upstream and Runtime Versions
+
+| Component | Version | Source of Truth |
+|---|---|---|
+| Module Release | v0.1.8 | Git tags / [version-history.md](version-history.md) |
+| Go | 1.27.5 | `go.mod` |
+| MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.16 | `go.mod` |
+| MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.1.1 | `go.mod` |
+| SQLite Driver (`modernc.org/sqlite`) | v1.64.0 | `go.mod` |
+| FFmpeg (optional managed desktop install) | 9.1 | `ffmpegbin/ffmpegbin.go` (`DesktopVersion`) |
+| aria2 (optional desktop / Android `full` build) | 1.37.0-motrix.28 / 1.37.0 | `download/install.go` / `tools/build_android_aria2.sh` |

@@ -2117,7 +2117,67 @@ func (e *Engine) pullFileChanges(ctx context.Context, cli *peer.SyncClient, libr
 			}
 		}
 	}
+	e.reconcileConflictDeferredOps(ctx, libraryID, peerRec.NodeID)
 	return bytesTransferred, false, nil
+}
+
+// reconcileConflictDeferredOps checks conflict-type sync_deferred_ops rows for
+// libraryID and automatically clears or retries any entry whose blocking
+// condition no longer exists (for example after the file was tombstoned, moved
+// away on disk, or already synced), preventing stale SyncStateConflict badges.
+func (e *Engine) reconcileConflictDeferredOps(ctx context.Context, libraryID identity.LibraryID, peerNode identity.NodeID) {
+	ops, err := e.store.ListSyncDeferredOps(ctx, libraryID)
+	if err != nil || len(ops) == 0 {
+		return
+	}
+	for _, op := range ops {
+		if peerNode != "" && op.PeerNodeID != "" && op.PeerNodeID != peerNode {
+			continue
+		}
+		if op.Reason != DeferredReasonPathConflict &&
+			op.Reason != DeferredReasonInvalidPlatformPath &&
+			op.Reason != DeferredReasonCaseCollision {
+			continue
+		}
+		if _, tombFound, _ := e.store.GetSyncFileTombstone(ctx, libraryID, op.SyncFileID); tombFound {
+			_ = e.store.DeleteSyncDeferredOp(ctx, libraryID, op.SyncFileID, op.OpKind)
+			continue
+		}
+		var payload deferredConflictPayload
+		_ = json.Unmarshal([]byte(op.PayloadJSON), &payload)
+		switch op.OpKind {
+		case "move":
+			mf, found, _ := e.store.GetSyncMediaFileBySyncID(ctx, libraryID, op.SyncFileID)
+			if !found || !mf.Available {
+				_ = e.store.DeleteSyncDeferredOp(ctx, libraryID, op.SyncFileID, op.OpKind)
+				continue
+			}
+			dstRel := normalizeWireRelPath(payload.DstRel)
+			if dstRel == "" || normalizeWireRelPath(mf.RelPath) == dstRel {
+				_ = e.store.DeleteSyncDeferredOp(ctx, libraryID, op.SyncFileID, op.OpKind)
+				continue
+			}
+			if dstAbs, perr := safefs.PathWithinRoot(mf.RootPath, filepath.Join(mf.RootPath, filepath.FromSlash(dstRel))); perr == nil {
+				if _, serr := os.Lstat(dstAbs); errors.Is(serr, os.ErrNotExist) {
+					_, _ = e.executeSingleMove(ctx, libraryID, mf.RootPath, PlannedMove{
+						File:     mf,
+						DstRel:   dstRel,
+						PathRev:  maxInt64(payload.PathRev, mf.PathRev),
+						PathNode: firstNode(mf.PathNode, peerNode),
+						PeerNode: peerNode,
+					})
+				}
+			}
+		case "download":
+			if mf, found, _ := e.store.GetSyncMediaFileBySyncID(ctx, libraryID, op.SyncFileID); found && mf.Available {
+				_ = e.store.DeleteSyncDeferredOp(ctx, libraryID, op.SyncFileID, op.OpKind)
+			}
+		case "delete":
+			if _, found, _ := e.store.GetSyncMediaFileBySyncID(ctx, libraryID, op.SyncFileID); !found {
+				_ = e.store.DeleteSyncDeferredOp(ctx, libraryID, op.SyncFileID, op.OpKind)
+			}
+		}
+	}
 }
 
 // applyRemoteTombstone applies a remote deletion tombstone when

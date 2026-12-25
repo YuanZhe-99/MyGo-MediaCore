@@ -148,8 +148,10 @@ func (s *Server) registerSyncRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/unlink", s.handleSyncUnlinkPeer)
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/sync", s.handleSyncPeerNow)
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel", s.handleSyncCancelPeer)
+	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/clear-error", s.handleSyncClearPeerError)
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/resume", s.handleSyncResumeLibrary)
 	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/resolve-removed", s.handleSyncResolveRemoved)
+	mux.HandleFunc("POST /api/v1/sync/libraries/{libraryID}/dismiss-guard", s.handleSyncDismissGuard)
 	mux.HandleFunc("POST /api/v1/sync/now", s.handleSyncNow)
 	mux.HandleFunc("GET /api/v1/sync/settings", s.handleSyncGetSettings)
 	mux.HandleFunc("PUT /api/v1/sync/settings", s.handleSyncUpdateSettings)
@@ -366,6 +368,33 @@ func (s *Server) handleSyncPeerNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.node.SyncPeerLibraryNow(r.Context(), lid, nid); err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSyncClearPeerError(w http.ResponseWriter, r *http.Request) {
+	lid := identity.LibraryID(r.PathValue("libraryID"))
+	nid := identity.NodeID(r.PathValue("nodeID"))
+	if !identity.ValidID(string(lid)) || !identity.ValidID(string(nid)) {
+		WriteJSONError(w, http.StatusBadRequest, "invalid libraryId or nodeId")
+		return
+	}
+	if err := s.node.ClearSyncPeerLibraryError(r.Context(), lid, nid); err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSyncDismissGuard(w http.ResponseWriter, r *http.Request) {
+	lid := identity.LibraryID(r.PathValue("libraryID"))
+	if !identity.ValidID(string(lid)) {
+		WriteJSONError(w, http.StatusBadRequest, "invalid libraryId")
+		return
+	}
+	if err := s.node.DismissOrphanedLibraryGuard(r.Context(), lid); err != nil {
 		writeSyncError(w, err)
 		return
 	}

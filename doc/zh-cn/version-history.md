@@ -1,5 +1,13 @@
 # 版本历史
 
+## v0.1.8
+
+在 `storage`、`peer`、`peersync`、`core` 与 `server` 中新增双端对称解绑、双向 `sync → stream` 降级收敛、重配对会话重置以及同步错误自动自愈与手动清除能力（无需数据库架构迁移）。
+
+新增已鉴权 `POST /peer/v1/unpair`（`peer.NotifyUnpair` 与 `peer.Server.SetOnUnpaired`）及结构化 `HTTP 403 {"error":"peer_revoked"}` 识别（`peer.IsPeerRevokedBody`），使移除设备时在线对端即时对称解绑，离线对端在证书钉扎连接上收到 `peer_revoked` 后自动清理失效配对并回调宿主通知（`Node.SetPeerRevokedNotifier`），同时双方本地媒体文件均完好保留。新增事务化 `Store.ResetPeerSessionOnPair` 并在 `/peer/v1/pair` 双端调用，确保重新配对时重置残留同步权限、状态、请求、挂起冲突与目录/用户数据游标回到干净的 `stream` 模式，同时保留第一梯队本机手动覆盖地址（并先刷出配对 HTTP 200 响应再触发 `onPaired`，在首次配对同步窗口内跳过误判自动撤销）。将 `sync` 降级回 `stream`（`Engine.SetPeerLibraryMode`、`Node.DowngradePeerAllSyncToStream` 与 `POST /api/v1/peers/{nodeID}/downgrade-stream`）现通过 `/peer/v1/sync/guard` 推送 `GuardActionUnlinked` 实现双方对称降级，并在离线重连读取 `GET /peer/v1/sync/libraries` 时自动收敛，同时清空残留错误、游标与挂起请求。
+
+新增针对卡死同步错误与告警的自愈与显式清理接口：`Store.DismissTask` / `Node.DismissTask`（`DELETE /api/v1/tasks/{taskID}`）、`Store.ClearAttentionTasks` / `Node.ClearAttentionTasks`（`POST /api/v1/tasks/clear-attention`）、同步恢复/解绑/移除设备时自动消解陈旧同步任务（`ResolveSyncTasksForLibrary`）、`Engine.ClearPeerLibraryError` / `Node.ClearSyncPeerLibraryError`（`POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/clear-error`）、`Store.DismissOrphanedLocalGuard` / `Node.DismissOrphanedLibraryGuard`（`POST /api/v1/sync/libraries/{libraryID}/dismiss-guard`）、移除设备时自动裁剪 `sync_library_guards` 中的失效节点引用（`PrunePeerFromSyncGuards`）、拉取周期与待审核处理/忽略时联动清理已解除的路径冲突 `sync_deferred_ops`、仅针对远端来源 `paused_warning` 镜像的离线重连对账（本机磁盘保护绝不自动恢复），以及覆盖目录 + 双向同步库 + 用户数据的完整同步入口 `Node.SyncAllNow`（`FullSyncSummary`）。已核对 Go `1.27.5`、MyGo `v1.0.0-beta.16` 与 `MyGo-UI v0.1.1`，版本未变。
+
 ## v0.1.7
 
 在 `peer`（`netaddr.go`）中新增本地无效地址过滤，直接剔除常见代理 TUN 网卡（`Meta`、`Mihomo`、`Clash`、`sing-box`、`Surge` 及 `/30`–`/32` 点对点代理子网）、RFC 2544 Fake-IP 段（`198.18.0.0/15`）、组网内置 DNS 地址（`100.100.100.100` / `100.100.100.101`）与容器/虚拟机隔离网桥，同时保留物理局域网与有效组网网段（含 macOS `utun` 上的 Tailscale 与 EasyTier 网段）。新增经本机核验的 mDNS（`<hostname>.local`）、Tailscale MagicDNS（经本机 `100.100.100.100:53` PTR 及 CLI 兜底获取 `*.ts.net`）与 EasyTier MagicDNS（经本机 `100.100.100.101:53` PTR、`easytier-cli` 兜底及接收端本地 PTR 补全获取 `*.et.net` / 自定义后缀）域名自动识别，以及穿透代理 Fake-IP 劫持的双向 TLS 拨号器。新增 `media.db` 第 21 步迁移，将 `paired_peers` 拆分为第一梯队本机手动覆盖（`manual_addresses_json`）与第二/三梯队对端分享手动或自动识别端点（`remote_endpoints_json`，迁移时直接清理 Fake-IP / 保留段并将历史域名无损保留为手动），同步增加二维码 `<= 340` 字节截断保护、本机对外手动地址或网卡变更时的 `POST /peer/v1/device/endpoints` 主动推送、严格的 `第一梯队 > 第二梯队 > 第三梯队` 选路与跨梯队故障切换、本机 IP 碰撞与证书冲突自动地址直接剔除、`POST /api/v1/peers/endpoints/refresh`、`PUT /api/v1/peers/{nodeID}/addresses` 的 `manualAddresses` 支持及 `Node.ExportDiagnosticsBundle` 脱敏 `localEndpointCounts`。已升级 MyGo 至 `v1.0.0-beta.16`；已核对 Go `1.27.5` 与 `MyGo-UI v0.1.1`，版本未变。

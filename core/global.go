@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -54,6 +55,12 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 		}
 	}
 	if err != nil {
+		if errors.Is(err, peer.ErrPeerRevoked) {
+			if !shouldSkipAutoRevoke(ctx) {
+				n.handleRemotePeerRevoked(ctx, peerNodeID, rec.DisplayName)
+			}
+			return 0, peer.ErrPeerRevoked
+		}
 		_ = n.store.SetPeerOnline(ctx, peerNodeID, false)
 		n.notify()
 		return 0, err

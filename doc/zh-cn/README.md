@@ -1,12 +1,31 @@
-# MyGo-MediaCore
+# MyGo-MediaCore 文档
 
-可复用的本地媒体、传输与下载服务。
+MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）面向 **Windows、macOS、Linux 与 Android** 提供领域中立的本地媒体库存储、无损增量扫描与模板整理、本机回环及双向 TLS 1.3 对等节点串流、双向媒体库同步、多节点备份、永久 AV1 转码优化、私有托管 FFmpeg 与下载传输服务、可复用响应式界面组件及 Android 原生桥接能力。
 
-* [architecture](architecture.md)
-* [downloads](downloads.md)
-* [development](development.md)
-* [third-party](third-party.md)
-* [translation-guide](translation-guide.md)
-* [platform-notes](platform-notes.md)
-* [version-history](version-history.md)
-* [functions/INDEX](functions/INDEX.md)
+`doc/en-us/` 为权威英文参考文档，`doc/zh-cn/` 为与之结构完全对应的简体中文镜像。
+
+## 指南与参考目录
+
+| 文档 | 适用读者 | 内容概览 |
+|---|---|---|
+| [user-guide.md](user-guide.md) | 宿主接入方与运维人员 | 宿主初始化流程、媒体库管理、增量扫描与模板整理、本机 API 与串流播放、托管 FFmpeg 与 AV1 优化、mTLS 配对与双向同步、下载视图挂载、Android 接入、快照与诊断导出 |
+| [architecture.md](architecture.md) | 开发者 | 宿主策略冻结（`domain`）、三库物理隔离与快照升级边界、扫描与根目录保护、分层 mTLS 对等网络、双向同步生命周期、串流与 AV1 流水线、移动端与 UI 桥接 |
+| [downloads.md](downloads.md) | 宿主接入方与开发者 | 窗口级 `DownloadPanel` 与 `DownloadDraft` 挂载、mTLS 远端委派协议与加密待发队列、托管/外部 aria2 与 HTTP 直链执行、`.owner` 暂存归属隔离、Android `full` 与 `store` 双渠道构建 |
+| [platform-notes.md](platform-notes.md) | 宿主接入方与开发者 | Windows、macOS、Linux 与 Android 各平台底层系统机制（零覆盖重命名、目录锁、凭据存储、登录自启、子进程与原生桥接）、验证范围及真实平台限制 |
+| [development.md](development.md) | 开发者 | 工具链前置条件、`GOWORK=off` 独立验证门禁、5 万行级 SQLite 竞态测试时限、`guard` 领域隔离检查、仓外 `go.work` 联调规范 |
+| [third-party.md](third-party.md) | 宿主接入方与分发方 | AGPL-3.0-only 模块许可边界、MIT / BSD-3-Clause / Apache-2.0 依赖项及可选独立 FFmpeg 与 aria2 运行时分发义务 |
+| [translation-guide.md](translation-guide.md) | 贡献者 | `tools/checkdocs` 中英目录结构镜像校验规则、宿主多语言目录检查及英中术语对照表 |
+| [version-history.md](version-history.md) | 宿主接入方与开发者 | 各发行版本变更记录及每次核对的 Go、MyGo 与 MyGo-UI 版本 |
+| [functions/INDEX.md](functions/INDEX.md) | 开发者 | 全仓各包职责说明与核心导出入口索引 |
+
+## 固定上游与运行时版本
+
+| 组件 | 版本 | 版本来源 |
+|---|---|---|
+| 模块当前发行标签 | v0.1.8 | Git 标签 / [version-history.md](version-history.md) |
+| Go | 1.27.5 | `go.mod` |
+| MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.16 | `go.mod` |
+| MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.1.1 | `go.mod` |
+| SQLite 驱动 (`modernc.org/sqlite`) | v1.64.0 | `go.mod` |
+| FFmpeg（桌面端可选私有托管安装） | 9.1 | `ffmpegbin/ffmpegbin.go` (`DesktopVersion`) |
+| aria2（桌面端可选安装 / Android `full` 构建） | 1.37.0-motrix.28 / 1.37.0 | `download/install.go` / `tools/build_android_aria2.sh` |

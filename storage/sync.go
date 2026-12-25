@@ -2697,3 +2697,161 @@ func scanPeerLibraryPermissions(rows *sql.Rows) ([]PeerLibraryPermission, error)
 	}
 	return out, rows.Err()
 }
+
+// PrunePeerFromSyncGuards removes peerNode from every sync_library_guards
+// PeerBindings snapshot and deletes any orphaned library_removed guard that no
+// longer references any remaining paired peer.
+func (s *Store) PrunePeerFromSyncGuards(ctx context.Context, peerNode identity.NodeID) error {
+	if peerNode == "" {
+		return nil
+	}
+	guards, err := s.ListSyncLibraryGuards(ctx, false)
+	if err != nil {
+		return err
+	}
+	for _, g := range guards {
+		kept := make([]SyncPeerBinding, 0, len(g.PeerBindings))
+		changed := false
+		for _, b := range g.PeerBindings {
+			if b.NodeID == peerNode {
+				changed = true
+				continue
+			}
+			kept = append(kept, b)
+		}
+		if !changed {
+			continue
+		}
+		if g.Reason == GuardReasonLibraryRemoved && len(kept) == 0 {
+			if err := s.DeleteSyncLibraryGuard(ctx, g.LibraryID); err != nil {
+				return err
+			}
+			continue
+		}
+		g.PeerBindings = kept
+		if err := s.UpsertSyncLibraryGuard(ctx, g); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DismissOrphanedLocalGuard deletes a paused sync_library_guards row for
+// libraryID when zero active sync peers remain bound to that library (for
+// example after the user removed all previously synced peer devices).
+// Returns: nil if dismissed, or an error if active sync peers still depend on it.
+func (s *Store) DismissOrphanedLocalGuard(ctx context.Context, libraryID identity.LibraryID) error {
+	g, found, err := s.GetSyncLibraryGuard(ctx, libraryID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	bindings, _ := s.SnapshotLibraryPeerBindings(ctx, libraryID)
+	if len(bindings) > 0 {
+		return errors.New("storage: library still has active sync peers")
+	}
+	for _, b := range g.PeerBindings {
+		if paired, _ := s.isPairedPeer(ctx, b.NodeID); paired {
+			return errors.New("storage: guard still references paired peers")
+		}
+	}
+	return s.DeleteSyncLibraryGuard(ctx, libraryID)
+}
+
+// ClearSyncPeerLibraryError clears last_error on (nodeID, libraryID) and
+// transitions stale error/offline (or zero-conflict) states back to their
+// clean baseline state without altering paused_warning safety guards.
+func (s *Store) ClearSyncPeerLibraryError(ctx context.Context, nodeID identity.NodeID, libraryID identity.LibraryID) error {
+	st, found, err := s.GetSyncPeerLibraryState(ctx, nodeID, libraryID)
+	if err != nil || !found {
+		return err
+	}
+	if st.State == SyncStatePausedWarning {
+		return nil
+	}
+	conflicts, _ := s.CountSyncDeferredConflicts(ctx, libraryID)
+	st.ConflictCount = conflicts
+	st.LastError = ""
+	perm, _ := s.GetPeerLibraryPermission(ctx, nodeID, libraryID)
+	switch st.State {
+	case SyncStateError, SyncStateOffline:
+		switch {
+		case perm.SyncMode != SyncModeSync:
+			st.State = SyncStateStreamOnly
+		case conflicts > 0:
+			st.State = SyncStateConflict
+		case st.InitialDedupDone:
+			st.State = SyncStateIdle
+		case perm.RemoteLibraryID != "" || st.RemoteLibraryID != "":
+			st.State = SyncStateAwaitingInitialPlan
+		default:
+			st.State = SyncStateAwaitingPeer
+		}
+	case SyncStateConflict:
+		if conflicts == 0 {
+			if perm.SyncMode != SyncModeSync {
+				st.State = SyncStateStreamOnly
+			} else if st.InitialDedupDone {
+				st.State = SyncStateIdle
+			} else {
+				st.State = SyncStateAwaitingInitialPlan
+			}
+		}
+	}
+	return s.UpsertSyncPeerLibraryState(ctx, st)
+}
+
+// DeleteSyncDeferredConflictByKey removes conflict-type sync_deferred_ops rows
+// associated with a resolved or dismissed sync_path_conflict review item and
+// reconciles conflict_count/state on all sync_peer_library_state rows for libraryID.
+func (s *Store) DeleteSyncDeferredConflictByKey(ctx context.Context, libraryID identity.LibraryID, mediaID identity.MediaID, conflictKey string) error {
+	var syncFileID string
+	if parts := strings.Split(strings.TrimSpace(conflictKey), ":"); len(parts) >= 4 {
+		if libraryID == "" {
+			libraryID = identity.LibraryID(parts[1])
+		}
+		syncFileID = strings.TrimSpace(parts[2])
+	}
+	if libraryID == "" {
+		return nil
+	}
+	if syncFileID != "" {
+		if _, err := s.mediaDB.ExecContext(ctx, `
+			DELETE FROM sync_deferred_ops
+			WHERE library_id = ? AND sync_file_id = ? AND reason != ?`,
+			string(libraryID), syncFileID, DeferredReasonEncodeDiffKeepLocal); err != nil {
+			return err
+		}
+	} else if mediaID != "" {
+		if _, err := s.mediaDB.ExecContext(ctx, `
+			DELETE FROM sync_deferred_ops
+			WHERE library_id = ? AND reason != ?
+			  AND sync_file_id IN (SELECT sync_file_id FROM media_files WHERE library_id = ? AND media_id = ? AND sync_file_id != '')`,
+			string(libraryID), DeferredReasonEncodeDiffKeepLocal, string(libraryID), string(mediaID)); err != nil {
+			return err
+		}
+	}
+	conflicts, _ := s.CountSyncDeferredConflicts(ctx, libraryID)
+	states, err := s.ListSyncPeerLibraryStatesByLibrary(ctx, libraryID)
+	if err != nil {
+		return err
+	}
+	for _, st := range states {
+		if st.ConflictCount == conflicts && !(conflicts == 0 && st.State == SyncStateConflict) {
+			continue
+		}
+		st.ConflictCount = conflicts
+		if conflicts == 0 && st.State == SyncStateConflict {
+			st.LastError = ""
+			if st.InitialDedupDone {
+				st.State = SyncStateIdle
+			} else {
+				st.State = SyncStateAwaitingInitialPlan
+			}
+		}
+		_ = s.UpsertSyncPeerLibraryState(ctx, st)
+	}
+	return nil
+}

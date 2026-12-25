@@ -549,7 +549,7 @@ func FetchCatalogManifestWithName(ctx context.Context, localID Identity, localNa
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
-		return CatalogManifestResponse{}, fmt.Errorf("peer: catalog manifest denied (403)")
+		return CatalogManifestResponse{}, fmt.Errorf("%w: catalog manifest denied (403)", ErrPeerRevoked)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return CatalogManifestResponse{}, fmt.Errorf("peer: catalog manifest HTTP %d", resp.StatusCode)
@@ -588,7 +588,7 @@ func FetchCatalogSnapshot(ctx context.Context, localID Identity, peerRec storage
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
-		return CatalogSnapshotResponse{}, fmt.Errorf("peer: catalog snapshot denied (403)")
+		return CatalogSnapshotResponse{}, fmt.Errorf("%w: catalog snapshot denied (403)", ErrPeerRevoked)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return CatalogSnapshotResponse{}, fmt.Errorf("peer: catalog snapshot HTTP %d", resp.StatusCode)
@@ -619,7 +619,7 @@ func FetchCatalogChanges(ctx context.Context, localID Identity, peerRec storage.
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
-		return CatalogChangesResponse{}, fmt.Errorf("peer: catalog access denied (403)")
+		return CatalogChangesResponse{}, fmt.Errorf("%w: catalog access denied (403)", ErrPeerRevoked)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return CatalogChangesResponse{}, fmt.Errorf("peer: catalog changes HTTP %d", resp.StatusCode)

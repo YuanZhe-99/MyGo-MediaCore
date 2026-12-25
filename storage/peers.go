@@ -839,6 +839,49 @@ func (s *Store) isPairedPeer(ctx context.Context, peerNode identity.NodeID) (boo
 	return err == nil, err
 }
 
+// ResetPeerSessionOnPair resets any leftover sync permissions, state cursors,
+// pending requests, deferred operations, catalog cursors, and userdata cursors
+// for p.NodeID before upserting p during a fresh pairing handshake.
+// Notes: Preserves any user-configured Tier 1 manual addresses if a prior row
+// existed, while guaranteeing both sides start symmetrically in clean "stream"
+// mode with zero stale split-brain Sync bindings or cursors.
+func (s *Store) ResetPeerSessionOnPair(ctx context.Context, p PairedPeer) error {
+	if !identity.ValidID(string(p.NodeID)) {
+		return fmt.Errorf("storage: invalid nodeID %q", p.NodeID)
+	}
+	tx, err := s.mediaDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_deferred_ops WHERE peer_node_id = ?`, string(p.NodeID)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_requests WHERE peer_node_id = ? OR source_node_id = ?`, string(p.NodeID), string(p.NodeID)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_peer_library_state WHERE node_id = ?`, string(p.NodeID)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM peer_library_permissions WHERE node_id = ?`, string(p.NodeID)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE paired_peers SET granted_perm_version = granted_perm_version + 1 WHERE node_id = ?`, string(p.NodeID)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = s.PrunePeerFromSyncGuards(ctx, p.NodeID)
+	if err := s.RevokePeer(ctx, p.NodeID); err != nil {
+		return err
+	}
+	if _, err := s.userdataDB.ExecContext(ctx, `DELETE FROM userdata_peer_cursors WHERE node_id = ?`, string(p.NodeID)); err != nil {
+		return err
+	}
+	return s.UpsertPairedPeer(ctx, p)
+}
+
 // UpsertPairedPeer records or updates a paired peer node in media.db,
 // enables personal-data sync automatically, seeds default stream/AV1/download
 // permissions for all existing regular local libraries, and initializes its
@@ -1311,6 +1354,7 @@ func (s *Store) UpdatePeerDisplayName(ctx context.Context, nodeID identity.NodeI
 }
 
 // RemovePairedPeer deletes a peer's trust record, its per-library permissions,
+// prunes any orphaned sync library guard bindings referencing peerNode,
 // and purges all its cached catalog entries, cursors, metadata cache, and
 // orphaned peer-originated user data for works no longer held locally or by
 // another remaining peer.
@@ -1324,6 +1368,7 @@ func (s *Store) RemovePairedPeer(ctx context.Context, peerNode identity.NodeID) 
 	if _, err := s.mediaDB.ExecContext(ctx, `DELETE FROM paired_peers WHERE node_id = ?`, string(peerNode)); err != nil {
 		return err
 	}
+	_ = s.PrunePeerFromSyncGuards(ctx, peerNode)
 	if err := s.RevokePeer(ctx, peerNode); err != nil {
 		return err
 	}

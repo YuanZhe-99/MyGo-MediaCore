@@ -1,27 +1,47 @@
 # 平台说明
 
-## 托管 FFmpeg 安装、发现与诊断导出
+MyGo-MediaCore 将 **Windows、macOS、Linux 与 Android** 均作为一等目标平台支持。本文汇总各操作系统的底层集成机制、运行时二进制发现路径、自动化验证覆盖范围以及真实的平台能力边界。
 
-在 Windows ARM64 上，`ffmpegbin` 单元测试验证了自定义路径、私有托管 `<dataDir>/bin`、`PATH` 与系统/注册表目录的查找优先级、`.zip` 与 `.tar.xz` 解压、SHA-256 校验失败拒绝、路径穿越拒绝、可执行文件头校验与仅删私有文件的边界；`TestLiveManagedFFmpegInstall` 实网验证了固定 `BtbN/FFmpeg-Builds` `winarm64` FFmpeg 9.1 归档下载、SHA-256 校验、PE ARM64 格式验证、`ffmpeg -version` 执行、同目录 `ffprobe` 与完整卸载。`core` 单元测试验证了 `SetFFmpegPath` 持久化以及包含脱敏 FFmpeg/编码器探测详情与近期任务的 `ExportDiagnosticsBundle` 导出。
+## 跨平台能力矩阵
 
-## Windows AV1 编码器探测与配对默认授权
+| 能力项 | Windows (`amd64`、`arm64`) | macOS (`arm64`、`amd64`) | Linux (`amd64`、`arm64`) | Android (`arm64`、API 29+) |
+|---|---|---|---|---|
+| **零覆盖原子重命名（`safefs`）** | `MoveFileExW`（`flags == 0`，不传 `MOVEFILE_REPLACE_EXISTING`） | `renameatx_np` / `renamex_np`（`RENAME_EXCL`） | `renameat2`（`RENAME_NOREPLACE`，在旧文件系统上自动回退硬链接/状态校验） | 应用私有目录内使用 Linux 内核 `renameat2`（`RENAME_NOREPLACE`）；外部目录树通过 SAF 流式写入与 SHA-256 校验导出 |
+| **数据目录排他锁（`platform.LockDataDir`）** | 内核级 `LockFileEx`（`LOCKFILE_EXCLUSIVE_LOCK \| LOCKFILE_FAIL_IMMEDIATELY`） | `flock(LOCK_EX \| LOCK_NB)` | `flock(LOCK_EX \| LOCK_NB)` | 单进程应用沙盒（无需跨守护进程目录锁） |
+| **原生系统凭据存储（`platform.SecretStore`）** | Windows 凭据管理器（Credential Manager） | macOS 钥匙串（Keychain） | D-Bus Secret Service（`libsecret`） | Android Keystore（`androidhost.Host.MasterKey` 与 MyGo 凭据接口） |
+| **用户态登录自启（`platform`）** | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/<LaunchLabel>.plist` | `~/.config/autostart/<DesktopFile>`（XDG 规范） | 由 Android Activity 与前台服务生命周期托管 |
+| **托管 FFmpeg 9.1 安装（`ffmpegbin.Install`）** | `FFmpeg-Builds` `.zip`（`win64` / `winarm64`，校验 PE 架构头） | Martin Riedl `.zip`（`arm64` / `amd64`，校验 Mach-O CPU 头） | `FFmpeg-Builds` `.tar.xz`（`linux64` / `linuxarm64`，校验 ELF 架构头） | 不在移动端安装（Android 使用原生 MediaCodec / Media3 播放，并将 AV1 编码任务委派给桌面节点） |
+| **AV1 编码器探测（`optimizer.ProbeEncoders`）** | `av1_nvenc`、`av1_qsv`、`av1_amf`、`libsvtav1`、`libaom-av1` | `libsvtav1`、`libaom-av1`（及当前 FFmpeg 包含的硬件编码器） | `av1_nvenc`、`av1_qsv`、`av1_amf`、`libsvtav1`、`libaom-av1` | 协同调用已配对桌面节点（`can_av1`）；本机通过 `androidhost.Host.Decoders` 探测 MediaCodec 硬解能力 |
+| **下载执行引擎（`download`）** | 私有托管/自定义/PATH 下的 Motrix `aria2c.exe`（`1.37.0-motrix.28`，PE 校验）、外部 RPC、HTTP 直链、节点委派 | 私有托管/自定义/Homebrew/PATH 下的 Motrix `aria2c`（Mach-O 校验）、外部 RPC、HTTP 直链、节点委派 | 私有托管/自定义/系统前缀/PATH 下的 Motrix `aria2c`（ELF 校验）、外部 RPC、HTTP 直链、节点委派 | `full` 渠道：内置 16 KB 对齐 Bionic PIE `aria2c`（`1.37.0`）；`store` 渠道（`-tags=store`）：HTTP 直链与节点委派 |
 
-在 Windows ARM64 上，通过模拟 FFmpeg 二进制文件的确定性单元测试验证了 `ProbeEncoders` 使用 `256x256` 合成帧、并发探测、硬件原生 `nv12` 8-bit 回退、`av1_nvenc`（`-rc vbr -cq`）与 `av1_amf`（`-rc cqp -qp_i -qp_p`）显式码率控制参数以及 `HideWindow` 子进程隐藏；因当前 Windows ARM64 机器无 NVIDIA/AMD 独立显卡，真实显卡硬件编码尚待实体 Windows GPU 设备验证。配对后默认串流、下载、个人资料同步、桌面 AV1 协作、同步请求重试/取消/多地址故障切换以及最多保留 7 份本地快照的自动清理均在 Windows ARM64 上通过 Go 单元与双节点回环测试。
+## Windows
 
-## 媒体库浏览和 Android 播放调节
+- **全程零提权运行与隐藏子进程窗口**：包括用户态登录自启（在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 写入带 `--mygo-opened-at-login` 参数的启动项）、`<dataDir>\bin` 下的私有 FFmpeg 与 aria2 托管安装，以及本机回环/双向 TLS 服务在内，所有桌面功能均无需管理员权限。`probe`、`ffmpegbin`、`streaming`、`peer`、`optimizer` 与 `download` 拉起的所有子进程统一附加 `CREATE_NO_WINDOW`（`ffmpegbin.HideWindow`），确保后台编码探测、实时转码与下载 RPC 进程绝不弹出闪烁的控制台黑框。
+- **实时读取注册表与包管理器路径**：当用户在宿主运行期间通过 WinGet、Scoop、Chocolatey 或安装包新安装了 FFmpeg 时，`ffmpegbin` 会直接读取注册表 `HKCU\Environment` 与 `HKLM\...\Session Manager\Environment` 中的最新 `Path` 以及常见包管理器安装目录，无需注销或重启系统会话即可立即识别。
+- **硬件 AV1 编码器并发探测**：`optimizer.ProbeEncoders` 采用 `256x256` 合成测试帧并发实测各候选编码器（满足 NVIDIA NVENC 最小宽度 145 像素与 AMD AMF 64×16 VCN 宏块尺寸下限），在显卡不支持 10-bit `p010le` 时自动回退测试硬件原生 8-bit `nv12`，并显式传入各厂商所需的码率控制参数（`av1_nvenc` 使用 `-rc vbr -cq`，`av1_amf` 使用 `-rc cqp -qp_i -qp_p`，`av1_qsv` 使用 `-global_quality`）。
+- **跨平台相对路径合规校验**：`safefs.ValidateRelPathForTargetOS` 在本机整理与跨系统同步入库时统一拦截 Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9`）、末尾句点或空格以及非法路径字符。
 
-两个已配对的 Windows ARM64 节点验证了名称和年份排序、未知年份处理、随机翻页稳定性、AV1 与媒体库、搜索和片商组合筛选、未授权库拒绝访问，以及 26 条本地作品的分页边界。Android 16 ARM64 模拟器浏览了 Windows 节点上的两个库、选择片商并播放 150 秒的 AVC/AAC 测试图。窗口亮度达到 82%，退出时恢复原系统值。播放器音量为 56% 时，Android 报告左右声道各 −5 dB。两个渠道的调试 APK 和 AAB 均通过原生检查，full 复用已验证的引擎。未测试实体设备。
+## macOS
 
-## 下载与设置分离
+- **原子防覆盖文件操作与 LaunchAgents 自启**：`safefs` 在 APFS 与 HFS+ 卷上调用带 `RENAME_EXCL` 标志的 `renameatx_np`，从内核层面杜绝并发整理、同步写入或下载入库覆盖既有文件。用户态登录自启会在 `~/Library/LaunchAgents/<LaunchLabel>.plist` 生成权限为 `0600` 的配置文件，并以 `--mygo-opened-at-login` 参数静默启动应用包可执行文件。
+- **包管理目录自动发现与 Mach-O 架构核验**：即使图形应用从 Finder 启动导致环境变量 `PATH` 被精简，`ffmpegbin` 与 `download.FindEngine` 仍会自动检查 Apple silicon（`/opt/homebrew/bin`）与 Intel（`/usr/local/bin`、`/opt/local/bin`）常用前缀。私有托管安装器在启用可执行文件前严格核验 Mach-O `TypeExec` 类型与目标 CPU 架构（`CpuArm64` 或 `CpuAmd64`）。
+- **组网 `utun` 网卡精准保留**：macOS 上 Tailscale、EasyTier 与各类代理工具均使用 `utun*` 接口名。`peer` 不会一刀切屏蔽 `utun*`，而是结合网段掩码（剔除 `/30`–`/32` 微型点对点代理隧道）与 RFC 2544 Fake-IP 段（`198.18.0.0/15`）精准过滤代理虚拟网卡，同时完整保留有效的 Tailscale（`100.64.0.0/10`）与 EasyTier 虚拟组网地址。
 
-在 Windows ARM64 上，`TestSeparateDownloads` 先在队列中检测到内嵌设置开关。分开挂载后，查看设置再返回仍保留未提交的链接，提交后只生成一条任务。筛选暂停任务不改变存储状态。`TestMobilePreferences` 模拟只支持直链的移动设备，保存 Wi-Fi 选项后重新读取并核对。原组合面板的后台切换、继续、取消和清除测试仍通过。
+## Linux
 
-## 模块联调 · 2026-12-19
+- **桌面端与无头/容器部署兼顾**：`safefs` 优先调用 `renameat2(AT_FDCWD, ..., RENAME_NOREPLACE)`，当目标挂载点为不支持该系统调用的旧式网络共享或 FUSE 文件系统（返回 `ENOSYS` 或 `EINVAL`）时自动无缝回退至硬链接与状态核验流程。在未运行 D-Bus Secret Service（`libsecret`）的无头服务器或 Docker 容器中，`platform.SecretStore.IsAvailable()` 通过无副作用的只读探测安全判断凭据后端是否可用，`server.NewWithToken` 则支持直接注入不少于 32 字符的纯内存运维 Bearer 令牌。
+- **容器与虚拟化网桥自动剔除**：`peer` 在收集本机第三梯队自动端点时，除剔除代理 TUN 网卡外，还会自动排除容器与虚拟机内部网桥（`docker0`、`br-*`、`veth*`、`virbr*`、`cni*`、`flannel*`、`cali*`、`lxcbr*`、`podman*`），确保仅向外通告可路由的物理局域网与有效组网地址。
+- **纯 Go `.tar.xz` 托管解压**：Linux 端私有托管 FFmpeg 9.1 归档（来自 `FFmpeg-Builds` 的 `.tar.xz`）使用纯 Go 实现的 `github.com/ulikunitz/xz` 流式解压，不依赖系统预装 `xz` 命令，并在原子落盘前校验 SHA-256 摘要及 ELF `EM_X86_64` / `EM_AARCH64` 机器头。
 
-Windows 和 Linux ARM64 实测私有安装、RPC 鉴权、独立的外部引擎和托管进程中断后重试。两个配对节点验证按库授权、在线传输、离线补发与受保护的范围读取。在 Linux 隔离网络中，两个 aria2 进程通过磁力链接传输了 4,372,373 字节样片。做种时库内文件和暂存文件的 inode 相同。远端读取 4,096 字节返回 HTTP 206，与源文件一致。两个节点运行于同一台主机。
+## Android
 
-API 36 ARM64 模拟器运行 full 版前台服务和原生进程，随后覆盖安装 store 版并完成直链下载。两个 APK 均通过签名与 16 KB ZIP 对齐检查，另逐项检查 APK 和应用包的 ELF 文件头。跨渠道更新后保留原件，使用持久的文档树授权生成摘要一致的副本。无线网络变化和服务超时在调度层模拟。
+- **原生播放、窗口亮度与独立音量控制（`androidhost`）**：`ExoPlayerView` 通过 `ui.NativeView` 将 AndroidX Media3 `1.5.1` 原生播放器直接嵌入 MyGo 界面树，支持本机回环 mTLS HTTP Range 直连与实时转码流播放、音轨/字幕切换以及全屏刘海区沉浸延展（`Host.SetImmersive`）。`Host.SystemBrightness` 与 `Host.SetWindowBrightness` 仅调节当前窗口的 `WindowManager.LayoutParams.screenBrightness`（`1–100%`，传负值恢复跟随系统），`ExoPlayerView.SetVolume` 仅调节当前播放器实例增益（`0–100%`）；两者均在 Android 主线程执行，无需 `WRITE_SETTINGS` 权限，也不会污染系统全局亮度与媒体音量。
+- **硬解能力探测、折叠姿态与硬件密钥库**：`Host.Decoders` 枚举 `MediaCodecList` 中的 AV1、HEVC 与 H.264 8-bit/10-bit 软硬件解码器，供 `resolver` 在设备具备硬解时优先选择直连播放；`Host.WatchPosture` 接入 Jetpack Window `1.4.0` 实时推送 `FoldingFeature` 铰链区域以适配折叠屏与平板分栏；`Host.DynamicPalette` 提取 Android 12+ Material You 动态色板；`Host.MasterKey` 使用 Android Keystore 封装 32 字节主密钥；`Host.AuthenticateDevice` 调用系统生物识别与锁屏凭据验证；`Host.ScanQRCode` 提供内置 ZXing 配对扫码界面。
+- **移动端轻量节点定位与传输边界（`download/transferhost`）**：移动设备在对等网络中作为轻量客户端运行（`mediagui.IsMobilePeer` / `storage.ErrMobileSyncUnsupported`），完整支持远端媒体库浏览、直连/实时转码串流、个人资料操作日志同步以及本机与远端委派下载，但不参与桌面端之间的双向全量文件镜像（`sync`），以保护手机闪存空间与续航。`transferhost.Host` 默认启用仅限 Wi-Fi 传输，仅在本地传输活跃时开启数据同步前台服务并在系统服务时限到达时安全暂停，将本机下载库与可清理的离线播放缓存物理隔离，并支持经 SAF 持久化目录树校验导出归档副本。
+- **16 KB 页大小对齐与双渠道构建**：`tools/build_android_aria2.sh` 将 `aria2 1.37.0`、`OpenSSL 3.5.10` 与 `zlib 1.3.1` 编译为符合 Android 15+ / API 36 要求的 16 KB ELF 加载段对齐 Bionic PIE 可执行文件供 `full` 渠道打包；`store` 渠道则通过 `-tags=store` 彻底剔除该二进制程序以满足应用商店合规要求。
 
-Windows ARM64 通过宿主构建、合成历史三库升级及回滚和四语桌面、手机、折叠屏、平板离屏渲染。WSL Debian ARM64 通过两个真实无头进程的固定证书双向 TLS、重启、范围请求与备份测试。FFmpeg 7.1.6 通过实时转码和两次 `libsvtav1` CPU 编码，SSIM 为 0.9945 / 0.99。已查原生绑定并模拟播放器调用。本轮尚未验证 Android 真机生命周期、Keystore、硬件编码、VMAF 和 macOS。
+## 验证范围与平台限制
 
-持续集成覆盖 Linux、Windows 和 macOS。交叉编译只检查构建兼容性。设备与系统实测单独记录。
+- **持续集成门禁（`Verify` 工作流）**：在 `ubuntu-latest`、`windows-latest` 与 `macos-latest` 三大平台上全程以 `GOWORK=off` 运行 `gofmt -l .`、`go mod tidy -diff`、`go vet ./...`、`go test ./...`、`go test -race -timeout=45m ./...`（完整覆盖两项 5 万行级 SQLite 规模测试）、`CGO_ENABLED=0 go test ./...`、`go run ./tools/checkdocs` 与 `go tool mygo vet .`。
+- **Go 竞态检测器（`-race`）支持范围**：支持在开启 CGO 的 `linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64` 与 `windows/amd64` 目标上运行。由于 Go 官方工具链暂不支持 `windows/arm64` 原生 `-race`，在 Windows ARM64 设备上开发时可通过 WSL2 Linux 或 x64 CI 运行器执行竞态检测。
+- **依赖真实硬件或图形会话的路径**：独立显卡硬件 AV1 编码（`av1_nvenc`、`av1_qsv`、`av1_amf`）、真实桌面凭据后端（Windows 凭据管理器、macOS 钥匙串、Linux D-Bus Secret Service）以及 Android 实体机 Keystore / 生物识别 / 折叠铰链传感器需在具备对应驱动或系统会话的设备上实测；在无对应硬件的环境中，确定性单元测试会通过模拟 FFmpeg 进程、凭据探针与移动调度边界覆盖协议与恢复逻辑。

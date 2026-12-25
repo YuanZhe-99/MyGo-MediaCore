@@ -514,6 +514,23 @@ func (s *Server) handleClearTasks(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleDismissTask(w http.ResponseWriter, r *http.Request) {
+	tid := r.PathValue("taskID")
+	if err := s.node.DismissTask(r.Context(), tid); err != nil {
+		WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleClearAttentionTasks(w http.ResponseWriter, r *http.Request) {
+	if err := s.node.ClearAttentionTasks(r.Context()); err != nil {
+		WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request) {
 	batches, err := s.node.ListImportBatches(r.Context(), 20)
 	if err != nil {

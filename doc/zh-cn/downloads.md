@@ -1,37 +1,56 @@
 # 下载
 
-宿主提供已认证的调用者、当前媒体库授权、根目录健康状态、暂存目录名、本机索引及设备凭据。对端只提供媒体库 ID、客户端请求 ID 和一个来源。对端无法指定文件路径、程序名、引擎参数或 RPC 密钥。设备配对后即自动对常规本地媒体库（排除内部离线缓存）启用 `can_download`，移除配对设备会撤销权限并清理待发请求。
+MyGo-MediaCore 提供统一的传输与委派下载服务（涵盖 `download`、`download/transferhost`、`core.DownloadService` 与 `mediagui.DownloadPanel`），统一支持私有托管 `aria2c` RPC、外部 `aria2c` RPC、HTTP/HTTPS 直链下载以及基于双向 TLS 的跨设备委派投递。
+
+宿主负责注入已认证的调用方身份、当前媒体库授权、根目录健康检查、隐藏暂存目录名、本地扫描入库回调与系统凭据存储钩子；远端对端节点仅提交目标 `libraryId`、幂等请求号 `clientRequestId` 以及单一来源（下载链接或受大小限制的 `.torrent` 种子内容）。对端绝无法指定本机文件路径、可执行程序名、引擎启动参数或 RPC 密钥。设备完成配对后默认对常规本地媒体库（排除内部 `<dataDir>/cache/offline` 离线缓存）开启 `can_download` 授权；解除配对则立即撤销访问权限并作废待发请求。
 
 ## 窗口接入
 
-下载页挂载 `DownloadPanel.Transfers`，宿主的统一设置列表挂载 `DownloadPanel.Preferences`。滚动区域和本地化文案由宿主提供。每个窗口独立持有一份 `DownloadDraft`，界面重建时保留尚未提交的链接和目标。锁定或退出下载流程时丢弃草稿。草稿只驻留在内存中，RPC 密钥仅保留在当前挂载的设置编辑器中。已有应用仍可用 `DownloadPanel.View` 显示原有组合界面。
+宿主既可将下载队列与引擎设置拆分到不同页面，也可挂载传统的单页组合面板：
 
-队列可按进行中、需关注和已结束筛选。暂停任务和等待投递的请求仍可查看。等待对端确认的请求保留原 ID，筛选只影响显示。首次读取尚未完成或刷新失败时，隐藏数量和空队列提示。读取失败会移除已过期的操作，刷新成功后恢复。
+- **队列与设置分离挂载**：在应用下载页挂载 `DownloadPanel.Transfers(draft)`，在应用统一设置页挂载 `DownloadPanel.Preferences()`。外层滚动容器由宿主持有，多语言文案通过 `DownloadPanel.Text` 回调提供。每个窗口传入一份独立的 `&mediagui.DownloadDraft{}`，以便在切换查看设置再返回后保留尚未提交的链接与目标库选择；草稿仅驻留在内存中，应用锁定或离开下载流程时应立即丢弃，且外部 RPC 密钥仅存在于当前挂载的设置编辑器内。
+- **单页组合挂载**：对于在单一页面整合队列与引擎选项的宿主，`DownloadPanel.View()` 继续提供带折叠设置的组合视图。
+
+队列筛选器可在进行中、需关注与已结束记录之间切换，仅改变当前视图展示，不修改持久化的任务状态或服务端授权。已暂停任务与待发队列请求在视图中保持可见，等待对端确认的请求保留原始客户端请求 ID。首次快照读取尚未返回或刷新失败时，面板不显示数量角标与空状态提示，并屏蔽过期的操作按钮，直至下一次刷新成功。
 
 ## 协议与投递
 
-已配对节点自动对常规本地媒体库（排除内部离线缓存）拥有下载权限直至移除设备；`SetDownloadGrant` 和 `downloads` 授权接口保持向后兼容并维持已配对节点的授权有效。更改同步模式会保留排队中的任务。
+已配对节点在解除配对前默认对常规本地媒体库拥有下载权限；`Node.SetDownloadGrant` 与 `PUT /api/v1/peers/{nodeID}/downloads/{libraryID}` 保留向后兼容并维持已配对授权有效。在 `stream` 与 `sync` 之间切换媒体库同步模式不会中断已排队的下载任务。
 
-请求通过绑定证书的双向 TLS 访问 `/peer/v1/downloads/`。`GET targets` 返回名称、ID 和暂停保护标记。`POST tasks` 创建任务。`GET tasks` 列出调用者的记录。`POST tasks/{id}/{action}` 支持暂停、继续、取消和重试。`DELETE tasks/{id}` 清除结束的记录，保留去重键与已入库的文件。受保护的库拒绝写入并返回 HTTP 423。同一调用者重复使用请求 ID 时，请求内容必须相同。
+跨设备委派请求通过绑定证书指纹的双向 TLS 1.3 访问 `/peer/v1/downloads/`：
 
-`download_outbox` 加密保存请求直到目标确认。发出前重新核对目标授权。未发送的任务可通过事务转移到本机。开始发送后若结果不明，须用原请求 ID 核对。解除配对会使该节点的目标缓存和待发请求失效。
+| 路由端点 | 功能说明 |
+|---|---|
+| `GET /peer/v1/downloads/targets` | 列出允许投递的常规本地媒体库（返回 `id`、`name` 与暂停保护标记 `guarded`） |
+| `POST /peer/v1/downloads/tasks` | 按 `(caller, clientRequestId)` 幂等创建或核对下载任务 |
+| `GET /peer/v1/downloads/tasks` | 列出当前已认证调用方投递的任务记录 |
+| `POST /peer/v1/downloads/tasks/{id}/{action}` | 对调用方自己的任务执行 `pause`、`resume`、`cancel` 或 `retry` |
+| `DELETE /peer/v1/downloads/tasks/{id}` | 清除已结束的任务记录，同时保留去重键与已入库的媒体文件 |
+
+处于根目录保护暂停状态的媒体库会以 HTTP `423 Locked` 拒绝新写入。同一调用方使用相同 `clientRequestId` 提交不一致的请求体会被直接拒绝。
+
+发往远端节点的请求在获得目标设备确认前加密保存在本地 `download_outbox` 表中。每次发送前，发起端都会刷新目标节点的最新媒体库列表与授权状态。尚未发出的请求可通过事务原子转移为本机任务；一旦网络传输已发起但结果不明，重试时必须使用原 `clientRequestId` 与目标节点对账，防止重复创建任务。
 
 ## 执行
 
-带 Bearer 认证的本机 API 在 `/api/v1/downloads/` 下提供 `targets`、`tasks`、`outbox`。通过可选的 `peer` 查询参数投递或控制远端任务。提交 `clientRequestId`、`libraryId` 和 `uri` 或 base64 编码的 `torrent` 二者之一，种子编码前不超过 4 MiB。使用 `POST outbox/{id}/local?library=…` 将尚未发出的请求转为本机任务，或用 `retry`、`cancel` 管理。`PUT /api/v1/peers/{nodeID}/downloads/{libraryID}` 保留向后兼容，对已配对节点维持下载权限开启。节点协议不开放权限管理和待发队列接口。
+受 Bearer 令牌保护的本机 API 在 `/api/v1/downloads/` 下提供 `targets`、`tasks` 与 `outbox` 路由，支持通过可选的 `peer` 查询参数向指定对端投递或控制任务：
 
-托管 RPC 使用独立随机密钥与临时 IPv4 回环端口。HTTP 直链每次连接和重定向都检查实际目标。部分文件须有强校验标识才能续传。暂存区与扫描内容隔离，入库前由宿主再次检查授权与挂载状态。禁止覆盖已有文件。做种期间保留暂存链接，传输结束后清理。
+- **提交任务**：提供 `clientRequestId`、`libraryId`，并任选传入 `uri`（`http://`、`https://` 或 `magnet:`）或 base64 编码的 `torrent` 种子（编码前原始体积不超过 4 MiB）。
+- **待发队列操作**：调用 `POST /api/v1/downloads/outbox/{id}/local?library=...` 将未发出的请求转为本机媒体库任务，或使用 `retry`、`cancel` 管理队列项。对端 `/peer/v1/*` 协议不暴露任何权限配置或待发队列管理端点。
 
-桌面依次探测自定义路径、设备专用 `bin` 文件夹、应用包和系统搜索路径。安装器检查下载包摘要与目标架构。设置外部 RPC 后，本机发起的本地任务保存在服务器上，密钥由宿主凭据存储保管。对端委派的任务始终使用接收设备的托管引擎或 HTTP 直链回退。外部服务器的路由、重定向和存储由其管理员控制。
+本地下载执行层严格实施暂存隔离、强校验断点续传与外部进程边界：
 
-托管 BT 先获取元数据，核对信息哈希和文件名，移除网络种子，通过本地桥接访问 Tracker。关闭直接 DHT、对端交换和本地对端发现。私有种子仅使用自带 Tracker。公开种群需要有 Tracker 返回受支持的对端。用户可手动更新 Tracker。并发数为 1–8，连接数为 10–200，限速为零表示不限速。默认关闭做种。其余三档分别为 15、60、180 分钟或分享率 0.5、1、2，先达到任一限制即停止。
-
-中断的传输只能在调度器创建的目录内继续。`.owner` 记录绑定设备、媒体库、根目录和任务。入库和清理都保留无法证明归属的既有目录。`TestLivePairedDownloads` 先停止真实写入进程，再将已核验的分片放入任务自己的目录。`TestUnownedStage` 覆盖拒绝和取消路径。
+- **托管 RPC 与 HTTP 直链**：私有托管 `aria2c` 每次启动均生成全新的随机 RPC 密钥并绑定临时 IPv4 回环端口（在 Windows 上自动隐藏控制台窗口）。HTTP 直链在每次连接与重定向时都会校验目标地址，且仅在响应具备强校验标识（`ETag` / `If-Range`）时才允许断点续传；若上游资源的强 `ETag` 发生变化，当前分段请求会立即中止，下次重试前自动丢弃过期的临时分片与控制文件并重新拉取完整新文件。
+- **桌面引擎查找与按需私有安装**：`download.FindEngine` 依次探测用户自定义路径、`<dataDir>/bin/aria2c`、应用随包目录、常见 macOS/Linux 包管理前缀（`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/opt/local/bin`）以及系统 `PATH`。`download.Install` 仅在用户显式触发时下载固定版本的 Motrix `aria2` 归档（`1.37.0-motrix.28`），在落盘前同时校验压缩包 SHA-256 摘要与解压后 PE/Mach-O/ELF 可执行文件头架构。
+- **外部 RPC 边界**：配置外部 `aria2` RPC 地址后，仅由该设备本机提交的本地任务会发往该外部服务器存储（RPC 密钥保存在 `platform.SecretStore` 中）；来自已配对节点的委派任务始终使用接收端自己的托管引擎或 HTTP 直链回退执行。
+- **BitTorrent 隔离与做种上限**：托管 BT 任务先获取并核验元数据信息哈希与相对文件名，剥离 Web Seed，关闭直接 DHT、对端交换（PEX）与本地对端发现（LPD），并通过本机回环桥接器发起 Tracker 通告。私有种子仅访问自带 Tracker；公开种群可在用户显式触发时调用 `download.RefreshTrackers` 通过 HTTPS 从 `ngosang/trackerslist` 更新 Tracker 列表。并发任务数范围为 `1–8`，单任务连接数上限为 `10–200`，限速设为 `0` 表示不限速；做种默认关闭，可选档位为 `15`、`60`、`180` 分钟或分享率 `0.5`、`1`、`2`，先达到任一条件即自动停止。
+- **`.owner` 暂存归属核验与零覆盖入库**：下载中的临时文件隔离在扫描目录之外的隐藏暂存区（`domain.Hidden("staging")`）。每个任务子目录都写入绑定设备、媒体库、根目录与任务 ID 的 `.owner` 归属文件：中断任务仅在校验归属有效时才允许续传，入库与清理流程绝不触碰无法证明归属的既有目录。完成下载准备入库前，节点会再次核验媒体库授权与挂载健康状态，严禁覆盖任何已有目标文件，并在做种未结束前通过硬链接维持暂存文件引用。
 
 ## Android 构建
 
-仅支持直链的设备将待发磁力链接或种子转到本机时会回滚整个事务，原请求继续等待投递。直链可直接转到本机。托管 HTTP 来源的强 ETag 改变时，本次续传中止，下次重试先移除已过期的私有部分文件及控制文件，再下载新内容。
+Android 端基于同一套 Go 与 Kotlin 源码支持两种分发构建渠道：
 
-设置 `ANDROID_NDK_HOME` 后运行 `bash tools/build_android_aria2.sh`。默认输出至 `build/full/jniLibs/arm64-v8a`。脚本验证 zlib 1.3.1、OpenSSL 3.5.10 与 aria2 1.37.0 源码摘要，构建使用 Bionic 的 PIE，检查依赖和 16 KB 加载段对齐。商店包排除此程序。分发方须为各独立程序提供对应源码和许可声明。
+- **`full` 完整渠道（内置 Bionic PIE `aria2c`）**：设置 `ANDROID_NDK_HOME` 后运行 `bash tools/build_android_aria2.sh`。脚本依次校验 `zlib 1.3.1`、`OpenSSL 3.5.10` 与 `aria2 1.37.0` 源码归档 SHA-256 摘要，基于 Bionic 编译位置无关可执行文件（默认输出至 `build/full/jniLibs/arm64-v8a`），并自动检查动态依赖与 16 KB ELF 加载段对齐。外部构建可将 `MEDIA_ARIA_JNI` 指向 `jniLibs` 绝对路径并开启原生库解压；分发包含该独立程序的二进制包时须随附对应完整源码与许可声明。
+- **`store` 商店渠道（`-tags=store`，HTTP 直链与对端委派）**：向 Go 与 Gradle 同时传入 `GOFLAGS=-tags=store`，生成的 APK 与 AAB 不包含 `aria2c` 二进制文件，同时完整保留本机 HTTP/HTTPS 直链下载与向已配对桌面节点委派下载的能力。在仅支持直链的设备上，若尝试将待发队列中的磁力链接或 `.torrent` 任务转移为本机存储，事务会整体安全回滚并继续保留在待发队列中等待投递；HTTP 直链任务则可立即转为本机执行。
 
-外部构建将 `MEDIA_ARIA_JNI` 指向 `jniLibs` 的绝对路径并启用原生库解压。商店渠道将 `GOFLAGS=-tags=store` 同时传给 Go 和 Gradle，核对 APK 及 AAB 条目。没有内置程序时仍支持直链和节点投递。默认仅通过 Wi-Fi 下载。本机任务活跃时才显示简短前台通知。系统服务超时后暂停，等待用户继续。本机下载库独立于离线缓存，清理缓存会保留下载。手动归档会复制到 Android 用户授权的目录树中，验证副本并保留原件。
+在 Android 设备上，默认开启“仅限 Wi-Fi 下载”（`transferhost.Host.WiFi`）。前台服务通知（`transferhost.Host.Foreground`）仅在本机下载任务处于活跃传输时显示通用本地化文案；遇到系统数据同步前台服务时限时会自动暂停任务，等待用户恢复。设备本地下载库与离线播放缓存相互独立，清理离线缓存不会误删已下载文件；用户执行手动归档（`transferhost.Host.ChooseTree`、`transferhost.Host.Archive`）时，会将文件复制到经 Storage Access Framework 授权的目录树中并校验摘要一致性，同时保留私有目录内的原文件。

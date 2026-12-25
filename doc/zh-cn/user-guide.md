@@ -1,0 +1,222 @@
+# 用户与接入指南
+
+本指南面向接入 `github.com/YuanZhe-99/MyGo-MediaCore` 的宿主应用开发者与无头节点运维人员，依次介绍模块安装与进程策略初始化、本地媒体库扫描与无损整理、本机回环 API 与串流播放、私有托管 FFmpeg 与永久 AV1 转码优化、双向 TLS 1.3 设备配对与双向媒体库同步、下载与可复用 UI 面板挂载，以及 Android 原生服务桥接与安全升级诊断。
+
+## 1. 安装与宿主初始化
+
+在 Go `1.27.5+` 项目中引入当前发行版本：
+
+```bash
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.1.7
+```
+
+所有嵌入 `MyGo-MediaCore` 的进程均须遵循固定的四步启动顺序，以确保各类持久化标识符、三套 SQLite 数据库与对等监听端口的一致性：
+
+1. **冻结进程策略（`domain.Install`）**：在调用 `core.Open` 或任何读取 `domain.Current()` 的代码之前，先调用一次 `domain.Install(spec)`。对已有数据目录更改 `WorkHashPrefix`、`RootHashPrefix`、`Scheme`、`PairPrefix` 或 `BundleMagic` 会导致确定性 ID 分裂，或无法识别既有根目录标记与备份包。若宿主需要接入外部元数据适配器，应在同一初始化阶段调用 `fetchcore.InstallCatalog(catalog)`；模块默认仅启用本地 NFO 与海报伴随文件读取。
+2. **获取数据目录排他锁（`platform.LockDataDir`）**：防止桌面图形界面进程与 `--headless` 守护进程同时打开同一组 SQLite WAL 文件或争用对等端口。
+3. **打开核心节点（`core.Open`）**：加载或创建 `node.json`，校验并自动回滚上次未完成的数据库迁移（`db/.schema-upgrading`），打开 `catalog.db`、`media.db` 与 `userdata.db`，清理异常中断的残留任务与文件移动日志，按上限 `updater.DefaultMaxBackups`（`7` 份）自动清理旧 `upgrade-backup-*` 快照，并按配置启动文件监听与对等网络服务。
+4. **连接系统凭据存储并启动下载服务**：通过 `node.SetSecretStore(&secrets)` 注入 `platform.NewSecretStore("")`，并在凭据（以及移动端的 Android 原生桥接）就绪后调用 `node.Downloads.Start`。
+
+```go
+spec := domain.Default()
+spec.Name = "Media Host"
+spec.DataName = "Media-Host"
+spec.AppID = "org.example.mediahost"
+domain.Install(spec)
+
+unlock, err := platform.LockDataDir(dataDir)
+if err != nil {
+	return err
+}
+defer unlock()
+
+node, err := core.Open(ctx, dataDir, nil)
+if err != nil {
+	return err
+}
+defer node.Close()
+
+secrets := platform.NewSecretStore("")
+node.SetSecretStore(&secrets)
+if err := node.Downloads.Start(ctx, "Downloads", func() (string, string) {
+	return "Transfers active", "Running background transfers"
+}); err != nil {
+	return err
+}
+```
+
+### 桌面端用户态登录自启
+
+桌面宿主可通过 `platform.BuildAutostartSpec` 与 `platform.ApplyAutostart` 在无需管理员提权的前提下配置用户登录自启（Windows 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，macOS 写入 `~/Library/LaunchAgents/<LaunchLabel>.plist`，Linux 写入 `~/.config/autostart/<DesktopFile>`）。自启参数固定附加 `platform.LoginLaunchArg`（`--mygo-opened-at-login`），以便宿主静默驻留系统托盘或菜单栏并继续持有单实例数据目录锁。
+
+## 2. 本地媒体库管理、增量扫描与无损整理
+
+### 创建并扫描媒体库
+
+将一个或多个本地磁盘目录或已挂载的 NAS 共享目录注册为媒体库，并执行增量扫描：
+
+```go
+lib, err := node.CreateLibrary(ctx, core.CreateLibraryInput{
+	Name:         "Main Archive",
+	Roots:        []string{"/srv/media/archive"},
+	PathTemplate: organize.DefaultTemplate,
+})
+if err != nil {
+	return err
+}
+
+report, err := node.ScanLibrary(ctx, lib.LibraryID)
+if err != nil {
+	return err
+}
+_ = report
+```
+
+- **无损增量扫描（`scanner`）**：按宿主规则提取规范化目录编号（`domain.DomainSpec.Parse`）、容器/编码/分辨率技术参数（`probe`）、Kodi 兼容 `<movie>` XML 伴随文件（`nfo`）与同目录海报图片，绝不擅自移动或重命名用户文件。
+- **防抖稳定监听（`watcher`）**：`Node` 定时轮询已注册根目录，仅在连续多次观测到一致的变更签名后才触发增量重扫，避免 SMB/NFS 慢速拷贝过程中读到半成品文件。
+- **根目录健康检查与批量消失保护（`safefs.CheckRootHealth`）**：每个已初始化根目录都保存隐藏标记文件（`domain.Hidden("root-id")`）。一旦外置硬盘或网络共享掉线、标记不匹配、目录不可读或文件消失比例触发阈值，该库立即进入 `SyncLibraryGuard` 暂停保护状态，停止扫描、下载入库与节点同步，绝不将掉线误判为删除。本机保护不会在重启时自动解除；确认挂载恢复后请显式调用 `node.ResumeLibrarySync`。
+
+### 预览式模板整理与整批撤销
+
+`organize` 按路径模板（默认 `{Year}/{Studio}/{Code} - {Title}/{Code}.{Ext}`）执行安全的目录归整，并在全流程禁止覆盖任何既有目标文件：
+
+1. 调用 `organize.PlanLibrary`（或 `POST /api/v1/organize/plan`）生成 Dry Run 预览方案 `organize.Plan`，核查待移动主文件、字幕/NFO/海报伴随文件及跳过原因。
+2. 调用 `organize.ApplyPlanWithProgress`（或 `POST /api/v1/organize/apply`）执行整理：同卷移动采用系统级原子防覆盖重命名；跨卷移动先暂存拷贝并完成 SHA-256 校验与移动日志落盘，提交成功后才移除原路径。
+3. 需要回退时，调用 `organize.UndoBatch`（或 `POST /api/v1/organize/batches/{batchID}/undo`）即可一键撤销整批移动。
+
+## 3. 本机回环 API 服务、检索筛选与串流播放
+
+### 本机 HTTP 与 SSE 服务（`server`）
+
+桌面外壳与无头/容器节点通过 `server.New`（自动生成 256 位随机令牌）或 `server.NewWithToken`（传入不少于 32 个可打印 ASCII 字符的自定义令牌，且仅保存在内存中）对外提供 `/api/v1/*` 接口。宿主可将扩展路由挂载到同一套 Bearer 令牌与回环访问边界之下：
+
+```go
+api, err := server.NewWithToken(node, "", func(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/host/ping", func(w http.ResponseWriter, _ *http.Request) {
+		server.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+})
+if err != nil {
+	return err
+}
+if err := api.Start("127.0.0.1:0"); err != nil {
+	return err
+}
+// Pass api.Addr() and "Authorization: Bearer " + api.Token() to trusted local callers.
+```
+
+在未显式开启远程访问（默认关闭）时，`server.Server` 会拒绝绑定任何非回环网卡地址。
+
+### 分页检索与播放会话建立
+
+`node.QueryLibrary` 在分页前统一合并设备范围、浏览授权、本地/远端可用性、视频编码/AV1 筛选、关键词搜索、实体筛选项（`node.LibraryFacets`）与排序方式（更新时间、名称、发行年份或固定种子随机翻页）：
+
+```go
+page, err := node.QueryLibrary(ctx, core.LibraryQuery{
+	PlayableOnly: true,
+	Sort:         "updated",
+	Descending:   true,
+	Page:         1,
+	PageSize:     50,
+})
+```
+
+发起播放时，`resolver.ResolveCandidatesWithCaps` 会结合客户端能力 `resolver.ClientCaps`（AV1/HEVC/H.264 硬解支持、容器兼容性及服务端转码能力）对本机与已授权对端文件排序，再由 `node.OpenPlaybackSession` 签发基于 `streaming.Manager` 的临时回环播放票据：既支持零拷贝 HTTP `Range` 直连播放，也支持不改动源文件的按需 FFmpeg 实时封装/转码，并在客户端断流时立即回收子进程。
+
+## 4. 私有托管 FFmpeg 与永久 AV1 转码优化
+
+### FFmpeg 查找优先级与一键私有托管安装
+
+`ffmpegbin` 按以下固定顺序查找并校验 `ffmpeg` 与 `ffprobe`：
+
+| 优先级 | 来源标识（`ProbeReport.FFmpegSource`） | 解析位置 |
+|---|---|---|
+| 1 | `custom` | 通过 `node.SetFFmpegPath` 持久化的用户自定义可执行文件路径 |
+| 2 | `managed` | 通过 `node.InstallManagedFFmpeg` 安装到节点私有目录 `<dataDir>/bin` 的托管运行时 |
+| 3 | `bundled` | 宿主可执行文件同级目录 |
+| 4 | `path` | 当前进程 `PATH`（在 Windows 上同步读取最新注册表 `HKCU`/`HKLM` `Path`） |
+| 5 | `system` | Windows 上的 WinGet / Scoop / Chocolatey 目录；macOS 与 Linux 上的 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/opt/local/bin` |
+
+在 Windows、macOS 或 Linux（`amd64` / `arm64`）上按需下载安装或移除经 SHA-256 摘要校验的 GPL-3.0 FFmpeg 9.1 私有运行时：
+
+- **Go 接口**：`node.InstallManagedFFmpeg(ctx, onProgress)` / `node.RemoveManagedFFmpeg(ctx)`
+- **本机 HTTP 接口**：`POST /api/v1/optimizer/ffmpeg/install` / `DELETE /api/v1/optimizer/ffmpeg`
+
+`RemoveManagedFFmpeg` 仅清理节点私有 `<dataDir>/bin` 下的托管文件，绝不触碰自定义路径或系统全局安装的 FFmpeg。
+
+### 编码器并发探测与永久 AV1 优化流水线
+
+调用 `node.ProbeAV1Encoders(ctx)`（或强制重测 `ProbeAV1EncodersForce`）可使用 `256x256` 合成测试帧并发实测候选硬件与软件编码器（`av1_nvenc`、`av1_qsv`、`av1_amf`、`libsvtav1`、`libaom-av1`，当硬件不支持 10-bit `p010le` 时自动回退验证 8-bit `nv12`），同时检测 `libvmaf` 与 `ssim` 滤镜可用性。
+
+永久 AV1 优化（`optimizer`）与播放期实时转码严格分离：
+- 先执行采样试编码与全片体积节省率、时长/音轨完整性及 VMAF/SSIM 画质门禁校验，达标后才替换入库。
+- 替换下来的原片安全移入媒体库恢复区（`storage.OptimizerRecovery`），在保留期内随时可通过 `optimizer.RestoreOriginal` 一键还原。
+- 支持通过双向 TLS 将转码任务分发给已配对且具备可用 AV1 编码器的桌面端节点协同处理。
+
+## 5. 设备配对、对等同步与多节点备份
+
+### 双向 TLS 1.3 设备配对
+
+调用 `node.SetRemoteAccess(ctx, true, config.DefaultPeerListenAddr)` 启用对等监听（默认 TCP `0.0.0.0:42891`，可选局域网发现端口 UDP `42890`）。配对过程采用一次性短时邀请码并对双方 Ed25519 TLS 证书执行双向指纹钉扎：
+
+1. 在设备 A 上调用 `invite, err := node.CreatePairingInvite(ctx)`（或 `POST /api/v1/peers/invite`），生成的配对 URI 严格控制在 `<= 340` 字节以内以便二维码清晰扫码。
+2. 在设备 B 上使用 `peer.ParsePairingURIAll` 解析邀请链接，并调用 `node.PairWithPeerAddrs(ctx, addrs, code, certSHA256)`（或 `POST /api/v1/peers/pair`）完成双向认证。
+
+### 三梯队端点选路与组网域名自动识别
+
+已配对节点自动剔除代理虚拟 TUN 网卡、容器/虚拟机网桥与 RFC 2544 Fake-IP 地址段（`198.18.0.0/15`），并按严格的三个优先级梯队维护与切换连接端点：
+
+| 梯队 | 地址来源 | 选路与更新行为 |
+|---|---|---|
+| **第一梯队（Tier 1）** | 本机手动覆盖地址（`node.SetPeerManualAddresses` / `PUT /api/v1/peers/{nodeID}/addresses`） | 在本机拥有最高拨号优先级，重新配对时自动保留 |
+| **第二梯队（Tier 2）** | 对端主动通告的手动地址（`node.SetPeerAdvertiseAddrs`） | 对端修改对外地址时通过 `POST /peer/v1/device/endpoints` 实时推送 |
+| **第三梯队（Tier 3）** | 自动识别的物理局域网 IP、经核验的 `<host>.local` mDNS、Tailscale `*.ts.net` 与 EasyTier `*.et.net` 域名 | 支持通过 `node.RefreshLocalEndpoints`（`POST /api/v1/peers/endpoints/refresh`）刷新及跨梯队自动故障切换 |
+
+### 配对默认授权与双向文件同步边界
+
+| 能力项 | 配对后是否默认开启 | 作用范围与规则 |
+|---|---|---|
+| 远端目录浏览、直连播放与实时转码串流（`stream`） | 是 | 覆盖所有常规本地媒体库（自动排除内部离线缓存 `<dataDir>/cache/offline`） |
+| 远端委派下载投递（`can_download`） | 是 | 覆盖常规本地媒体库；处于暂停保护的库返回 HTTP `423` 拒绝写入 |
+| 个人资料操作日志同步（`can_sync_userdata`） | 是 | 双向同步收藏、评分、观看历史与按版本隔离的续播进度 |
+| 桌面端远端 AV1 编码协作（`can_av1`） | 是（桌面节点） | 临时工作目录隔离在 `<dataDir>/cache/av1-worker` |
+| 双向文件同步（`sync`） | **否 — 须经双方显式绑定同意** | 仅限桌面节点之间；发起方调用 `node.RequestPeerLibrarySync`，接收方必须通过 `node.AcceptSyncLibraryRequest` 显式选定本机目标媒体库 |
+
+配对生命周期与双向同步一致性保障：
+- **断点续传与双向实时进度**：拉取大文件时通过 `.part` 与 `.meta` 分片断点续传，经 `node.SyncProgress()`（`GET /api/v1/sync/progress`）输出收发双向实时吞吐与进度，并支持按 `(libraryID, peerID)` 调用 `node.CancelPeerLibrarySync`（`POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`）取消当前传输。
+- **绑定请求重试与取消**：对端离线导致绑定请求投递失败时会记录 `last_error`，既会在重连或同步周期自动补发，也可手动调用 `node.RetrySyncLibraryRequest` 或 `node.CancelSyncLibraryRequest`。
+- **双向解绑、对称移除与重配对重置**：将已绑定媒体库从 `sync` 降级回 `stream`（`node.UnlinkPeerLibrary` 或 `node.DowngradePeerAllSyncToStream`）会双向通知解绑并完整保留双方本地文件；`node.RevokePeer` 会先发送 `POST /peer/v1/unpair` 在线通知（离线节点后续收到经证书钉扎核验的 `403 peer_revoked` 后自动收敛清理）；重新配对握手则自动对称重置旧同步权限、游标、挂起操作与请求记录。
+
+### 多节点备份与加密元数据导出包
+
+`backup` 支持五种跨节点备份规则模式（`index_only`、`metadata_only`、`full`、`favorites`、`rule`），在提交前严格校验 SHA-256 摘要，提供无损恢复演练（`backup.RunRestoreDrill`），并支持按媒体库导出或导入独立元数据包（`backup.ExportMetadataBundle`、`backup.ImportMetadataBundle`）及口令加密（`backup.EncryptFile`）。
+
+## 6. 下载中心、可复用 UI 面板与 Android 接入
+
+### 挂载 `mediagui` 界面组件
+
+`mediagui` 提供遵循宿主多语言回调、主题色板与窗口滚动注册表的响应式 MyGo 组件：
+
+- **下载队列与设置分离挂载**：在下载页面挂载 `panel.Transfers(draft)`，在宿主统一设置页挂载 `panel.Preferences()`。每个窗口在内存中保留一份 `&mediagui.DownloadDraft{}`，使用户切换到设置页再返回时不会丢失未提交的链接与目标库选择；应用锁定时丢弃该草稿即可。
+- **单页组合面板**：需要在同一页面同时展示队列与引擎设置的宿主可直接调用 `panel.View()`。
+- **任务中心与脱敏同步告警**：使用 `mediagui.GroupTasks` 对任务分组，通过 `mediagui.TaskLog(scrollRegistry, colors, taskID, rawLog, maxHeight)` 渲染限高、保持滚动位置且自动路径脱敏的日志面板，并配合后台线程 `mediagui.ReadableRoots` 与 `mediagui.SyncWarnings` 展示不含本机路径的保护提示条。
+
+关于托管私有 `aria2c`、外部 RPC、HTTP 直链与跨设备加密待发队列的具体协议与暂存机制，详见 [downloads.md](downloads.md)。
+
+### Android 原生服务桥接（`androidhost` 与 `download/transferhost`）
+
+Android 客户端通过两个 `//mygo:native` Kotlin 原生模块接入系统能力：
+
+- **`androidhost.NewHost()` 与 `androidhost.NewExoPlayerView()`**：
+  - 枚举 `MediaCodecList` 中的 AV1/HEVC/H.264 8-bit 与 10-bit 硬件解码器（`Host.Decoders`），直接供 `resolver.ClientCaps` 选源使用。
+  - 内嵌 AndroidX Media3 `ExoPlayerView` 原生视频视图，支持音轨/字幕切换、缓冲与进度回调、全屏沉浸式刘海延展（`Host.SetImmersive`）、仅作用于当前播放器的音量增益（`ExoPlayerView.SetVolume` 0–100%）以及仅作用于当前窗口的亮度调节（`Host.SystemBrightness`、`Host.SetWindowBrightness` 1–100%，传负值恢复跟随系统），全程无需申请修改系统设置权限。
+  - 提供 Android 12+ Material You 动态取色（`Host.DynamicPalette`）、Jetpack Window 折叠屏铰链姿态监听（`Host.WatchPosture`）、Android Keystore 封装的 32 字节主密钥（`Host.MasterKey`）、生物识别与锁屏凭据认证（`Host.AuthenticateDevice`）以及 ZXing 相机二维码扫描（`Host.ScanQRCode`）。
+- **`transferhost.NewHost()`**：
+  - 提供非计费 Wi-Fi 状态监听（`Host.WiFi`、`Host.Watch`）、仅在本地下载活跃时展示的前台服务通知（`Host.Foreground`），以及基于 Storage Access Framework 持久化目录树授权的校验归档导出（`Host.ChooseTree`、`Host.Archive`）。
+  - **full** 渠道通过 `bash tools/build_android_aria2.sh` 构建 16 KB 页对齐的 Bionic PIE `aria2c`；**store** 商店渠道向 Go 与 Gradle 同时传入 `GOFLAGS=-tags=store`，在不打包 `aria2c` 的前提下完整保留 HTTP 直链下载与对端 mTLS 委派投递能力。
+
+## 7. 安全升级快照与脱敏诊断导出
+
+- **升级前快照与发行校验**：应用升级前可调用 `updater.PrepareSafeUpgrade(ctx, node.Store(), dataDir, currentVersion)` 生成三库一致性快照，并使用 `updater.VerifyManifest` 与 `updater.VerifyArtifactSHA256` 校验 Ed25519 签名清单与安装包摘要；系统会自动保留最近 7 份 `upgrade-backup-*` 快照。
+- **恢复历史快照**：恢复前必须先关闭所有活跃的 `core.Node` / `storage.Store` 数据库句柄（或写入待恢复标记交由下次启动时的 `core.ApplyPendingDBRestore` 执行），随后调用 `storage.RestoreSnapshot(snapshotDir, dataDir)`。
+- **脱敏诊断包（`GET /api/v1/diagnostics`）**：调用 `node.ExportDiagnosticsBundle(ctx)` 可导出协议版本、三库统计计数、本机各梯队端点数量、路径脱敏后的 FFmpeg/FFprobe 状态、AV1 编码器实测支持情况与脱敏失败原因、近期任务摘要及优化任务记录，全程不泄露任何本机文件路径、作品标题或凭据密钥。

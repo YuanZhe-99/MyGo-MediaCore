@@ -1,7 +1,37 @@
 # 第三方依赖
 
-可选[下载引擎](downloads.md)作为独立进程运行。Android full 使用 aria2 1.37.0（GPL-2.0-or-later，OpenSSL 例外见各源文件）、OpenSSL 3.5.10（Apache-2.0）和 zlib 1.3.1（zlib）。分发二进制时保留上游声明并随附对应源码及构建说明。桌面私有安装器获取独立的 Motrix 构建 `1.37.0-motrix.28`。手动更新 Tracker 时读取 `ngosang/trackerslist`。见[上游链接](../../THIRD_PARTY_NOTICES.md)。
+MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）采用 **AGPL-3.0-only** 许可证授权。再分发方须保留版权与许可声明，并在许可证要求时提供完整的对应源代码。完整的许可正文与上游地址记录于 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) 与 `go.mod`。
 
-MyGo（MIT）、modernc.org/sqlite（BSD-3-Clause）。署名和版本见[声明](../../THIRD_PARTY_NOTICES.md)和 `go.mod`。
+## 模块许可与 Go 依赖项
 
-共享媒体实现沿用 AGPL-3.0-only。保留声明并依许可证要求提供对应源代码。MyGo-UI 使用 MIT。Go 库 `x/sys`、`x/text`、`ulikunitz/xz` 及 SQLite 驱动使用 BSD-3-Clause，须保留条款及免责声明。Android 库依赖 Apache-2.0 的 AndroidX Media3 1.5.1、Window 1.4.0、ZXing Android Embedded 4.3.0 与 ZXing Core 3.5.3。分发 Android 产物时附许可证及适用声明。运行时探测外部 FFmpeg 与 ffprobe；桌面端仅在用户明确触发安装时，由 `ffmpegbin.Install` 从上游（Windows/Linux 为 `BtbN/FFmpeg-Builds`，macOS 为 Martin Riedl）直接下载经 SHA-256 校验的 GPL-3.0 FFmpeg 9.1 归档至私有 `<dataDir>/bin`，发行安装包本身不内置 FFmpeg。
+| 依赖模块 | 许可证 | 在 MyGo-MediaCore 中的职责 |
+|---|---|---|
+| `github.com/YuanZhe-99/MyGo-MediaCore` | AGPL-3.0-only | 三库存储、扫描整理、串流播放、mTLS 对等网络、双向同步、多节点备份、AV1 优化、下载服务、可复用 UI 面板与移动端桥接 |
+| `github.com/egoist/mygo` | MIT | 原生跨平台 UI 运行时、系统凭据存储抽象及构建与原生绑定工具链 |
+| `github.com/YuanZhe-99/MyGo-UI` | MIT | 窗口级响应式辅助工具与滚动位置注册表（`mediagui`） |
+| `modernc.org/sqlite` | BSD-3-Clause | 支撑 `catalog.db`、`media.db` 与 `userdata.db` 的纯 Go SQLite 驱动 |
+| `github.com/ulikunitz/xz` | BSD-3-Clause | 用于 Linux 桌面端按需解压托管 FFmpeg `.tar.xz` 归档的纯 Go 解压库 |
+| `golang.org/x/sys`、`golang.org/x/text`、Go 标准库 | BSD-3-Clause | 底层系统调用（原子防覆盖重命名、内核文件锁）与 Unicode 规范化处理 |
+
+分发源码或二进制产物时，请完整保留上述 MIT 与 BSD-3-Clause 版权声明及免责声明。
+
+## Android 原生依赖库
+
+Android Kotlin 桥接模块（`androidhost` 与 `download/transferhost`）链接以下采用 **Apache-2.0** 许可的组件：
+
+| 组件名称 | 版本 | 许可证 | 用途说明 |
+|---|---|---|---|
+| AndroidX Media3 (`media3-exoplayer`, `media3-ui`) | 1.5.1 | Apache-2.0 | 内嵌 `ExoPlayerView` 原生视频渲染与音轨/字幕控制 |
+| AndroidX Window (`androidx.window:window`) | 1.4.0 | Apache-2.0 | 折叠屏 `FoldingFeature` 铰链姿态实时监听 |
+| ZXing Android Embedded / ZXing Core | 4.3.0 / 3.5.3 | Apache-2.0 | 用于双向 TLS 设备配对的相机二维码扫描 |
+
+分发 Android 二进制产物时须随附 Apache-2.0 许可证文本及适用的上游声明。
+
+## 可选独立外部运行时程序
+
+外部媒体处理与下载引擎严格作为**独立子进程**通过标准管道或本机回环 RPC 调用，绝不静态或动态链接进 Go 主程序二进制：
+
+- **FFmpeg 与 FFprobe（`ffmpegbin`）**：运行时按优先级探测自定义路径、`<dataDir>/bin`、随包目录、`PATH` 或系统包管理器目录。仅当桌面端用户显式触发托管安装（`ffmpegbin.Install` / `Node.InstallManagedFFmpeg`）时，节点才会从上游（Windows 与 Linux 来自 [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds)，macOS 来自 [Martin Riedl FFmpeg Builds](https://ffmpeg.martin-riedl.de/)）直接下载经 SHA-256 校验的 **GPL-3.0** FFmpeg `9.1` 归档至用户私有 `<dataDir>/bin`。本仓库不提交任何 FFmpeg 二进制，桌面发行包也不内置 FFmpeg。
+- **aria2（[下载引擎](downloads.md)）**：作为独立子进程（`aria2c`）运行。
+  - **桌面端**：本仓库不内置引擎二进制或 Tracker 归档。仅在用户显式请求时，由 `download.Install` 下载独立的 [Motrix aria2 构建版本](https://github.com/motrixapp/aria2/releases/tag/v1.37.0-motrix.28)（`1.37.0-motrix.28`）至私有 `<dataDir>/bin`，或由 `download.RefreshTrackers` 通过 HTTPS 读取 `ngosang/trackerslist`。
+  - **Android `full` 与 `store` 双渠道**：`tools/build_android_aria2.sh` 为 `full` 渠道编译 `aria2 1.37.0`（**GPL-2.0-or-later**，各源文件含 OpenSSL 链接例外条款），并链接 `OpenSSL 3.5.10`（**Apache-2.0**）与 `zlib 1.3.1`（**zlib**）；分发 `full` 渠道二进制包时须完整保留各上游声明、例外文本、构建脚本并提供对应的完整源代码。传入 `GOFLAGS=-tags=store` 构建的 `store` 商店渠道则完全排除 `aria2c`。详见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

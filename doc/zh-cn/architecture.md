@@ -1,31 +1,53 @@
 # 架构
 
-用于本地媒体、传输与下载的通用服务。宿主负责命名、匹配、本地化、存储约定和平台权限。保留持久化标识。节点需认证，配对后默认开放常规本地媒体库的串流、下载、个人资料同步与 AV1 协作授权，对等文件同步仍需双方明确同意。来源专属代码和数据留在宿主。
+MyGo-MediaCore 提供领域中立的本地媒体库存储、无损增量扫描、路径模板整理、本机回环与双向 TLS 1.3 对等串流、双向媒体库同步、多节点备份、永久 AV1 转码优化以及受控下载服务。命名规范、目录编号匹配、外部元数据适配器、界面本地化、存储命名约定及平台权限均由宿主应用负责。升级过程严格保留既有持久化标识符；设备配对后默认对常规本地媒体库开放串流、委派下载、个人资料同步与桌面 AV1 编码协作授权，而双向文件同步必须经过双方显式绑定确认。
 
 ## 宿主配置
 
-在调用 `core.Open` 或读取 `domain.Current` 前，用 `domain.Install` 注册 `domain.DomainSpec`。首次读取会冻结进程策略，每个进程使用一套策略。哈希前缀、根目录标记、文件名、协议字段及备份包头必须与已有安装一致。仅识别出规范目录编码的作品使用确定性 ID。本地作品、版本和文件沿用已有随机 ID。未注册时，默认解析器将文件视为未匹配。
+进程启动时，须在调用 `core.Open` 或任何读取 `domain.Current` 的逻辑之前，使用完整的 `domain.DomainSpec` 调用一次 `domain.Install`。首次读取会将该策略在当前进程生命周期内冻结为只读状态。哈希前缀（`WorkHashPrefix`、`RootHashPrefix`）、隐藏文件前缀（`Scheme`）、HTTP 扩展头前缀（`HeaderPrefix`）、配对码前缀（`PairPrefix`）、时间轴 JSON 字段名（`VariantKey`）与 8 字节备份包头（`BundleMagic`）在同一宿主的各版本间必须保持不变。只有经宿主识别并规范化的目录编号才会派生确定性 `MediaID`（`identity.MediaIDForCode`）；未匹配的本地作品、版本与媒体文件继续沿用稳定的随机标识符。若未调用 `domain.Install`，`domain.Default` 会将所有文件保持为独立未匹配模式。
 
-同一初始化阶段调用 `fetchcore.InstallCatalog`。模块默认只启用本地伴随文件。每个引擎独立持有客户端、限流器、凭据表及待处理验证。宿主注册已授权的适配器并提供系统钥匙串标识。`server.NewWithToken` 将宿主路由置于同一回环令牌校验下。跨节点操作经过 `peer.Server.HandleAuthenticated`，并按操作校验库授权。
+同一启动阶段可调用 `fetchcore.InstallCatalog` 注册宿主授权的元数据提供方；默认配置仅启用本地 NFO 与海报伴随文件读取（`fetchcore.LocalSidecarProvider`）。每个 `fetchcore.Engine` 独立维护安全 HTTP 客户端、按域名限流器、系统钥匙串凭据引用与待处理的交互式验证状态，系统凭据服务名由宿主配置决定（`platform.SecretServiceName`）。
+
+`core.Open` 在启动双向 TLS 监听前挂载全部受认证保护的 `/peer/v1/*` 路由，恢复异常中断的任务与文件移动日志，并启动后台文件监听与周期同步协程。连接 `platform.SecretStore`（及移动端的 Android 原生桥接）后再调用 `node.Downloads.Start`。`server.NewWithToken` 将 `/api/v1/*` 与宿主自定义扩展路由统一置于进程级回环 Bearer 令牌校验之下；跨设备请求则一律经过 `peer.Server.HandleAuthenticated`（双向 TLS 1.3 与 Ed25519 证书指纹钉扎）及按操作细分的媒体库授权检查。`Node.Close` 依次取消在途任务与后台调度、等待工作协程与对端连接退出，最后安全关闭三个 SQLite 数据库句柄。
 
 ## 升级边界
 
-`storage.Open` 升级前检查三个库的迁移历史。存在待执行迁移时，必须先对已有数据库做 `VACUUM INTO` 快照并验证。快照失败会阻断架构变更，升级失败保留可恢复副本。`catalog.db` 仅作轻量可用性索引，`userdata.db` 沿用原有 ID 保存私有状态。`media.db` 新增 `works.domain_meta_json` 和版本、文件上的 `unit_kind` / `unit_index`。默认值兼容既有正片，`WorkFilter.HasFilesOnly` 仍需显式开启。
+`storage.Store` 在 `<dataDir>/db` 下将节点状态物理隔离为三个启用 WAL 模式的 SQLite 数据库：
 
-v17 迁移将扩展值默认为空 JSON 对象以及 `feature` / `0`。作品的宿主元数据不进入 API JSON。定向导出保留扩展列，恢复时兼容旧架构，保护活动字段锁和已审核的非空元数据。目标库不存在或导出失败时保留上一套完整快照。成功导出且未选择用户数据时，移除上一套的隐私库及旁文件。
+| 数据库 | 存储内容 | 隔离与安全边界 |
+|---|---|---|
+| `catalog.db` | 轻量级作品标识与各节点可用性索引 | 专供节点间目录交换；绝不存储标题、封面、简介或本地文件路径 |
+| `media.db` | 媒体库、根目录、作品（含宿主专属扩展列 `domain_meta_json`）、版本与媒体文件（`unit_kind` / `unit_index`，默认 `feature` / `0`）、字段锁、分层对端端点、同步游标状态及设备本地[下载专用表](downloads.md) | `domain_meta_json` 不输出至公开 API JSON；`WorkFilter.HasFilesOnly` 保持显式按需启用；已配对节点默认对常规本地媒体库（排除 `<dataDir>/cache/offline`）拥有 `stream`、`can_download`、`can_sync_userdata` 与桌面 `can_av1` 授权，并将第一梯队本机手动覆盖地址（`manual_addresses_json`）与第二/三梯队对端分享或自动发现端点（`remote_endpoints_json`）分开存储 |
+| `userdata.db` | 收藏、评分、按版本隔离的续播进度、观看历史、自定义列表与 `userdata_oplog` | 通过既有作品与版本 ID 关联；在不包含个人数据的定向导出或恢复中自动排除或妥善退役 |
 
-媒体库第 18 步迁移新增 `can_download` 及[下载专用本地表](downloads.md)；第 20 步迁移将已配对节点升级为默认启用常规本地媒体库（排除 `<dataDir>/cache/offline`）的串流、下载、个人资料同步（`can_sync_userdata`）及桌面 AV1 协作权限，同时保留 `sync` 的显式双向同意机制；第 21 步迁移将 `paired_peers` 地址拆分为本机优先手动覆盖（`manual_addresses_json`）与对端分享/自动发现端点（`remote_endpoints_json`），并直接清理代理 Fake-IP 与保留网段。`core.Open` 在启动监听前注册需认证的路由。连接凭据存储和 Android 运行环境后调用 `node.Downloads.Start`。`Node.Close` 在关闭 SQLite 前取消调度、等待任务退出。定向媒体导出不包含下载状态或设备密钥。
+`storage.Open` 在执行架构升级前先检查三个库的迁移历史。只要任一非空数据库存在待执行的迁移步骤，系统便会先通过 `VACUUM INTO` 在 `upgrade-backup-pre-migrate` 生成并校验三库一致性快照，再写入 `db/.schema-upgrading` 标记并开始变更表结构；若快照生成或校验失败，架构变更会立即中止。若升级中途意外中断，下次启动检测到 `db/.schema-upgrading` 时会自动从已校验的 `upgrade-backup-pre-migrate` 完整回滚三库后再重试。
 
-升级期间须持有应用数据目录锁。`db/.schema-upgrading` 标记未完成的升级。再次打开时先从 `upgrade-backup-pre-migrate` 恢复已验证的整套快照，再重试。`updater.PrepareSafeUpgrade` 以及无升级标记时的 `core.Open` 会自动清理 `upgrade-backup-*` 快照，最多保留 7 份（`updater.DefaultMaxBackups`），并保护刚创建的新快照。调用 `storage.RestoreSnapshot` 前须关闭数据库句柄。发布失败时逆序撤销已完成的重命名，若撤销也失败，保留错误报告中的目录供恢复。
+正常运行与升级期间均须持有系统级数据目录排他锁（`platform.LockDataDir`）。`updater.PrepareSafeUpgrade` 以及未处于升级标记状态下的 `core.Open` 会自动清理旧 `upgrade-backup-*` 快照目录，最多保留 `updater.DefaultMaxBackups`（`7` 份），并始终保护刚创建的新快照。调用 `storage.RestoreSnapshot` 前必须先关闭全部数据库句柄；若快照替换发布失败，系统会按逆序回滚已完成的重命名，回滚仍失败时在错误中保留备份目录路径以便人工恢复。
+
+定向元数据包导出（`backup.ExportMetadataBundle`）会保留 `domain_meta_json` 与媒体单元列，但剔除下载队列状态与设备私钥。元数据包恢复（`backup.ImportMetadataBundle`、`backup.RestoreMetadataBundle`）向下兼容旧版包结构，严格保护活动字段锁与人工审核过的非空元数据；目标媒体库缺失或导出失败时完整保留上一套可用数据，成功执行不含个人数据的恢复时则会清理旧 `userdata.db` 及其 WAL/SHM 旁文件。
 
 ## 扫描、同步与播放
 
-`Node.QueryLibrary` 先按设备、媒体库、可用性、编码、文本和实体筛选，再分页。去重后的结果按更新时间、名称、发行年份或固定随机种子排序。缺少年份的作品排在最后。只有当前页需要完整摘要。`POST /peer/v1/metadata/browse` 按需分批返回作品标识及指定排序字段，或返回一页可搜索的筛选项。服务端取请求与当前浏览授权的交集，空搜索也同样检查。客户端不把这些排序字段写入索引。离线条目缺少元数据时用编号代替名称，年份标为未知。
+### 目录检索与按需远端元数据浏览
 
-`watcher.Poll` 要求连续观测到相同的变化后签名。回到基线时重置计数。遍历期间登记或忘记的文件以新操作为准。根目录不可读或缺失不能成为删除依据。受保护的库保持暂停直至手动恢复。整理与同步在本地复用经验证的文件，记录移动日志，跨卷提交失败时保留原件。电脑之间的新同步关系先写入持久化 `sync_requests` 记录。发起方只提供源媒体库，接收方必须明确选择本机目标媒体库，双方节点之后才会获得 `sync` 权限。发出的请求投递失败后会记录 `last_error` 并保持可重试状态，支持通过 `RetrySyncRequest`、`CancelSyncRequest`、对端上线/同步周期自动补发以及 `peer.SyncClient` 多地址故障切换恢复。拉取传输通过暂存 `.part` 与 `.meta` 在中断后断点续传（在发送端首块回填 SHA-256 时保留已下载分片，并在首次同步拉取文件前持久化 `InitialDedupDone`），节流推送接收与发送双向 `TransferProgress` 实时进度并同步任务中心记录，同时提供 `GET /api/v1/sync/progress` 与 `POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`。
+`Node.QueryLibrary` 在分页前统一执行设备范围、媒体库浏览授权、本地/远端可用性、视频编码/AV1、全文关键词与实体筛选，并按更新时间、名称、发行年份（未知年份排在末尾）或固定随机种子对去重结果排序，仅对当前可见页加载完整摘要。`POST /peer/v1/metadata/browse` 按需分批返回作品 ID 与指定排序键值，或返回可搜索的实体筛选项分页；服务端对所有请求（含空关键词检索）均与当前浏览授权取交集，客户端不将远端排序键写入 `catalog.db`，缺少缓存元数据的离线条目则自动回退显示目录编号并将年份标为未知。
 
-`Store.ApplyPeerUserdataOps` 依次按重看轮次、修订号和设备排序续播位置。历史记录带独立事件 ID，迟到的会话不会回退进度，重复操作不增加日志。`ffmpegbin` 按优先级解析自定义路径、私有托管（`<dataDir>/bin`，按用户请求下载经 SHA-256 校验的 FFmpeg 9.1 归档）、随包目录、`PATH` 及系统包管理器目录中的 FFmpeg/FFprobe（读取最新 Windows 注册表 `Path` 与 macOS Homebrew 前缀），并在 Windows 上隐藏子进程控制台窗口。`peer.ServeLiveStream` 统一管理本地和远程请求的 FFmpeg 子进程，断流时取消进程、关闭管道并等待回收。永久转码并发探测候选 AV1 编码器，采用 `256x256` 合成输入、硬件原生 `nv12` 8-bit 回退和显式码率控制参数（`av1_nvenc` VBR CQ、`av1_amf` CQP），并另行执行质量、完整性及恢复检查。`Node.ExportDiagnosticsBundle` 除数据库与节点计数外，还导出严格路径脱敏的 FFmpeg/FFprobe 状态、AV1 编码器探测结果与失败原因、近期任务及优化任务摘要。
+### 文件稳定监听、根目录保护与双向媒体库同步
 
-`mediagui` 对任务快照分组、绘制进度和脱敏日志，并计算同步告警与权限。宿主提供本地化文案、颜色、操作和各窗口独立的滚动状态。`androidhost` 提供播放、折叠姿态、扫码和安全存储绑定。应用权限、密钥别名及文件名由宿主保管。
+`watcher.Watcher.Poll` 要求连续多次观测到一致的变更签名后才触发增量扫描，一旦目录状态回到基线即重置计数；`scanner` 遍历期间新登记或移除的文件优先于更早的轮询观测。当根目录缺失、不可读、标记文件不匹配或消失文件数触发批量删除阈值（`safefs.CheckRootHealth`）时，媒体库立即进入 `SyncLibraryGuard` 暂停保护，绝不据此删除数据库记录；本机保护不会在重启后自动恢复，必须待人工核实挂载后显式解除。`organize` 与 `peersync` 优先在本地复用摘要一致的既有文件，全程记录可恢复移动日志，并在跨卷提交失败时保留原文件。
 
-`Host.SystemBrightness` 读取设备亮度百分比。`Host.SetWindowBrightness` 将当前窗口亮度限制在 1–100%，传入负值恢复跟随系统。`ExoPlayerView.SetVolume` 只调节当前播放器的音量增益，范围为 0–100%。两种调节均在 Android 主线程执行。宿主决定何时应用、记忆和复原播放设置。两者都不写入系统设置，也无需额外权限。
+桌面节点之间的双向文件同步以持久化 `sync_requests` 绑定请求为起点：发起方指定源媒体库（`Engine.RequestLibrarySync`），接收方必须显式选定本机目标媒体库（`Engine.AcceptSyncRequest`），双方随后才会写入 `sync` 权限。投递失败的待发请求会记录 `last_error`，支持通过 `Engine.RetrySyncRequest`、`Engine.CancelSyncRequest`、对端重连与后台同步周期自动补发，以及 `peer.SyncClient` 在第一/二/三梯队端点间的多地址故障切换自动恢复（`peer` 层同时剔除代理 TUN 虚拟网卡、容器网桥与 `198.18.0.0/15` Fake-IP 劫持地址，并自动核验与补全 mDNS `*.local`、Tailscale `*.ts.net` 与 EasyTier `*.et.net` 域名）。
+
+将已绑定媒体库从 `sync` 降级为 `stream` 时会向对端发送双向解绑通知（`GuardActionUnlinked`），离线对端也会在重连后自动收敛。移除配对设备时会先经钉扎 mTLS 发送 `POST /peer/v1/unpair` 在线通知，离线节点在后续同步收到经证书钉扎核验的 `403 peer_revoked` 时自动清理信任与绑定；重新配对握手则通过 `Store.ResetPeerSessionOnPair` 对称清空双方残留的同步权限、游标、请求与挂起项。远端源头的 `paused_warning` 镜像会在重连时与对端实时保护状态对账自愈；路径冲突审核解决或同步恢复正常后会自动清理过期的 `sync_deferred_ops` 与同步异常任务，任务中心亦支持单条移除（`Node.DismissTask`）或批量清除需关注提醒（`Node.ClearAttentionTasks`）。拉取传输依托暂存 `.part` 与 `.meta` 实现断点续传（对快速指纹扫描的文件在首块即回写发送端校验后的 SHA-256，并在首次同步拉取文件前持久化 `InitialDedupDone`），节流推送接收与发送双向 `TransferProgress` 实时进度并联动任务中心，同时开放 `GET /api/v1/sync/progress` 与 `POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`。
+
+### 个人资料重放、FFmpeg 串流、AV1 优化与诊断导出
+
+`Store.ApplyPeerUserdataOps` 严格按重看轮次、修订号与设备 ID 排列各版本的续播位置；观看历史携带独立事件 ID，迟到的离线历史不会回退当前播放进度，重复重放相同操作也不会产生多余日志。
+
+`ffmpegbin` 按优先级解析自定义路径、私有托管 `<dataDir>/bin`（桌面端按用户显式请求下载经 SHA-256 校验的 GPL-3.0 FFmpeg 9.1 归档）、随包目录、`PATH` 及系统包管理器目录中的 FFmpeg 与 FFprobe（动态读取最新 Windows 注册表 `Path` 与 macOS/Linux Homebrew 前缀），并在 Windows 上统一隐藏控制台子进程窗口。`peer.ServeLiveStream` 统一托管本机回环与对端串流请求的 FFmpeg 子进程，客户端断开时立即终止进程、关闭管道并回收资源。永久 AV1 优化（`optimizer`）使用 `256x256` 合成帧并发实测硬件与软件编码器，支持硬件原生 8-bit `nv12` 自动回退及显式码率控制参数（`av1_nvenc` VBR CQ、`av1_amf` CQP），在替换原片前独立执行画质（VMAF/SSIM）、流完整性与恢复区备份校验。`Node.ExportDiagnosticsBundle`（`GET /api/v1/diagnostics`）在数据库与端点梯队计数之外，一并导出严格路径脱敏的 FFmpeg/FFprobe 状态、AV1 编码器探测结果与脱敏失败原因、近期任务摘要及优化任务记录。
+
+### 可复用 UI 与 Android 宿主桥接
+
+`mediagui` 负责对任务中心快照分组（`GroupTasks`）、绘制进度条与限高脱敏滚动日志（`ProgressBar`、`TaskLog`）、挂载组合或分离式下载队列与偏好设置（`DownloadPanel`、`DownloadDraft`），以及派生不含本机路径的同步保护提示与有效权限视图（`SyncWarnings`、`EffectiveSyncMode`）；多语言文案、主题配色、交互回调与窗口级滚动状态均由宿主注入。
+
+`androidhost` 封装 Android 原生播放（`ExoPlayerView`）、`MediaCodecList` 硬解探测、Material You 动态色板、Jetpack Window 折叠屏铰链姿态、二维码相机扫描、生物识别认证与 Android Keystore 主密钥保护，同时将系统权限声明、密钥别名与存储文件名交由宿主管理。`Host.SystemBrightness` 读取当前设备亮度百分比，`Host.SetWindowBrightness` 将当前 Activity 窗口亮度限制在 1–100%（传负值恢复跟随系统），`ExoPlayerView.SetVolume` 仅调节当前播放器实例 0–100% 的音量增益；两项写入均在 Android 主线程执行，不修改系统全局设置，也无需额外权限。

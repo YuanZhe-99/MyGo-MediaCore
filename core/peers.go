@@ -436,7 +436,7 @@ func (n *Node) PairWithPeerAddrs(ctx context.Context, addrs []string, code, expe
 		rec.RemoteEndpoints = peer.EnrichPeerEndpointsByLocalPTR(ctx, rec.RemoteEndpoints)
 		rec.Addresses = rec.RankedEffectiveAddresses()
 	}
-	if err := n.store.UpsertPairedPeer(ctx, rec); err != nil {
+	if err := n.store.ResetPeerSessionOnPair(ctx, rec); err != nil {
 		return storage.PairedPeer{}, err
 	}
 	n.notify()
@@ -444,17 +444,38 @@ func (n *Node) PairWithPeerAddrs(ctx context.Context, addrs []string, code, expe
 	return rec, nil
 }
 
+type skipAutoRevokeKey struct{}
+
+func withSkipAutoRevoke(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipAutoRevokeKey{}, true)
+}
+
+func shouldSkipAutoRevoke(ctx context.Context) bool {
+	v, _ := ctx.Value(skipAutoRevokeKey{}).(bool)
+	return v
+}
+
 // syncNewPeerAsync triggers an immediate best-effort catalog, personal-data,
 // and download-target refresh for a newly paired peer so its libraries are
 // ready for streaming and downloads right away.
+// Notes: skips auto-revocation on transient 403 peer_revoked during the initial
+// handshake window while the remote peer is still committing its paired_peers
+// row, retrying once briefly before giving up.
 func (n *Node) syncNewPeerAsync(peerID identity.NodeID) {
 	if peerID == "" {
 		return
 	}
 	n.runTrackedBg(func(bg context.Context) {
-		pctx, cancel := context.WithTimeout(bg, 15*time.Second)
+		pctx, cancel := context.WithTimeout(withSkipAutoRevoke(bg), 15*time.Second)
 		defer cancel()
-		_, _ = n.SyncPeer(pctx, peerID)
+		if _, err := n.SyncPeer(pctx, peerID); errors.Is(err, peer.ErrPeerRevoked) {
+			select {
+			case <-time.After(250 * time.Millisecond):
+				_, _ = n.SyncPeer(pctx, peerID)
+			case <-pctx.Done():
+				return
+			}
+		}
 		_ = n.syncUserdataForPeer(pctx, peerID)
 		if n.Downloads != nil {
 			_, _ = n.Downloads.Queue.Refresh(pctx, string(peerID))
@@ -565,6 +586,10 @@ func (n *Node) ProbePeer(ctx context.Context, peerNodeID identity.NodeID) (int, 
 	localName := strings.TrimSpace(n.Config().DisplayName)
 	info, err := peer.PingPeerInfoWithName(ctx, n.peerID, localName, rec)
 	if err != nil {
+		if errors.Is(err, peer.ErrPeerRevoked) {
+			n.handleRemotePeerRevoked(ctx, peerNodeID, rec.DisplayName)
+			return 0, peer.ErrPeerRevoked
+		}
 		if len(info.ProbeResults) > 0 || len(info.CertMismatchAddrs) > 0 {
 			_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, "", info.ProbeResults, info.CertMismatchAddrs)
 		}
@@ -594,11 +619,31 @@ func (n *Node) ProbePeer(ctx context.Context, peerNodeID identity.NodeID) (int, 
 	return info.RTTMs, nil
 }
 
-// RevokePeer removes trust for peerNodeID, purges all of its catalog entries,
-// cursors, cached remote metadata, active stream tickets, cached peer cover
-// assets (both in assets/ and cache/covers/), offline cache files originating
-// from peerNodeID, and orphaned peer-originated user data.
+// SetPeerRevokedNotifier registers an optional callback invoked when a remote
+// paired peer symmetrically unpairs or rejects this node's certificate as
+// revoked (peer_revoked), so the host UI can show a calm notice.
+func (n *Node) SetPeerRevokedNotifier(fn func(nodeID identity.NodeID, displayName string)) {
+	n.mu.Lock()
+	n.peerRevokedNotifier = fn
+	n.mu.Unlock()
+}
+
+// RevokePeer notifies peerNodeID over pinned mTLS (best-effort) so online peers
+// unpair symmetrically, then removes local trust, purges cached catalog/cover/
+// offline files, prunes orphaned sync guards, and resolves stale sync tasks
+// without touching local library media files.
 func (n *Node) RevokePeer(ctx context.Context, peerNodeID identity.NodeID) error {
+	var peerName string
+	if rec, err := n.store.GetPairedPeer(ctx, peerNodeID); err == nil {
+		peerName = rec.DisplayName
+		if len(rec.EffectiveAddresses()) > 0 {
+			_ = peer.NotifyUnpair(ctx, n.peerID, rec)
+		}
+	}
+	return n.revokePeerLocal(ctx, peerNodeID, peerName)
+}
+
+func (n *Node) revokePeerLocal(ctx context.Context, peerNodeID identity.NodeID, peerName string) error {
 	if n.peersync != nil {
 		n.peersync.OnPeerRevoked(ctx, peerNodeID)
 	}
@@ -625,8 +670,107 @@ func (n *Node) RevokePeer(ctx context.Context, peerNodeID identity.NodeID) error
 		n.streams.RevokePeer(peerNodeID)
 	}
 	n.purgePeerCoverCache(peerNodeID, nil)
+	if strings.TrimSpace(peerName) != "" {
+		_ = n.store.ResolveSyncTasksForLibrary(ctx, "", peerName)
+	}
 	n.notify()
 	return nil
+}
+
+func (n *Node) handleRemotePeerRevoked(ctx context.Context, peerNodeID identity.NodeID, fallbackName string) {
+	if peerNodeID == "" {
+		return
+	}
+	rec, err := n.store.GetPairedPeer(ctx, peerNodeID)
+	if err != nil {
+		return // already removed locally; avoid duplicate notifications
+	}
+	name := strings.TrimSpace(rec.DisplayName)
+	if name == "" {
+		name = strings.TrimSpace(fallbackName)
+	}
+	_ = n.revokePeerLocal(ctx, peerNodeID, name)
+	n.mu.RLock()
+	cb := n.peerRevokedNotifier
+	n.mu.RUnlock()
+	if cb != nil {
+		cb(peerNodeID, name)
+	}
+}
+
+// DowngradePeerAllSyncToStream switches every local library currently bound in
+// symmetric "sync" mode with peerNodeID back to "stream" mode (notifying the
+// peer bilaterally while keeping the device paired and all local files intact).
+// Returns: the number of libraries downgraded from sync to stream, or an error.
+func (n *Node) DowngradePeerAllSyncToStream(ctx context.Context, peerNodeID identity.NodeID) (int, error) {
+	perms, err := n.store.ListPeerLibraryPermissions(ctx, peerNodeID)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, perm := range perms {
+		if perm.SyncMode != storage.SyncModeSync {
+			continue
+		}
+		if _, err := n.SetPeerLibrarySyncMode(ctx, perm.LibraryID, peerNodeID, storage.SyncModeStream, "", true); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, nil
+}
+
+// FullSyncSummary summarizes a manual full sync triggered from Devices across
+// catalog indexes, symmetric peer-sync libraries, and personal user data.
+type FullSyncSummary struct {
+	PeersSynced  int   `json:"peersSynced"`
+	PeersOffline int   `json:"peersOffline"`
+	PeersRevoked int   `json:"peersRevoked"`
+	EntriesAdded int   `json:"entriesAdded"`
+	SyncErr      error `json:"-"`
+}
+
+// SyncAllNow executes an immediate user-initiated full sync pass across all
+// paired peers: refreshes local/discovered endpoints, reconciles peer catalogs,
+// runs symmetric library sync (including retrying pending outgoing requests),
+// and exchanges bidirectional personal user data for online peers.
+func (n *Node) SyncAllNow(ctx context.Context) (FullSyncSummary, error) {
+	n.announceEndpointsAsync()
+	n.RefreshPeerAddresses(ctx)
+	peers, err := n.store.ListPairedPeers(ctx)
+	if err != nil {
+		return FullSyncSummary{}, err
+	}
+	var sum FullSyncSummary
+	for _, p := range peers {
+		cnt, serr := n.SyncPeer(ctx, p.NodeID)
+		if serr != nil {
+			if errors.Is(serr, peer.ErrPeerRevoked) {
+				sum.PeersRevoked++
+			} else {
+				sum.PeersOffline++
+			}
+			continue
+		}
+		sum.PeersSynced++
+		sum.EntriesAdded += cnt
+	}
+	if err := n.runPeerSyncCycle(ctx); err != nil {
+		sum.SyncErr = err
+	}
+	if freshPeers, ferr := n.store.ListPairedPeers(ctx); ferr == nil {
+		for _, p := range freshPeers {
+			if !p.Online || len(p.EffectiveAddresses()) == 0 {
+				continue
+			}
+			sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _ = backup.SyncUserdataFromPeer(sctx, n.store, n.peerID, p)
+			_, _ = backup.PushUserdataToPeer(sctx, n.store, n.peerID, p)
+			cancel()
+		}
+	}
+	n.notify()
+	return sum, nil
 }
 
 // RefreshPeerAddresses updates stored addresses of paired peers whose NodeID
