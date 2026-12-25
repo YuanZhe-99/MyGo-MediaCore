@@ -172,7 +172,7 @@ func (n *Node) announceDisplayNameAsync() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				pctx, cancel := context.WithTimeout(bg, 4*time.Second)
+				pctx, cancel := context.WithTimeout(bg, 8*time.Second)
 				defer cancel()
 				if n.syncPeerDisplayName(pctx, rec) {
 					mu.Lock()
@@ -336,7 +336,7 @@ func (n *Node) announceEndpointsAsync() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				pctx, cancel := context.WithTimeout(bg, 4*time.Second)
+				pctx, cancel := context.WithTimeout(bg, 8*time.Second)
 				defer cancel()
 				remoteEps, matchedAddr, err := peer.AnnounceEndpoints(pctx, n.PeerIdentity(), rec, eps)
 				if err == nil && len(remoteEps) > 0 {

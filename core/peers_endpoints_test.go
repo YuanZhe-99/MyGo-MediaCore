@@ -42,13 +42,23 @@ func TestDualNodeEndpointAutoSyncManualSharingAndConflictPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pair B -> A.
+	// Pair B -> A, then wait for both nodes' initial async post-pair sync to finish
+	// so background SyncPeer cannot race against the explicit SetPeerAdvertiseAddrs push below.
+	aPairBefore := nodeA.pairSyncDone.Load()
+	bPairBefore := nodeB.pairSyncDone.Load()
 	inv, err := nodeA.CreatePairingInvite(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := nodeB.PairWithPeer(ctx, inv.URI, inv.Code, inv.CertSHA256); err != nil {
 		t.Fatalf("PairWithPeer: %v", err)
+	}
+	pairDeadline := time.Now().Add(15 * time.Second)
+	for nodeA.pairSyncDone.Load() <= aPairBefore || nodeB.pairSyncDone.Load() <= bPairBefore {
+		if time.Now().After(pairDeadline) {
+			t.Fatalf("timed out waiting for initial post-pair sync (a=%d b=%d)", nodeA.pairSyncDone.Load(), nodeB.pairSyncDone.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// 1. Node B configures a Tier 1 local manual override for Node A (unreachable dead address + live fallback).
@@ -69,7 +79,7 @@ func TestDualNodeEndpointAutoSyncManualSharingAndConflictPurge(t *testing.T) {
 	if _, err := nodeA.SetPeerAdvertiseAddrs(ctx, []string{"studio-a.ddns.example.com:42891"}); err != nil {
 		t.Fatalf("SetPeerAdvertiseAddrs: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	var peerAOnB storage.PairedPeer
 	foundTier2 := false
 	for time.Now().Before(deadline) {

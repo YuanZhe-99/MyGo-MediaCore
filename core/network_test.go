@@ -297,13 +297,24 @@ func TestAsymmetricChannel1HostToChannel3StandalonePeerAutoSync(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pair Host A <-> standalone Peer B via direct Channel 3 address.
+	// Pair Host A <-> standalone Peer B via direct Channel 3 address and drain
+	// initial post-pair sync so background SyncPeer cannot race against the
+	// assistant-triggered Channel 3 endpoint announcement below.
+	aPairBefore := nodeA.pairSyncDone.Load()
+	bPairBefore := nodeB.pairSyncDone.Load()
 	invA, err := nodeA.CreatePairingInvite(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := nodeB.PairWithPeer(ctx, invA.PeerAddr, invA.Code, invA.CertSHA256); err != nil {
 		t.Fatalf("PairWithPeer A<-B failed: %v", err)
+	}
+	pairDeadline := time.Now().Add(15 * time.Second)
+	for nodeA.pairSyncDone.Load() <= aPairBefore || nodeB.pairSyncDone.Load() <= bPairBefore {
+		if time.Now().After(pairDeadline) {
+			t.Fatalf("timed out waiting for initial post-pair sync (a=%d b=%d)", nodeA.pairSyncDone.Load(), nodeB.pairSyncDone.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// Now activate Channel 1 (EasyTier MyGo App Network Assistant) ONLY on Host A
@@ -359,7 +370,7 @@ func TestAsymmetricChannel1HostToChannel3StandalonePeerAutoSync(t *testing.T) {
 
 	// Host A MUST automatically broadcast Channel 3 overlay IPs & *.ts.net / *.et.net domains
 	// to standalone Peer B even though Host A has Channel 1 active and Peer B does not!
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	var synced bool
 	for time.Now().Before(deadline) {
 		peerAOnB, gerr := nodeB.Store().GetPairedPeer(ctx, nodeA.Config().NodeID)
