@@ -14,7 +14,7 @@
 
 v17 迁移将扩展值默认为空 JSON 对象以及 `feature` / `0`。作品的宿主元数据不进入 API JSON。定向导出保留扩展列，恢复时兼容旧架构，保护活动字段锁和已审核的非空元数据。目标库不存在或导出失败时保留上一套完整快照。成功导出且未选择用户数据时，移除上一套的隐私库及旁文件。
 
-媒体库第 18 步迁移新增 `can_download` 及[下载专用本地表](downloads.md)；第 20 步迁移将已配对节点升级为默认启用常规本地媒体库（排除 `<dataDir>/cache/offline`）的串流、下载、个人资料同步（`can_sync_userdata`）及桌面 AV1 协作权限，同时保留 `sync` 的显式双向同意机制。`core.Open` 在启动监听前注册需认证的路由。连接凭据存储和 Android 运行环境后调用 `node.Downloads.Start`。`Node.Close` 在关闭 SQLite 前取消调度、等待任务退出。定向媒体导出不包含下载状态或设备密钥。
+媒体库第 18 步迁移新增 `can_download` 及[下载专用本地表](downloads.md)；第 20 步迁移将已配对节点升级为默认启用常规本地媒体库（排除 `<dataDir>/cache/offline`）的串流、下载、个人资料同步（`can_sync_userdata`）及桌面 AV1 协作权限，同时保留 `sync` 的显式双向同意机制；第 21 步迁移将 `paired_peers` 地址拆分为本机优先手动覆盖（`manual_addresses_json`）与对端分享/自动发现端点（`remote_endpoints_json`），并直接清理代理 Fake-IP 与保留网段。`core.Open` 在启动监听前注册需认证的路由。连接凭据存储和 Android 运行环境后调用 `node.Downloads.Start`。`Node.Close` 在关闭 SQLite 前取消调度、等待任务退出。定向媒体导出不包含下载状态或设备密钥。
 
 升级期间须持有应用数据目录锁。`db/.schema-upgrading` 标记未完成的升级。再次打开时先从 `upgrade-backup-pre-migrate` 恢复已验证的整套快照，再重试。`updater.PrepareSafeUpgrade` 以及无升级标记时的 `core.Open` 会自动清理 `upgrade-backup-*` 快照，最多保留 7 份（`updater.DefaultMaxBackups`），并保护刚创建的新快照。调用 `storage.RestoreSnapshot` 前须关闭数据库句柄。发布失败时逆序撤销已完成的重命名，若撤销也失败，保留错误报告中的目录供恢复。
 

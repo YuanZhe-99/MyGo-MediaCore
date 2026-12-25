@@ -82,6 +82,8 @@ type Node struct {
 	syncWakeWg         sync.WaitGroup
 	nameSyncMu         sync.Mutex
 	nameAnnounced      map[identity.NodeID]string
+	epSyncMu           sync.Mutex
+	epAnnouncedDig     string
 	scanMu             sync.Mutex
 	scanLocks          map[identity.LibraryID]*sync.Mutex
 	peerRTTMu          sync.Mutex

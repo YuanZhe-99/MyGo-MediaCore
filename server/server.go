@@ -138,6 +138,7 @@ func NewWithToken(node *core.Node, overrideToken string, routes ...func(*http.Se
 	mux.HandleFunc("POST /api/v1/peers/invite", s.handlePeerInvite)
 	mux.HandleFunc("POST /api/v1/peers/pair", s.handlePeerPair)
 	mux.HandleFunc("PUT /api/v1/peers/advertise-addrs", s.handlePeerAdvertiseAddrs)
+	mux.HandleFunc("POST /api/v1/peers/endpoints/refresh", s.handlePeerRefreshEndpoints)
 	mux.HandleFunc("POST /api/v1/peers/sync", s.handlePeerSync)
 	mux.HandleFunc("PUT /api/v1/peers/{nodeID}/addresses", s.handlePeerAddresses)
 	mux.HandleFunc("PUT /api/v1/peers/{nodeID}/permissions/{libraryID}", s.handlePeerPermissions)

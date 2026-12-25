@@ -20,12 +20,13 @@ import (
 
 // PairingInvite is a single-use, time-bounded pairing code + QR URI.
 type PairingInvite struct {
-	Code       string    `json:"code"`
-	URI        string    `json:"uri"`
-	PeerAddr   string    `json:"peerAddr"`
-	PeerAddrs  []string  `json:"peerAddrs,omitempty"`
-	CertSHA256 string    `json:"certSha256"`
-	ExpiresAt  time.Time `json:"expiresAt"`
+	Code          string               `json:"code"`
+	URI           string               `json:"uri"`
+	PeerAddr      string               `json:"peerAddr"`
+	PeerAddrs     []string             `json:"peerAddrs,omitempty"`
+	PeerEndpoints []AdvertisedEndpoint `json:"peerEndpoints,omitempty"`
+	CertSHA256    string               `json:"certSha256"`
+	ExpiresAt     time.Time            `json:"expiresAt"`
 }
 
 type pairingManager struct {
@@ -39,17 +40,70 @@ type pairingManager struct {
 const (
 	maxPairingFailures = 5
 	maxPairingURIAddrs = 6
+	// maxPairingURIBytes keeps pairing QR URIs safely below the 367-byte
+	// Version-12 Byte-mode ceiling while full endpoint lists exchange in JSON.
+	maxPairingURIBytes = 340
 )
 
-func (pm *pairingManager) issue(nodeID identity.NodeID, peerAddrs []string, certSHA256 string, ttl time.Duration) (PairingInvite, error) {
+func qrEndpointOrder(eps []AdvertisedEndpoint) []string {
+	type item struct {
+		addr string
+		rank int
+	}
+	items := make([]item, 0, len(eps))
+	for _, ep := range eps {
+		norm := storage.NormalizePeerAddress(ep.Addr)
+		if norm == "" {
+			continue
+		}
+		isDomain := storage.IsPeerHostname(norm)
+		var r int
+		switch {
+		case ep.Manual:
+			r = 0
+		case ep.Kind == storage.EndpointKindLAN && !isDomain:
+			r = 1
+		case (ep.Kind == storage.EndpointKindTailscale || ep.Kind == storage.EndpointKindEasyTier || ep.Kind == storage.EndpointKindMesh) && !isDomain:
+			r = 2
+		case ep.Kind == storage.EndpointKindMDNS:
+			r = 3
+		case ep.Kind == storage.EndpointKindTailscale || ep.Kind == storage.EndpointKindEasyTier:
+			r = 4
+		default:
+			r = 5
+		}
+		items = append(items, item{addr: norm, rank: r})
+	}
+	// Preserve relative order within each rank.
+	for i := 1; i < len(items); i++ {
+		for j := i; j > 0 && items[j].rank < items[j-1].rank; j-- {
+			items[j], items[j-1] = items[j-1], items[j]
+		}
+	}
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.addr)
+	}
+	return storage.MergePeerAddresses(out)
+}
+
+func (pm *pairingManager) issue(nodeID identity.NodeID, endpoints []AdvertisedEndpoint, certSHA256 string, ttl time.Duration) (PairingInvite, error) {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
-	normAddrs := storage.MergePeerAddresses(peerAddrs)
+	rawAddrs := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		rawAddrs = append(rawAddrs, ep.Addr)
+	}
+	normAddrs := storage.MergePeerAddresses(rawAddrs)
 	if len(normAddrs) == 0 {
 		return PairingInvite{}, errors.New("peer: at least one reachable address is required")
 	}
-	primary := normAddrs[0]
+	qrCandidates := qrEndpointOrder(endpoints)
+	if len(qrCandidates) == 0 {
+		qrCandidates = normAddrs
+	}
+	primary := qrCandidates[0]
 	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
 	if err != nil {
 		return PairingInvite{}, err
@@ -64,25 +118,39 @@ func (pm *pairingManager) issue(nodeID identity.NodeID, peerAddrs []string, cert
 	pm.used = false
 	pm.mu.Unlock()
 
+	prefix := domain.Current().Scheme + "://pair?"
 	q := url.Values{}
 	q.Set("addr", primary)
-	if len(normAddrs) > 1 {
-		uriAddrs := normAddrs
-		if len(uriAddrs) > maxPairingURIAddrs {
-			uriAddrs = uriAddrs[:maxPairingURIAddrs]
-		}
-		q.Set("addrs", strings.Join(uriAddrs, ","))
-	}
 	q.Set("node", string(nodeID))
 	q.Set("fp", certSHA256)
 	q.Set("code", code)
+	if len(qrCandidates) > 1 {
+		uriAddrs := []string{primary}
+		for _, cand := range qrCandidates[1:] {
+			if len(uriAddrs) >= maxPairingURIAddrs {
+				break
+			}
+			trial := append(append([]string(nil), uriAddrs...), cand)
+			q.Set("addrs", strings.Join(trial, ","))
+			if len(prefix+q.Encode()) > maxPairingURIBytes {
+				break
+			}
+			uriAddrs = trial
+		}
+		if len(uriAddrs) > 1 {
+			q.Set("addrs", strings.Join(uriAddrs, ","))
+		} else {
+			q.Del("addrs")
+		}
+	}
 	return PairingInvite{
-		Code:       code,
-		URI:        domain.Current().Scheme + "://pair?" + q.Encode(),
-		PeerAddr:   primary,
-		PeerAddrs:  normAddrs,
-		CertSHA256: certSHA256,
-		ExpiresAt:  exp,
+		Code:          code,
+		URI:           prefix + q.Encode(),
+		PeerAddr:      primary,
+		PeerAddrs:     normAddrs,
+		PeerEndpoints: append([]AdvertisedEndpoint(nil), endpoints...),
+		CertSHA256:    certSHA256,
+		ExpiresAt:     exp,
 	}, nil
 }
 

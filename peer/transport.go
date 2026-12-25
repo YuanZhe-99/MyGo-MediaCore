@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -149,6 +148,11 @@ var ErrPeerRevoked = errors.New("peer: access revoked (403)")
 // to a newer optional /peer/v1 endpoint (such as POST /peer/v1/device/name).
 var ErrEndpointUnsupported = errors.New("peer: endpoint unsupported (404)")
 
+// ErrCertPinMismatch is returned when the remote TLS certificate SHA-256
+// fingerprint does not match the paired peer's pinned fingerprint (for example
+// when a private IP collides with another host or a local proxy intercepts TLS).
+var ErrCertPinMismatch = errors.New("peer: certificate pin mismatch")
+
 // SetOnPeerUpdated registers a callback invoked when an authenticated peer
 // updates persisted peer metadata such as its display name.
 func (s *Server) SetOnPeerUpdated(fn func()) {
@@ -185,6 +189,7 @@ func NewServer(id Identity, displayName string, store *storage.Store, onPaired f
 	s.mux.HandleFunc("POST /peer/v1/pair", s.handlePair)
 	s.mux.HandleFunc("GET /peer/v1/ping", s.requirePeer(s.handlePing))
 	s.mux.HandleFunc("POST /peer/v1/device/name", s.requirePeer(s.handleSetDisplayName))
+	s.mux.HandleFunc("POST /peer/v1/device/endpoints", s.requirePeer(s.handleSetPeerEndpoints))
 	return s
 }
 
@@ -318,20 +323,22 @@ func (s *Server) PreferredAV1Encoder() string {
 }
 
 // SetAdvertiseAddrs configures optional explicit host:port addresses (such as
-// Tailscale, EasyTier, or DDNS endpoints) to include first in pairing invites
-// and handshake responses.
+// Tailscale, EasyTier, or DDNS endpoints) to include first as host-shared
+// manual endpoints (Tier 2 on peers) in pairing invites and sync handshakes.
 func (s *Server) SetAdvertiseAddrs(addrs []string) {
 	norm := storage.MergePeerAddresses(addrs)
 	s.mu.Lock()
 	s.advertiseAddrs = norm
 	s.mu.Unlock()
+	InvalidateLocalEndpointCache()
 }
 
-// AdvertisedAddrs returns all client-connectable host:port addresses for this
-// server (user-configured SetAdvertiseAddrs first, followed by auto-detected
-// LAN/EasyTier/Tailscale/public IPv4 addresses when bound to 0.0.0.0 or ::, or
-// the explicit bind address such as 127.0.0.1 when bound specifically).
-func (s *Server) AdvertisedAddrs() []string {
+// AdvertisedEndpoints returns all client-connectable endpoints for this server:
+// host-configured manual advertise addresses first (Manual == true, Tier 2 on
+// peers), followed by filtered auto-detected LAN, verified mDNS (.local),
+// Tailscale, EasyTier, mesh, and WAN endpoints when bound to 0.0.0.0 or ::, or
+// the explicit bind address (such as 127.0.0.1 in tests) when bound specifically.
+func (s *Server) AdvertisedEndpoints() []AdvertisedEndpoint {
 	s.mu.Lock()
 	custom := append([]string(nil), s.advertiseAddrs...)
 	ln := s.ln
@@ -339,20 +346,63 @@ func (s *Server) AdvertisedAddrs() []string {
 	if ln == nil {
 		return nil
 	}
+	seen := map[string]bool{}
+	out := make([]AdvertisedEndpoint, 0, len(custom)+4)
+	add := func(ep AdvertisedEndpoint) {
+		norm := storage.NormalizePeerAddress(ep.Addr)
+		if norm == "" {
+			return
+		}
+		key := strings.ToLower(norm)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		ep.Addr = norm
+		ep.Kind = storage.NormalizeEndpointKind(ep.Kind, norm)
+		out = append(out, ep)
+	}
+	for _, a := range custom {
+		add(AdvertisedEndpoint{
+			Addr:   a,
+			Kind:   storage.InferEndpointKind(a),
+			Manual: true,
+		})
+	}
 	addr := ln.Addr().String()
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return storage.MergePeerAddresses(custom, []string{addr})
+		add(AdvertisedEndpoint{Addr: addr, Kind: storage.InferEndpointKind(addr)})
+		return out
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
-		detected := detectedAdvertiseIPv4s(port)
-		out := storage.MergePeerAddresses(custom, detected)
+		for _, ep := range detectAdvertiseEndpoints(port) {
+			add(ep)
+		}
 		if len(out) == 0 {
-			return []string{net.JoinHostPort("127.0.0.1", port)}
+			add(AdvertisedEndpoint{
+				Addr: net.JoinHostPort("127.0.0.1", port),
+				Kind: storage.EndpointKindLAN,
+			})
 		}
 		return out
 	}
-	return storage.MergePeerAddresses(custom, []string{addr})
+	add(AdvertisedEndpoint{Addr: addr, Kind: storage.InferEndpointKind(addr)})
+	return out
+}
+
+// AdvertisedAddrs returns all client-connectable host:port addresses for this
+// server in advertisement priority order.
+func (s *Server) AdvertisedAddrs() []string {
+	eps := s.AdvertisedEndpoints()
+	if len(eps) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(eps))
+	for _, ep := range eps {
+		out = append(out, ep.Addr)
+	}
+	return out
 }
 
 // AdvertisedAddr returns the primary client-connectable host:port for this server.
@@ -364,65 +414,26 @@ func (s *Server) AdvertisedAddr() string {
 	return addrs[0]
 }
 
-func isCGNATIPv4(ip net.IP) bool {
-	v4 := ip.To4()
-	return v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
-}
-
-func detectedAdvertiseIPv4s(port string) []string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	var lan, cgnat, pub []string
-	seen := map[string]bool{}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip := ipNet.IP.To4()
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-				continue
-			}
-			s := ip.String()
-			if seen[s] {
-				continue
-			}
-			seen[s] = true
-			ep := net.JoinHostPort(s, port)
-			switch {
-			case ip.IsPrivate():
-				lan = append(lan, ep)
-			case isCGNATIPv4(ip):
-				cgnat = append(cgnat, ep)
-			default:
-				pub = append(pub, ep)
-			}
-		}
-	}
-	sort.Strings(lan)
-	sort.Strings(cgnat)
-	sort.Strings(pub)
-	return storage.MergePeerAddresses(lan, cgnat, pub)
-}
-
 // IssuePairingInvite generates a single-use 6-digit code and QR URI embedding
-// all advertised addresses for this node.
+// prioritized advertised addresses within the QR byte budget alongside the full
+// AdvertisedEndpoints list.
 func (s *Server) IssuePairingInvite(ttl time.Duration) (PairingInvite, error) {
-	addrs := s.AdvertisedAddrs()
-	if len(addrs) == 0 {
+	eps := s.AdvertisedEndpoints()
+	if len(eps) == 0 {
 		return PairingInvite{}, errors.New("peer: remote access must be enabled before creating a pairing code")
 	}
-	return s.pairing.issue(s.id.NodeID, addrs, s.id.CertSHA256, ttl)
+	return s.pairing.issue(s.id.NodeID, eps, s.id.CertSHA256, ttl)
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func (s *Server) requirePeer(next http.HandlerFunc) http.HandlerFunc {
@@ -467,26 +478,28 @@ func (s *Server) applyCallerDisplayName(ctx context.Context, peerRec *storage.Pa
 }
 
 type pairRequest struct {
-	NodeID      identity.NodeID `json:"nodeId"`
-	DisplayName string          `json:"displayName"`
-	Platform    string          `json:"platform"`
-	DeviceKind  string          `json:"deviceKind,omitempty"`
-	PeerAddr    string          `json:"peerAddr"`
-	PeerAddrs   []string        `json:"peerAddrs,omitempty"`
-	Code        string          `json:"code"`
-	Proof       string          `json:"proof"`
+	NodeID              identity.NodeID      `json:"nodeId"`
+	DisplayName         string               `json:"displayName"`
+	Platform            string               `json:"platform"`
+	DeviceKind          string               `json:"deviceKind,omitempty"`
+	PeerAddr            string               `json:"peerAddr"`
+	PeerAddrs           []string             `json:"peerAddrs,omitempty"`
+	AdvertisedEndpoints []AdvertisedEndpoint `json:"advertisedEndpoints,omitempty"`
+	Code                string               `json:"code"`
+	Proof               string               `json:"proof"`
 }
 
 type pairResponse struct {
-	ProtocolVersion     int             `json:"protocolVersion"`
-	NodeID              identity.NodeID `json:"nodeId"`
-	DisplayName         string          `json:"displayName"`
-	Platform            string          `json:"platform"`
-	DeviceKind          string          `json:"deviceKind,omitempty"`
-	PreferredAV1Encoder string          `json:"preferredAv1Encoder,omitempty"`
-	PeerAddrs           []string        `json:"peerAddrs,omitempty"`
-	CertSHA256          string          `json:"certSha256"`
-	Proof               string          `json:"proof"`
+	ProtocolVersion     int                  `json:"protocolVersion"`
+	NodeID              identity.NodeID      `json:"nodeId"`
+	DisplayName         string               `json:"displayName"`
+	Platform            string               `json:"platform"`
+	DeviceKind          string               `json:"deviceKind,omitempty"`
+	PreferredAV1Encoder string               `json:"preferredAv1Encoder,omitempty"`
+	PeerAddrs           []string             `json:"peerAddrs,omitempty"`
+	AdvertisedEndpoints []AdvertisedEndpoint `json:"advertisedEndpoints,omitempty"`
+	CertSHA256          string               `json:"certSha256"`
+	Proof               string               `json:"proof"`
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -509,20 +522,36 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	callerAddrs := storage.MergePeerAddresses([]string{req.PeerAddr}, req.PeerAddrs)
+	allowLoopback := isLoopbackRemoteAddr(r.RemoteAddr)
+	var callerEndpoints []storage.PeerEndpoint
+	if len(req.AdvertisedEndpoints) > 0 {
+		callerEndpoints = FilterRemoteEndpoints(req.AdvertisedEndpoints, allowLoopback)
+	} else {
+		rawList := storage.MergePeerAddresses([]string{req.PeerAddr}, req.PeerAddrs)
+		adv := make([]AdvertisedEndpoint, 0, len(rawList))
+		for _, a := range rawList {
+			adv = append(adv, AdvertisedEndpoint{Addr: a, Kind: storage.InferEndpointKind(a)})
+		}
+		callerEndpoints = FilterRemoteEndpoints(adv, allowLoopback)
+	}
+	callerAddrs := make([]string, 0, len(callerEndpoints))
+	for _, ep := range callerEndpoints {
+		callerAddrs = append(callerAddrs, ep.Addr)
+	}
 	callerPrimary := ""
 	if len(callerAddrs) > 0 {
 		callerPrimary = callerAddrs[0]
 	}
 	peerRec := storage.PairedPeer{
-		NodeID:      req.NodeID,
-		DisplayName: strings.TrimSpace(req.DisplayName),
-		Address:     callerPrimary,
-		Addresses:   callerAddrs,
-		CertSHA256:  CertFingerprintHex(clientDER),
-		Platform:    req.Platform,
-		DeviceKind:  NormalizeDeviceKind(req.DeviceKind, req.Platform),
-		Online:      true,
+		NodeID:          req.NodeID,
+		DisplayName:     strings.TrimSpace(req.DisplayName),
+		Address:         callerPrimary,
+		Addresses:       callerAddrs,
+		RemoteEndpoints: callerEndpoints,
+		CertSHA256:      CertFingerprintHex(clientDER),
+		Platform:        req.Platform,
+		DeviceKind:      NormalizeDeviceKind(req.DeviceKind, req.Platform),
+		Online:          true,
 	}
 	if peerRec.DisplayName == "" {
 		peerRec.DisplayName = "Peer PC"
@@ -535,6 +564,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		s.onPaired(peerRec)
 	}
 
+	srvEndpoints := s.AdvertisedEndpoints()
+	srvAddrs := make([]string, 0, len(srvEndpoints))
+	for _, ep := range srvEndpoints {
+		srvAddrs = append(srvAddrs, ep.Addr)
+	}
 	serverProof := hex.EncodeToString(computePairingProof(strings.ReplaceAll(strings.TrimSpace(req.Code), " ", ""), clientDER, s.id.CertDER, "server"))
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(pairResponse{
@@ -544,27 +578,32 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		Platform:            runtime.GOOS + "/" + runtime.GOARCH,
 		DeviceKind:          s.DeviceKind(),
 		PreferredAV1Encoder: s.PreferredAV1Encoder(),
-		PeerAddrs:           s.AdvertisedAddrs(),
+		PeerAddrs:           srvAddrs,
+		AdvertisedEndpoints: srvEndpoints,
 		CertSHA256:          s.id.CertSHA256,
 		Proof:               serverProof,
 	})
 }
 
 // PingInfo carries the authenticated capability payload returned by
-// GET /peer/v1/ping along with the measured round-trip time in milliseconds.
+// GET /peer/v1/ping along with the measured round-trip time, advertised
+// endpoints, and per-address probe diagnostics.
 type PingInfo struct {
-	OK                  bool            `json:"ok"`
-	ProtocolVersion     int             `json:"protocolVersion"`
-	NodeID              identity.NodeID `json:"nodeId"`
-	DisplayName         string          `json:"displayName"`
-	Platform            string          `json:"platform"`
-	DeviceKind          string          `json:"deviceKind,omitempty"`
-	PreferredAV1Encoder string          `json:"preferredAv1Encoder,omitempty"`
-	CanTranscode        bool            `json:"canTranscode"`
-	ServerAddr          string          `json:"serverAddr,omitempty"`
-	MatchedAddr         string          `json:"-"`
-	RTTMs               int             `json:"-"`
-	NameHeaderSeen      bool            `json:"-"`
+	OK                  bool                   `json:"ok"`
+	ProtocolVersion     int                    `json:"protocolVersion"`
+	NodeID              identity.NodeID        `json:"nodeId"`
+	DisplayName         string                 `json:"displayName"`
+	Platform            string                 `json:"platform"`
+	DeviceKind          string                 `json:"deviceKind,omitempty"`
+	PreferredAV1Encoder string                 `json:"preferredAv1Encoder,omitempty"`
+	CanTranscode        bool                   `json:"canTranscode"`
+	ServerAddr          string                 `json:"serverAddr,omitempty"`
+	AdvertisedEndpoints []AdvertisedEndpoint   `json:"advertisedEndpoints,omitempty"`
+	MatchedAddr         string                 `json:"-"`
+	RTTMs               int                    `json:"-"`
+	NameHeaderSeen      bool                   `json:"-"`
+	ProbeResults        []storage.PeerEndpoint `json:"-"`
+	CertMismatchAddrs   []string               `json:"-"`
 }
 
 func (s *Server) handleSetDisplayName(w http.ResponseWriter, r *http.Request) {
@@ -593,7 +632,44 @@ func (s *Server) handleSetDisplayName(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleSetPeerEndpoints(w http.ResponseWriter, r *http.Request) {
+	caller, ok := CallerFromContext(r.Context())
+	if !ok {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	var body struct {
+		Endpoints []AdvertisedEndpoint `json:"endpoints"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
+		http.Error(w, "invalid endpoints payload", http.StatusBadRequest)
+		return
+	}
+	if len(body.Endpoints) > 0 {
+		filtered := FilterRemoteEndpoints(body.Endpoints, isLoopbackRemoteAddr(r.RemoteAddr))
+		if len(filtered) > 0 {
+			_, _ = s.store.SyncPeerRemoteEndpoints(r.Context(), caller.NodeID, filtered, true)
+			s.mu.Lock()
+			cb := s.onPeerUpdated
+			s.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":                  true,
+		"advertisedEndpoints": s.AdvertisedEndpoints(),
+	})
+}
+
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
+	eps := s.AdvertisedEndpoints()
+	primary := ""
+	if len(eps) > 0 {
+		primary = eps[0].Addr
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(PingInfo{
 		OK:                  true,
@@ -604,7 +680,8 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		DeviceKind:          s.DeviceKind(),
 		PreferredAV1Encoder: s.PreferredAV1Encoder(),
 		CanTranscode:        s.CanTranscode(),
-		ServerAddr:          s.AdvertisedAddr(),
+		ServerAddr:          primary,
+		AdvertisedEndpoints: eps,
 	})
 }
 
@@ -619,8 +696,20 @@ func PairWithPeer(ctx context.Context, localID Identity, localName, localPeerAdd
 // completes the HMAC-bound pairing handshake once against the first reachable
 // address whose certificate matches expectedCertSHA256 (when provided), and
 // returns a PairedPeer containing the winning Address plus all candidate and
-// server-advertised addresses.
+// server-advertised endpoints.
 func PairWithPeerAddrs(ctx context.Context, localID Identity, localName string, localPeerAddrs, addrs []string, code, expectedCertSHA256 string) (storage.PairedPeer, error) {
+	localNorm := storage.MergePeerAddresses(localPeerAddrs)
+	localEps := make([]AdvertisedEndpoint, 0, len(localNorm))
+	for _, a := range localNorm {
+		localEps = append(localEps, AdvertisedEndpoint{Addr: a, Kind: storage.InferEndpointKind(a)})
+	}
+	return PairWithPeerEndpoints(ctx, localID, localName, localEps, addrs, code, expectedCertSHA256)
+}
+
+// PairWithPeerEndpoints behaves like PairWithPeerAddrs while transmitting this
+// node's structured AdvertisedEndpoints (preserving host-shared manual vs auto
+// provenance) and recording the remote peer's structured AdvertisedEndpoints.
+func PairWithPeerEndpoints(ctx context.Context, localID Identity, localName string, localEndpoints []AdvertisedEndpoint, addrs []string, code, expectedCertSHA256 string) (storage.PairedPeer, error) {
 	cands := storage.MergePeerAddresses(addrs)
 	code = strings.ReplaceAll(strings.TrimSpace(code), " ", "")
 	if len(cands) == 0 || len(code) != 6 {
@@ -635,20 +724,27 @@ func PairWithPeerAddrs(ctx context.Context, localID Identity, localName string, 
 	clientProof := hex.EncodeToString(computePairingProof(code, localID.CertDER, serverDER, "client"))
 	cli := NewPinnedHTTPClient(localID, CertFingerprintHex(serverDER), 10*time.Second)
 
-	localNorm := storage.MergePeerAddresses(localPeerAddrs)
+	localAddrs := make([]string, 0, len(localEndpoints))
+	for _, ep := range localEndpoints {
+		if norm := storage.NormalizePeerAddress(ep.Addr); norm != "" {
+			localAddrs = append(localAddrs, norm)
+		}
+	}
+	localAddrs = storage.MergePeerAddresses(localAddrs)
 	localPrimary := ""
-	if len(localNorm) > 0 {
-		localPrimary = localNorm[0]
+	if len(localAddrs) > 0 {
+		localPrimary = localAddrs[0]
 	}
 	payload, _ := json.Marshal(pairRequest{
-		NodeID:      localID.NodeID,
-		DisplayName: localName,
-		Platform:    runtime.GOOS + "/" + runtime.GOARCH,
-		DeviceKind:  DefaultDeviceKind(),
-		PeerAddr:    localPrimary,
-		PeerAddrs:   localNorm,
-		Code:        code,
-		Proof:       clientProof,
+		NodeID:              localID.NodeID,
+		DisplayName:         localName,
+		Platform:            runtime.GOOS + "/" + runtime.GOARCH,
+		DeviceKind:          DefaultDeviceKind(),
+		PeerAddr:            localPrimary,
+		PeerAddrs:           localAddrs,
+		AdvertisedEndpoints: localEndpoints,
+		Code:                code,
+		Proof:               clientProof,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/pair", bytes.NewReader(payload))
 	if err != nil {
@@ -674,46 +770,85 @@ func PairWithPeerAddrs(ctx context.Context, localID Identity, localName string, 
 		return storage.PairedPeer{}, errors.New("peer: server pairing proof verification failed")
 	}
 
-	return storage.PairedPeer{
-		NodeID:      pr.NodeID,
-		DisplayName: pr.DisplayName,
-		Address:     addr,
-		Addresses:   storage.MergePeerAddresses([]string{addr}, cands, pr.PeerAddrs),
-		CertSHA256:  CertFingerprintHex(serverDER),
-		Platform:    pr.Platform,
-		DeviceKind:  NormalizeDeviceKind(pr.DeviceKind, pr.Platform),
-		Online:      true,
-	}, nil
+	allowLoopback := storage.IsLoopbackPeerAddress(addr)
+	var remoteEps []storage.PeerEndpoint
+	if len(pr.AdvertisedEndpoints) > 0 {
+		remoteEps = FilterRemoteEndpoints(pr.AdvertisedEndpoints, allowLoopback)
+	} else {
+		rawList := storage.MergePeerAddresses([]string{addr}, cands, pr.PeerAddrs)
+		adv := make([]AdvertisedEndpoint, 0, len(rawList))
+		for _, a := range rawList {
+			adv = append(adv, AdvertisedEndpoint{Addr: a, Kind: storage.InferEndpointKind(a)})
+		}
+		remoteEps = FilterRemoteEndpoints(adv, allowLoopback)
+	}
+	// Ensure the winning pairing address is always represented and marked reachable.
+	nowUnix := time.Now().UTC().Unix()
+	winFound := false
+	for i := range remoteEps {
+		if strings.EqualFold(remoteEps[i].Addr, addr) {
+			remoteEps[i].Reachable = true
+			remoteEps[i].LastVerifiedAt = nowUnix
+			winFound = true
+			break
+		}
+	}
+	if !winFound && !storage.IsInvalidProxyOrReservedAddress(addr) {
+		remoteEps = append([]storage.PeerEndpoint{{
+			Addr:           addr,
+			Kind:           storage.InferEndpointKind(addr),
+			Source:         storage.EndpointSourcePeerAuto,
+			Reachable:      true,
+			LastVerifiedAt: nowUnix,
+		}}, remoteEps...)
+	}
+	remoteEps = storage.NormalizePeerEndpoints(remoteEps)
+
+	rec := storage.PairedPeer{
+		NodeID:          pr.NodeID,
+		DisplayName:     pr.DisplayName,
+		Address:         addr,
+		Addresses:       storage.MergePeerAddresses([]string{addr}, cands, pr.PeerAddrs),
+		RemoteEndpoints: remoteEps,
+		CertSHA256:      CertFingerprintHex(serverDER),
+		Platform:        pr.Platform,
+		DeviceKind:      NormalizeDeviceKind(pr.DeviceKind, pr.Platform),
+		Online:          true,
+	}
+	rec.Addresses = rec.RankedEffectiveAddresses()
+	return rec, nil
 }
 
 func probeFirstPairingTLS(ctx context.Context, localID Identity, cands []string, expectedCertSHA256 string) (string, []byte, error) {
 	wantFP := strings.ToLower(strings.TrimSpace(expectedCertSHA256))
+	dialFn := peerDialContext(&net.Dialer{Timeout: 6 * time.Second})
 	probeOne := func(pctx context.Context, target string) ([]byte, error) {
 		var der []byte
-		dialer := &tls.Dialer{
-			NetDialer: &net.Dialer{Timeout: 6 * time.Second},
-			Config: &tls.Config{
-				MinVersion:         tls.VersionTLS13,
-				Certificates:       []tls.Certificate{localID.Certificate},
-				InsecureSkipVerify: true, // verified via expectedCertSHA256 pin + HMAC binding proof
-				VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-					if len(rawCerts) == 0 {
-						return errors.New("peer: server presented no certificate")
-					}
-					fp := CertFingerprintHex(rawCerts[0])
-					if wantFP != "" && !strings.EqualFold(fp, wantFP) {
-						return errors.New("peer: server TLS certificate fingerprint mismatch (possible MITM)")
-					}
-					der = append([]byte(nil), rawCerts[0]...)
-					return nil
-				},
-			},
-		}
-		conn, err := dialer.DialContext(pctx, "tcp", target)
+		rawConn, err := dialFn(pctx, "tcp", target)
 		if err != nil {
 			return nil, fmt.Errorf("peer: connect %s: %w", target, err)
 		}
-		_ = conn.Close()
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			Certificates:       []tls.Certificate{localID.Certificate},
+			InsecureSkipVerify: true, // verified via expectedCertSHA256 pin + HMAC binding proof
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return errors.New("peer: server presented no certificate")
+				}
+				fp := CertFingerprintHex(rawCerts[0])
+				if wantFP != "" && !strings.EqualFold(fp, wantFP) {
+					return errors.New("peer: server TLS certificate fingerprint mismatch (possible MITM)")
+				}
+				der = append([]byte(nil), rawCerts[0]...)
+				return nil
+			},
+		})
+		if err := tlsConn.HandshakeContext(pctx); err != nil {
+			_ = tlsConn.Close()
+			return nil, fmt.Errorf("peer: connect %s: %w", target, err)
+		}
+		_ = tlsConn.Close()
 		if len(der) == 0 {
 			return nil, errors.New("peer: missing server certificate")
 		}
@@ -751,7 +886,8 @@ func probeFirstPairingTLS(ctx context.Context, localID Identity, cands []string,
 }
 
 // NewPinnedHTTPClient returns an HTTPS client enforcing TLS 1.3 mutual
-// authentication with strict SHA-256 certificate pinning to expectedCertSHA256.
+// authentication with strict SHA-256 certificate pinning to expectedCertSHA256
+// and Fake-IP-bypassing MagicDNS dial support.
 func NewPinnedHTTPClient(localID Identity, expectedCertSHA256 string, timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -760,6 +896,7 @@ func NewPinnedHTTPClient(localID Identity, expectedCertSHA256 string, timeout ti
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
+			DialContext: peerDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
 			TLSClientConfig: &tls.Config{
 				MinVersion:         tls.VersionTLS13,
 				Certificates:       []tls.Certificate{localID.Certificate},
@@ -769,7 +906,7 @@ func NewPinnedHTTPClient(localID Identity, expectedCertSHA256 string, timeout ti
 						return errors.New("peer: missing remote certificate")
 					}
 					if CertFingerprintHex(rawCerts[0]) != want {
-						return errors.New("peer: certificate pin mismatch")
+						return ErrCertPinMismatch
 					}
 					return nil
 				},
@@ -792,7 +929,7 @@ func NewPinnedStreamingHTTPClient(localID Identity, expectedCertSHA256 string, r
 	cli := NewPinnedHTTPClient(localID, expectedCertSHA256, 10*time.Second)
 	cli.Timeout = 0
 	if tr, ok := cli.Transport.(*http.Transport); ok && tr != nil {
-		tr.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		tr.DialContext = peerDialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second})
 		tr.TLSHandshakeTimeout = 10 * time.Second
 		tr.ResponseHeaderTimeout = responseHeaderTimeout
 		tr.IdleConnTimeout = 90 * time.Second
@@ -809,10 +946,11 @@ func PingPeer(ctx context.Context, localID Identity, peerRec storage.PairedPeer)
 	return info.RTTMs, nil
 }
 
-// PingPeerInfo sends an authenticated mTLS GET /peer/v1/ping across peerRec's
-// effective addresses in parallel (first reachable address wins) and returns
-// the peer's protocol version, device kind, optional preferred AV1 encoder,
-// winning MatchedAddr, and RTT.
+// PingPeerInfo sends an authenticated mTLS GET /peer/v1/ping across all of
+// peerRec's candidate addresses in parallel, enforcing strict tier precedence
+// (Tier 1 local manual > Tier 2 peer-shared manual > Tier 3 auto, lowest RTT
+// within the winning tier) and collecting per-endpoint reachability plus any
+// certificate-pin mismatch conflicts.
 func PingPeerInfo(ctx context.Context, localID Identity, peerRec storage.PairedPeer) (PingInfo, error) {
 	return PingPeerInfoWithName(ctx, localID, "", peerRec)
 }
@@ -821,41 +959,163 @@ func PingPeerInfo(ctx context.Context, localID Identity, peerRec storage.PairedP
 // HeaderDisplayName so the remote peer updates its cached display name on the
 // same round-trip (including for thin mobile clients without a listener).
 func PingPeerInfoWithName(ctx context.Context, localID Identity, localName string, peerRec storage.PairedPeer) (PingInfo, error) {
-	cands := peerRec.EffectiveAddresses()
+	cands := peerRec.RankedEffectiveAddresses()
 	if len(cands) == 0 {
 		return PingInfo{}, errors.New("peer: empty address")
 	}
+	nowUnix := time.Now().UTC().Unix()
 	if len(cands) == 1 {
-		return pingPeerInfoAt(ctx, localID, localName, cands[0], peerRec.CertSHA256)
+		info, err := pingPeerInfoAt(ctx, localID, localName, cands[0], peerRec.CertSHA256)
+		if err != nil {
+			out := PingInfo{}
+			if errors.Is(err, ErrCertPinMismatch) {
+				out.CertMismatchAddrs = []string{cands[0]}
+			} else if !errors.Is(err, ErrPeerRevoked) {
+				out.ProbeResults = []storage.PeerEndpoint{{
+					Addr:           cands[0],
+					Reachable:      false,
+					LastVerifiedAt: nowUnix,
+				}}
+			}
+			return out, err
+		}
+		info.ProbeResults = []storage.PeerEndpoint{{
+			Addr:           cands[0],
+			Reachable:      true,
+			RTTMs:          info.RTTMs,
+			LastVerifiedAt: nowUnix,
+		}}
+		return info, nil
 	}
+
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	type result struct {
+		addr string
+		tier int
 		info PingInfo
 		err  error
 	}
 	ch := make(chan result, len(cands))
+	pendingByTier := [4]int{}
 	for _, addr := range cands {
 		a := addr
+		tier := peerRec.EndpointTier(a)
+		if tier < 1 || tier > 3 {
+			tier = 3
+		}
+		pendingByTier[tier]++
 		go func() {
 			info, err := pingPeerInfoAt(probeCtx, localID, localName, a, peerRec.CertSHA256)
-			ch <- result{info: info, err: err}
+			ch <- result{addr: a, tier: tier, info: info, err: err}
 		}()
 	}
-	var lastErr error
-	for range cands {
-		res := <-ch
-		if res.err == nil {
-			cancel()
-			return res.info, nil
+
+	var (
+		hasBest      bool
+		bestTier     = 4
+		bestInfo     PingInfo
+		lastErr      error
+		probeResults = make([]storage.PeerEndpoint, 0, len(cands))
+		mismatches   []string
+		graceTimer   *time.Timer
+		graceCh      <-chan time.Time
+		graceMode    int // 0 = none, 1 = waiting on higher tier (1500ms), 2 = same-tier tiebreak (150ms)
+	)
+	stopGrace := func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+			graceTimer = nil
+			graceCh = nil
+			graceMode = 0
 		}
-		if errors.Is(res.err, ErrPeerRevoked) {
-			cancel()
-			return PingInfo{}, res.err
-		}
-		lastErr = res.err
 	}
-	return PingInfo{}, lastErr
+	defer stopGrace()
+
+	hasPendingHigherTier := func(tier int) bool {
+		for t := 1; t < tier; t++ {
+			if pendingByTier[t] > 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	remaining := len(cands)
+	for remaining > 0 {
+		select {
+		case res := <-ch:
+			remaining--
+			pendingByTier[res.tier]--
+			if res.err == nil {
+				probeResults = append(probeResults, storage.PeerEndpoint{
+					Addr:           res.addr,
+					Reachable:      true,
+					RTTMs:          res.info.RTTMs,
+					LastVerifiedAt: nowUnix,
+				})
+				if !hasBest || res.tier < bestTier || (res.tier == bestTier && res.info.RTTMs < bestInfo.RTTMs) {
+					hasBest = true
+					bestTier = res.tier
+					bestInfo = res.info
+				}
+			} else {
+				if errors.Is(res.err, ErrPeerRevoked) {
+					cancel()
+					return PingInfo{}, res.err
+				}
+				if errors.Is(res.err, ErrCertPinMismatch) {
+					mismatches = append(mismatches, res.addr)
+				} else {
+					probeResults = append(probeResults, storage.PeerEndpoint{
+						Addr:           res.addr,
+						Reachable:      false,
+						RTTMs:          0,
+						LastVerifiedAt: nowUnix,
+					})
+				}
+				lastErr = res.err
+			}
+
+			if hasBest && remaining > 0 {
+				if hasPendingHigherTier(bestTier) {
+					if graceMode != 1 {
+						stopGrace()
+						graceTimer = time.NewTimer(1500 * time.Millisecond)
+						graceCh = graceTimer.C
+						graceMode = 1
+					}
+				} else if pendingByTier[bestTier] > 0 {
+					if graceMode != 2 {
+						stopGrace()
+						graceTimer = time.NewTimer(150 * time.Millisecond)
+						graceCh = graceTimer.C
+						graceMode = 2
+					}
+				} else {
+					// Winning tier is complete and no higher-tier probes remain.
+					if graceMode != 2 {
+						stopGrace()
+						graceTimer = time.NewTimer(80 * time.Millisecond)
+						graceCh = graceTimer.C
+						graceMode = 2
+					}
+				}
+			}
+		case <-graceCh:
+			cancel()
+			remaining = 0
+		}
+	}
+	if hasBest {
+		bestInfo.ProbeResults = probeResults
+		bestInfo.CertMismatchAddrs = mismatches
+		return bestInfo, nil
+	}
+	return PingInfo{
+		ProbeResults:      probeResults,
+		CertMismatchAddrs: mismatches,
+	}, lastErr
 }
 
 func pingPeerInfoAt(ctx context.Context, localID Identity, localName, addr, certSHA256 string) (PingInfo, error) {
@@ -985,4 +1245,82 @@ func announceDisplayNameAt(ctx context.Context, localID Identity, cleanName, add
 		}
 	}
 	return hdrName, nil
+}
+
+// AnnounceEndpoints pushes this node's latest AdvertisedEndpoints to peerRec
+// over pinned mTLS 1.3 via POST /peer/v1/device/endpoints (racing candidate
+// addresses in parallel) and returns the peer's current AdvertisedEndpoints
+// along with the winning address.
+func AnnounceEndpoints(ctx context.Context, localID Identity, peerRec storage.PairedPeer, endpoints []AdvertisedEndpoint) ([]AdvertisedEndpoint, string, error) {
+	if len(endpoints) == 0 {
+		return nil, "", nil
+	}
+	cands := peerRec.EffectiveAddresses()
+	if len(cands) == 0 {
+		return nil, "", errors.New("peer: empty address")
+	}
+	if len(cands) == 1 {
+		eps, err := announceEndpointsAt(ctx, localID, endpoints, cands[0], peerRec.CertSHA256)
+		return eps, cands[0], err
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	type result struct {
+		eps  []AdvertisedEndpoint
+		addr string
+		err  error
+	}
+	ch := make(chan result, len(cands))
+	for _, addr := range cands {
+		a := addr
+		go func() {
+			eps, err := announceEndpointsAt(probeCtx, localID, endpoints, a, peerRec.CertSHA256)
+			ch <- result{eps: eps, addr: a, err: err}
+		}()
+	}
+	var lastErr error
+	for range cands {
+		res := <-ch
+		if res.err == nil || errors.Is(res.err, ErrEndpointUnsupported) || errors.Is(res.err, ErrPeerRevoked) {
+			cancel()
+			return res.eps, res.addr, res.err
+		}
+		lastErr = res.err
+	}
+	return nil, "", lastErr
+}
+
+func announceEndpointsAt(ctx context.Context, localID Identity, endpoints []AdvertisedEndpoint, addr, certSHA256 string) ([]AdvertisedEndpoint, error) {
+	payload, err := json.Marshal(map[string]any{"endpoints": endpoints})
+	if err != nil {
+		return nil, err
+	}
+	cli := NewPinnedHTTPClient(localID, certSHA256, 5*time.Second)
+	defer cli.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/device/endpoints", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, ErrPeerRevoked
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrEndpointUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("peer: announce endpoints HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		AdvertisedEndpoints []AdvertisedEndpoint `json:"advertisedEndpoints"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&out); err == nil {
+		return out.AdvertisedEndpoints, nil
+	}
+	return nil, nil
 }

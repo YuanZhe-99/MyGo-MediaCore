@@ -41,17 +41,25 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 			if localName != "" && info.NameHeaderSeen {
 				n.markDisplayNameAnnounced(peerNodeID, localName)
 			}
+			if len(info.AdvertisedEndpoints) > 0 {
+				n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, info.MatchedAddr, info.AdvertisedEndpoints)
+			}
+			_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, info.MatchedAddr, info.ProbeResults, info.CertMismatchAddrs)
 			if info.MatchedAddr != "" && info.MatchedAddr != rec.Address {
-				_ = n.store.TouchPeerSeen(ctx, peerNodeID, info.MatchedAddr)
 				rec.Address = info.MatchedAddr
 				manifest, err = peer.FetchCatalogManifestWithName(ctx, n.peerID, localName, rec)
 			}
+		} else if len(info.CertMismatchAddrs) > 0 {
+			_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, "", info.ProbeResults, info.CertMismatchAddrs)
 		}
 	}
 	if err != nil {
 		_ = n.store.SetPeerOnline(ctx, peerNodeID, false)
 		n.notify()
 		return 0, err
+	}
+	if len(manifest.AdvertisedEndpoints) > 0 {
+		n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, rec.Address, manifest.AdvertisedEndpoints)
 	}
 	if n.applyPeerDisplayName(ctx, peerNodeID, rec.DisplayName, manifest.DisplayName) {
 		rec.DisplayName = strings.TrimSpace(manifest.DisplayName)

@@ -1,0 +1,496 @@
+package peer
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
+	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
+)
+
+func mustIPNet(t *testing.T, cidr string) net.IPNet {
+	t.Helper()
+	ip, n, err := net.ParseCIDR(cidr)
+	if err != nil {
+		t.Fatalf("ParseCIDR(%q): %v", cidr, err)
+	}
+	return net.IPNet{IP: ip, Mask: n.Mask}
+}
+
+func TestClassifyInterfacesFiltersProxyTUNAndVMsPreservesMeshAndLAN(t *testing.T) {
+	upBroadcast := net.FlagUp | net.FlagBroadcast
+	upP2P := net.FlagUp | net.FlagPointToPoint
+
+	ifaces := []netInterfaceSnapshot{
+		// Real physical LAN adapters.
+		{Name: "en0", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.1.50/24")}},
+		{Name: "br0", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.10.20/24")}},
+		// Proxy TUN adapters (must be dropped).
+		{Name: "Meta", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "198.18.0.1/16")}},
+		{Name: "Mihomo", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "198.19.0.1/16")}},
+		{Name: "sing-box", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "172.19.0.1/30")}},
+		{Name: "utun4", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "198.18.0.2/16")}}, // Surge/Clash on macOS utun
+		{Name: "utun5", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "172.19.0.1/30")}}, // Sing-box /30 on macOS utun
+		{Name: "utun9", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "172.19.0.1/28")}}, // Hiddify /28 on macOS utun
+		// Container / VM bridges (must be dropped).
+		{Name: "docker0", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.17.0.1/16")}},
+		{Name: "br-a1b2c3d4e5f6", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.20.0.1/16")}},
+		{Name: "veth9a1b2c", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.21.0.2/16")}},
+		{Name: "vEthernet (WSL (Hyper-V firewall))", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.28.16.1/20")}},
+		{Name: "vEthernet (Default Switch)", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.29.0.1/20")}},
+		{Name: "VMware Network Adapter VMnet8", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.220.1/24")}},
+		{Name: "bridge100", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.64.1/24")}},
+		{Name: "vmenet0", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.65.1/24")}},
+		// Overlay service IPs & reserved ranges (must be dropped).
+		{Name: "utun1", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "100.100.100.100/32"), mustIPNet(t, "100.100.100.101/32")}},
+		{Name: "eth9", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.0.2.5/24"), mustIPNet(t, "169.254.1.2/16")}},
+		// Valid overlay mesh interfaces (must be kept and accurately classified!).
+		{Name: "utun3", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "100.88.12.34/32")}},   // macOS Tailscale
+		{Name: "utun6", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "192.168.156.62/24")}}, // macOS EasyTier custom /24
+		{Name: "easytier-tun", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "10.126.126.2/24")}},
+	}
+
+	mesh := MeshProbeResult{
+		TailscaleIPs:     map[string]bool{"100.88.12.34": true},
+		EasyTierIPs:      map[string]bool{"192.168.156.62": true},
+		TailscaleDomains: []string{"mac-mini.tail1234.ts.net"},
+		EasyTierDomains:  []string{"mac-mini.et.net"},
+		MDNSHostname:     "mac-mini.local",
+	}
+
+	got := classifyInterfaces(ifaces, "42891", mesh)
+	byAddr := map[string]string{}
+	for _, ep := range got {
+		byAddr[ep.Addr] = ep.Kind
+	}
+
+	// Must NOT contain any proxy TUN, Fake-IP, VM bridge, or service IP.
+	for _, banned := range []string{
+		"198.18.0.1:42891", "198.19.0.1:42891", "198.18.0.2:42891",
+		"172.19.0.1:42891", "172.17.0.1:42891", "172.20.0.1:42891",
+		"172.21.0.2:42891", "172.28.16.1:42891", "172.29.0.1:42891",
+		"192.168.220.1:42891", "192.168.64.1:42891", "192.168.65.1:42891",
+		"100.100.100.100:42891", "100.100.100.101:42891",
+		"192.0.2.5:42891", "169.254.1.2:42891",
+	} {
+		if _, ok := byAddr[banned]; ok {
+			t.Fatalf("expected invalid/TUN/VM address %s to be dropped, got %+v", banned, got)
+		}
+	}
+
+	// Must keep all valid LAN, mDNS, Tailscale, and EasyTier endpoints with accurate kinds.
+	wantKinds := map[string]string{
+		"192.168.1.50:42891":             storage.EndpointKindLAN,
+		"192.168.10.20:42891":            storage.EndpointKindLAN,
+		"mac-mini.local:42891":           storage.EndpointKindMDNS,
+		"mac-mini.tail1234.ts.net:42891": storage.EndpointKindTailscale,
+		"100.88.12.34:42891":             storage.EndpointKindTailscale,
+		"mac-mini.et.net:42891":          storage.EndpointKindEasyTier,
+		"192.168.156.62:42891":           storage.EndpointKindEasyTier,
+		"10.126.126.2:42891":             storage.EndpointKindEasyTier,
+	}
+	for addr, wantKind := range wantKinds {
+		if gotKind := byAddr[addr]; gotKind != wantKind {
+			t.Fatalf("addr %s kind = %q, want %q (all=%+v)", addr, gotKind, wantKind, got)
+		}
+	}
+	// LAN must lead ahead of domains/mesh.
+	if got[0].Kind != storage.EndpointKindLAN {
+		t.Fatalf("expected LAN first in auto endpoints, got %+v", got)
+	}
+}
+
+// startMockDNSServer launches a minimal RFC 1035 UDP DNS responder on loopback
+// supporting A (type 1) and PTR (type 12) queries for deterministic tests.
+func startMockDNSServer(t *testing.T, aRecords map[string]string, ptrRecords map[string]string) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket mock DNS: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			qname, qend, ok := parseDNSName(buf[:n], 12)
+			if !ok || qend+4 > n {
+				continue
+			}
+			qtype := binary.BigEndian.Uint16(buf[qend : qend+2])
+			qclass := binary.BigEndian.Uint16(buf[qend+2 : qend+4])
+			lname := strings.ToLower(strings.TrimSuffix(qname, "."))
+
+			resp := make([]byte, 0, 256)
+			resp = append(resp, buf[0], buf[1]) // tx ID
+			flags := uint16(0x8180)             // QR=1, RD=1, RA=1, RCODE=0
+			var rdata []byte
+			var rtype uint16
+			switch qtype {
+			case 1: // A
+				if ipStr, found := aRecords[lname]; found {
+					if ip := net.ParseIP(ipStr).To4(); ip != nil {
+						rtype = 1
+						rdata = append([]byte(nil), ip...)
+					}
+				}
+			case 12: // PTR
+				if target, found := ptrRecords[lname]; found {
+					rtype = 12
+					rdata = encodeDNSName(target)
+				}
+			}
+			if len(rdata) == 0 {
+				flags = 0x8183 // NXDOMAIN
+			}
+			var hdr [10]byte
+			binary.BigEndian.PutUint16(hdr[0:2], flags)
+			binary.BigEndian.PutUint16(hdr[2:4], 1) // QDCOUNT
+			if len(rdata) > 0 {
+				binary.BigEndian.PutUint16(hdr[4:6], 1) // ANCOUNT
+			}
+			resp = append(resp, hdr[:]...)
+			resp = append(resp, buf[12:qend+4]...) // Echo Question
+			if len(rdata) > 0 {
+				// Answer: pointer to name at offset 12 (0xC00C)
+				var ans [12]byte
+				binary.BigEndian.PutUint16(ans[0:2], 0xC00C)
+				binary.BigEndian.PutUint16(ans[2:4], rtype)
+				binary.BigEndian.PutUint16(ans[4:6], qclass)
+				binary.BigEndian.PutUint32(ans[6:10], 60)
+				binary.BigEndian.PutUint16(ans[10:12], uint16(len(rdata)))
+				resp = append(resp, ans[:]...)
+				resp = append(resp, rdata...)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	return pc.LocalAddr().String()
+}
+
+func parseDNSName(msg []byte, off int) (string, int, bool) {
+	var labels []string
+	for off < len(msg) {
+		l := int(msg[off])
+		off++
+		if l == 0 {
+			return strings.Join(labels, "."), off, true
+		}
+		if off+l > len(msg) {
+			return "", 0, false
+		}
+		labels = append(labels, string(msg[off:off+l]))
+		off += l
+	}
+	return "", 0, false
+}
+
+func encodeDNSName(name string) []byte {
+	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
+	var out []byte
+	for _, lbl := range strings.Split(name, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			continue
+		}
+		out = append(out, byte(len(lbl)))
+		out = append(out, lbl...)
+	}
+	out = append(out, 0)
+	return out
+}
+
+func TestMagicDNSDomainDiscoveryPTRAndFakeIPBypassDialer(t *testing.T) {
+	ctx := context.Background()
+
+	// Spin up a local TCP listener to prove peerDialContext bypasses Fake-IP and connects!
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+
+	tsMock := startMockDNSServer(t,
+		map[string]string{"mac-mini.tail999.ts.net": "127.0.0.1"},
+		map[string]string{"34.12.88.100.in-addr.arpa": "mac-mini.tail999.ts.net"},
+	)
+	etMock := startMockDNSServer(t,
+		map[string]string{
+			"mac-mini.et.net":  "127.0.0.1",
+			"studio-pc.et.net": "192.168.156.62",
+		},
+		map[string]string{
+			"62.156.168.192.in-addr.arpa": "studio-pc.et.net",
+		},
+	)
+
+	// Override package DNS/probe hooks cleanly for this test.
+	netProbeMu.Lock()
+	origTS, origET, origOvr := tailscaleDNSServer, easyTierDNSServer, dnsOverrideActive
+	origSys, origTSCLI, origETCLI, origMDNS := systemLookupIPFn, tailscaleCLIProbeFn, easyTierCLIProbeFn, localMDNSHostnameFn
+	tailscaleDNSServer = tsMock
+	easyTierDNSServer = etMock
+	dnsOverrideActive = true
+	tailscaleCLIProbeFn = nil
+	easyTierCLIProbeFn = nil
+	localMDNSHostnameFn = func(context.Context) string { return "mac-mini.local" }
+	systemLookupIPFn = func(_ context.Context, host string) ([]net.IP, error) {
+		switch strings.ToLower(strings.TrimSuffix(host, ".")) {
+		case "mac-mini.local":
+			return []net.IP{net.ParseIP("192.168.1.50")}, nil
+		case "mac-mini.et.net", "mac-mini.tail999.ts.net", "hijacked.example.com":
+			// Simulate Clash/Sing-box Fake-IP hijacking all domains!
+			return []net.IP{net.ParseIP("198.18.0.45")}, nil
+		default:
+			return nil, errors.New("not found")
+		}
+	}
+	netProbeMu.Unlock()
+	t.Cleanup(func() {
+		netProbeMu.Lock()
+		tailscaleDNSServer, easyTierDNSServer, dnsOverrideActive = origTS, origET, origOvr
+		systemLookupIPFn, tailscaleCLIProbeFn, easyTierCLIProbeFn, localMDNSHostnameFn = origSys, origTSCLI, origETCLI, origMDNS
+		netProbeMu.Unlock()
+		InvalidateLocalEndpointCache()
+	})
+
+	// 1. Local probe discovers mDNS .local + Tailscale .ts.net + EasyTier .et.net simultaneously!
+	ifaces := []netInterfaceSnapshot{
+		{Name: "en0", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.1.50/24")}},
+		{Name: "utun3", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustIPNet(t, "100.88.12.34/32")}},
+		{Name: "utun6", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustIPNet(t, "192.168.156.62/24")}},
+	}
+	mesh := probeLocalMeshDomains(ctx, ifaces)
+	if mesh.MDNSHostname != "mac-mini.local" {
+		t.Fatalf("MDNSHostname = %q, want mac-mini.local", mesh.MDNSHostname)
+	}
+	if len(mesh.TailscaleDomains) != 1 || mesh.TailscaleDomains[0] != "mac-mini.tail999.ts.net" {
+		t.Fatalf("TailscaleDomains = %v", mesh.TailscaleDomains)
+	}
+	if len(mesh.EasyTierDomains) != 1 || mesh.EasyTierDomains[0] != "studio-pc.et.net" {
+		t.Fatalf("EasyTierDomains = %v", mesh.EasyTierDomains)
+	}
+
+	// 2. Receiver-side local PTR enrichment discovers studio-pc.et.net from peer IP 192.168.156.62!
+	enriched := EnrichPeerEndpointsByLocalPTR(ctx, []storage.PeerEndpoint{
+		{Addr: "192.168.156.62:42891", Kind: storage.EndpointKindMesh, Source: storage.EndpointSourcePeerAuto},
+	})
+	foundPTR := false
+	upgradedIPKind := ""
+	for _, ep := range enriched {
+		if ep.Addr == "studio-pc.et.net:42891" && ep.Source == storage.EndpointSourceLocalPTR && ep.Kind == storage.EndpointKindEasyTier {
+			foundPTR = true
+		}
+		if ep.Addr == "192.168.156.62:42891" {
+			upgradedIPKind = ep.Kind
+		}
+	}
+	if !foundPTR || upgradedIPKind != storage.EndpointKindEasyTier {
+		t.Fatalf("EnrichPeerEndpointsByLocalPTR = %+v", enriched)
+	}
+
+	// 3. peerDialContext bypasses 198.18.0.45 Fake-IP for *.et.net and *.ts.net via MagicDNS!
+	dialFn := peerDialContext(&net.Dialer{Timeout: 2 * time.Second})
+	for _, host := range []string{"mac-mini.et.net", "mac-mini.tail999.ts.net"} {
+		conn, derr := dialFn(ctx, "tcp", net.JoinHostPort(host, port))
+		if derr != nil {
+			t.Fatalf("peerDialContext(%s) should bypass Fake-IP via MagicDNS, got err=%v", host, derr)
+		}
+		_ = conn.Close()
+	}
+
+	// 4. Non-mesh domain resolved solely to 198.18.0.45 Fake-IP must fail with ErrFakeIPBlocked!
+	if _, derr := dialFn(ctx, "tcp", net.JoinHostPort("hijacked.example.com", port)); !errors.Is(derr, ErrFakeIPBlocked) {
+		t.Fatalf("expected ErrFakeIPBlocked for hijacked domain, got %v", derr)
+	}
+	// Direct Fake-IP literal must also be blocked!
+	if _, derr := dialFn(ctx, "tcp", "198.18.0.45:42891"); !errors.Is(derr, ErrFakeIPBlocked) {
+		t.Fatalf("expected ErrFakeIPBlocked for Fake-IP literal, got %v", derr)
+	}
+}
+
+func TestFilterRemoteEndpointsDropsSelfCollisionFakeIPAndRemoteLoopback(t *testing.T) {
+	in := []AdvertisedEndpoint{
+		{Addr: "home.ddns.example.com:42891", Kind: storage.EndpointKindManual, Manual: true},
+		{Addr: "198.18.0.1:42891", Kind: storage.EndpointKindWAN},       // proxy Fake-IP -> dropped
+		{Addr: "100.100.100.100:42891", Kind: storage.EndpointKindMesh}, // service IP -> dropped
+		{Addr: "127.0.0.1:42891", Kind: storage.EndpointKindLAN},        // loopback -> dropped when remote
+		{Addr: "192.168.1.99:42891", Kind: storage.EndpointKindLAN},     // self collision -> dropped
+		{Addr: "192.168.1.50:42891", Kind: storage.EndpointKindLAN},     // valid remote LAN -> kept
+		{Addr: "mac-mini.et.net:42891", Kind: storage.EndpointKindEasyTier},
+	}
+	localIPs := map[string]bool{"192.168.1.99": true}
+	got := filterRemoteEndpointsWithLocalIPs(in, false, localIPs)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 surviving endpoints, got %+v", got)
+	}
+	if got[0].Addr != "home.ddns.example.com:42891" || got[0].Source != storage.EndpointSourcePeerManual {
+		t.Fatalf("expected peer_manual Tier 2 first, got %+v", got[0])
+	}
+	if got[1].Addr != "192.168.1.50:42891" || got[2].Addr != "mac-mini.et.net:42891" {
+		t.Fatalf("unexpected surviving auto endpoints: %+v", got)
+	}
+}
+
+func TestPairingURIBudgetCapKeepsQRBelow367Bytes(t *testing.T) {
+	pm := &pairingManager{}
+	nid := identity.NewNodeID()
+	fp := strings.Repeat("a", 64)
+	eps := []AdvertisedEndpoint{
+		{Addr: "very-long-custom-ddns-hostname-01.my-private-domain.example.com:42891", Kind: storage.EndpointKindManual, Manual: true},
+		{Addr: "192.168.1.50:42891", Kind: storage.EndpointKindLAN},
+		{Addr: "100.88.12.34:42891", Kind: storage.EndpointKindTailscale},
+		{Addr: "10.126.126.2:42891", Kind: storage.EndpointKindEasyTier},
+		{Addr: "mac-mini-living-room.local:42891", Kind: storage.EndpointKindMDNS},
+		{Addr: "mac-mini-living-room.tailnet-abcde12345.ts.net:42891", Kind: storage.EndpointKindTailscale},
+		{Addr: "mac-mini-living-room.et.net:42891", Kind: storage.EndpointKindEasyTier},
+	}
+	inv, err := pm.issue(nid, eps, fp, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	if len(inv.URI) > maxPairingURIBytes {
+		t.Fatalf("pairing URI length %d exceeded cap %d: %s", len(inv.URI), maxPairingURIBytes, inv.URI)
+	}
+	if len(inv.PeerEndpoints) != len(eps) {
+		t.Fatalf("PeerEndpoints lost entries: got %d want %d", len(inv.PeerEndpoints), len(eps))
+	}
+	addrs, gotFP, gotCode, ok := ParsePairingURIAll(inv.URI)
+	if !ok || gotFP != fp || gotCode != inv.Code || len(addrs) == 0 {
+		t.Fatalf("ParsePairingURIAll failed: addrs=%v ok=%v", addrs, ok)
+	}
+}
+
+func TestPingPeerTierPrecedenceAndCertMismatchDetection(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	idA, _ := LoadOrCreateIdentity(t.TempDir(), identity.NewNodeID())
+	idB, _ := LoadOrCreateIdentity(t.TempDir(), identity.NewNodeID())
+	idRogue, _ := LoadOrCreateIdentity(t.TempDir(), identity.NewNodeID())
+
+	stA, _ := storage.Open(ctx, t.TempDir(), idA.NodeID, func() time.Time { return now })
+	t.Cleanup(func() { _ = stA.Close() })
+	stRogue, _ := storage.Open(ctx, t.TempDir(), idRogue.NodeID, func() time.Time { return now })
+	t.Cleanup(func() { _ = stRogue.Close() })
+
+	// Pair B on A.
+	if err := stA.UpsertPairedPeer(ctx, storage.PairedPeer{
+		NodeID: idB.NodeID, DisplayName: "Node-B", CertSHA256: idB.CertSHA256,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start fast Tier 3 server (0ms) and slower Tier 1 server (60ms) sharing Node A's identity!
+	srvFast := NewServer(idA, "Node-A", stA, nil)
+	if err := srvFast.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srvFast.Stop(context.Background()) })
+
+	srvSlow := NewServer(idA, "Node-A", stA, nil)
+	// Wrap /peer/v1/ping on srvSlow with a 60ms delay so Tier 3 always answers first!
+	origHandler := srvSlow.mux
+	srvSlow.mux = http.NewServeMux()
+	srvSlow.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+		origHandler.ServeHTTP(w, r)
+	})
+	if err := srvSlow.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srvSlow.Stop(context.Background()) })
+
+	// Start rogue server with a DIFFERENT TLS certificate simulating a TUN/IP collision!
+	srvRogue := NewServer(idRogue, "Rogue", stRogue, nil)
+	if err := srvRogue.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srvRogue.Stop(context.Background()) })
+
+	// Case 1: Tier 1 (slower 60ms) MUST beat Tier 3 (0ms), AND rogue cert is captured in CertMismatchAddrs!
+	peerRec := storage.PairedPeer{
+		NodeID:          idA.NodeID,
+		CertSHA256:      idA.CertSHA256,
+		ManualAddresses: []string{srvSlow.Addr()},
+		RemoteEndpoints: []storage.PeerEndpoint{
+			{Addr: srvFast.Addr(), Kind: storage.EndpointKindLAN, Source: storage.EndpointSourcePeerAuto},
+			{Addr: srvRogue.Addr(), Kind: storage.EndpointKindLAN, Source: storage.EndpointSourcePeerAuto},
+		},
+	}
+	info, err := PingPeerInfo(ctx, idB, peerRec)
+	if err != nil {
+		t.Fatalf("PingPeerInfo Tier 1 vs Tier 3: %v", err)
+	}
+	if info.MatchedAddr != srvSlow.Addr() {
+		t.Fatalf("Tier 1 manual addr %s must beat faster Tier 3 %s, got %s", srvSlow.Addr(), srvFast.Addr(), info.MatchedAddr)
+	}
+	foundMismatch := false
+	for _, m := range info.CertMismatchAddrs {
+		if m == srvRogue.Addr() {
+			foundMismatch = true
+		}
+	}
+	if !foundMismatch {
+		t.Fatalf("expected rogue addr %s in CertMismatchAddrs, got %v", srvRogue.Addr(), info.CertMismatchAddrs)
+	}
+
+	// Case 2: Tier 2 (peer_manual, 60ms) MUST beat Tier 3 (peer_auto, 0ms)!
+	peerTier2 := storage.PairedPeer{
+		NodeID:     idA.NodeID,
+		CertSHA256: idA.CertSHA256,
+		RemoteEndpoints: []storage.PeerEndpoint{
+			{Addr: srvSlow.Addr(), Kind: storage.EndpointKindManual, Source: storage.EndpointSourcePeerManual},
+			{Addr: srvFast.Addr(), Kind: storage.EndpointKindLAN, Source: storage.EndpointSourcePeerAuto},
+		},
+	}
+	info2, err := PingPeerInfo(ctx, idB, peerTier2)
+	if err != nil {
+		t.Fatalf("PingPeerInfo Tier 2 vs Tier 3: %v", err)
+	}
+	if info2.MatchedAddr != srvSlow.Addr() {
+		t.Fatalf("Tier 2 peer_manual %s must beat faster Tier 3 %s, got %s", srvSlow.Addr(), srvFast.Addr(), info2.MatchedAddr)
+	}
+
+	// Case 3: When Tier 1 is dead, falls back seamlessly to Tier 3!
+	deadLn, _ := net.Listen("tcp", "127.0.0.1:0")
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+	peerFallback := storage.PairedPeer{
+		NodeID:          idA.NodeID,
+		CertSHA256:      idA.CertSHA256,
+		ManualAddresses: []string{deadAddr},
+		RemoteEndpoints: []storage.PeerEndpoint{
+			{Addr: srvFast.Addr(), Kind: storage.EndpointKindLAN, Source: storage.EndpointSourcePeerAuto},
+		},
+	}
+	info3, err := PingPeerInfo(ctx, idB, peerFallback)
+	if err != nil {
+		t.Fatalf("PingPeerInfo fallback: %v", err)
+	}
+	if info3.MatchedAddr != srvFast.Addr() {
+		t.Fatalf("expected fallback to Tier 3 %s, got %s", srvFast.Addr(), info3.MatchedAddr)
+	}
+}

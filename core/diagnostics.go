@@ -71,6 +71,7 @@ type DiagnosticsBundle struct {
 	LibraryCount        int                       `json:"libraryCount"`
 	GlobalWorks         int                       `json:"globalWorks"`
 	PairedPeers         int                       `json:"pairedPeers"`
+	LocalEndpointCounts map[string]int            `json:"localEndpointCounts,omitempty"`
 	FFmpeg              DiagnosticsFFmpeg         `json:"ffmpeg"`
 	RecentTasks         []DiagnosticsTask         `json:"recentTasks,omitempty"`
 	RecentOptimizerJobs []DiagnosticsOptimizerJob `json:"recentOptimizerJobs,omitempty"`
@@ -154,6 +155,20 @@ func (n *Node) ExportDiagnosticsBundle(ctx context.Context) (DiagnosticsBundle, 
 		})
 	}
 
+	epCounts := map[string]int{}
+	for _, ep := range n.LocalAdvertisedEndpoints() {
+		k := ep.Kind
+		if ep.Manual {
+			k = storage.EndpointKindManual
+		}
+		if k != "" {
+			epCounts[k]++
+		}
+	}
+	if len(epCounts) == 0 {
+		epCounts = nil
+	}
+
 	return DiagnosticsBundle{
 		GeneratedAt:         n.clock().UTC(),
 		ProductVersion:      domain.Current().Version,
@@ -164,6 +179,7 @@ func (n *Node) ExportDiagnosticsBundle(ctx context.Context) (DiagnosticsBundle, 
 		LibraryCount:        st.LibraryCount,
 		GlobalWorks:         st.GlobalWorks,
 		PairedPeers:         st.TotalPeers,
+		LocalEndpointCounts: epCounts,
 		FFmpeg:              ffDiag,
 		RecentTasks:         recentTasks,
 		RecentOptimizerJobs: recentJobs,

@@ -49,6 +49,7 @@ type migration struct {
 	version int
 	noFK    bool
 	sql     string
+	post    func(context.Context, *sql.Tx) error
 }
 
 // Open initializes the node's db/ and assets/ directories, opens catalog.db,
@@ -353,6 +354,12 @@ func runSingleMigration(ctx context.Context, db *sql.DB, m migration, nowUnix fu
 			_ = tx.Rollback()
 			return fmt.Errorf("apply migration %d: %w", m.version, err)
 		}
+		if m.post != nil {
+			if err := m.post(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("post-migrate %d: %w", m.version, err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, nowUnix()); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("record migration %d: %w", m.version, err)
@@ -386,6 +393,12 @@ func runSingleMigration(ctx context.Context, db *sql.DB, m migration, nowUnix fu
 	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("apply migration %d: %w", m.version, err)
+	}
+	if m.post != nil {
+		if err := m.post(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("post-migrate %d: %w", m.version, err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, nowUnix()); err != nil {
 		_ = tx.Rollback()

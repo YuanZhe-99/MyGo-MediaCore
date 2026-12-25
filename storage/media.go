@@ -1020,6 +1020,14 @@ SET can_browse   = 1,
     sync_mode    = CASE WHEN sync_mode = 'sync' THEN 'sync' ELSE 'stream' END;
 `,
 	},
+	{
+		version: 21,
+		sql: `
+ALTER TABLE paired_peers ADD COLUMN manual_addresses_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE paired_peers ADD COLUMN remote_endpoints_json TEXT NOT NULL DEFAULT '[]';
+`,
+		post: migratePairedPeerEndpointsTx,
+	},
 }
 
 const libraryCols = `library_id, name, mode, organize_confirmed, organize_confirm_changes, path_template, unknown_year_label, missing_code_folder, part_format, auto_fetch, backup_mode, av1_enabled, sync_group_id, organize_template_rev, organize_template_node, move_sidecars, sanitize_filenames, fetch_source_scope, fetch_mode, policy_rev, policy_node, created_at, updated_at`

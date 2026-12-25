@@ -85,18 +85,32 @@ func (s *Server) handlePeerAddresses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Addresses []string `json:"addresses"`
+		Addresses       []string  `json:"addresses"`
+		ManualAddresses *[]string `json:"manualAddresses"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
 		WriteJSONError(w, http.StatusBadRequest, "invalid addresses payload")
 		return
 	}
-	updated, err := s.node.SetPeerAddresses(r.Context(), nid, body.Addresses)
+	var (
+		updated storage.PairedPeer
+		err     error
+	)
+	if body.ManualAddresses != nil {
+		updated, err = s.node.SetPeerManualAddresses(r.Context(), nid, *body.ManualAddresses)
+	} else {
+		updated, err = s.node.SetPeerAddresses(r.Context(), nid, body.Addresses)
+	}
 	if err != nil {
 		WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	WriteJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handlePeerRefreshEndpoints(w http.ResponseWriter, _ *http.Request) {
+	eps := s.node.RefreshLocalEndpoints()
+	WriteJSON(w, http.StatusOK, map[string]any{"endpoints": eps})
 }
 
 func (s *Server) handlePeerAdvertiseAddrs(w http.ResponseWriter, r *http.Request) {

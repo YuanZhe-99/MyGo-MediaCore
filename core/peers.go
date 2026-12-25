@@ -18,11 +18,12 @@ import (
 )
 
 // PeerOverview combines paired peers, per-library permissions, discovered LAN
-// nodes, and this node's active peer listener address.
+// nodes, and this node's active peer listener and advertised endpoints.
 type PeerOverview struct {
 	RemoteAccessEnabled bool                                                `json:"remoteAccessEnabled"`
 	PeerListenAddr      string                                              `json:"peerListenAddr"`
 	PeerAdvertiseAddrs  []string                                            `json:"peerAdvertiseAddrs,omitempty"`
+	LocalEndpoints      []peer.AdvertisedEndpoint                           `json:"localEndpoints,omitempty"`
 	CertSHA256          string                                              `json:"certSha256"`
 	Paired              []storage.PairedPeer                                `json:"paired"`
 	Permissions         map[identity.NodeID][]storage.PeerLibraryPermission `json:"permissions"`
@@ -215,6 +216,10 @@ func (n *Node) SetRemoteAccess(ctx context.Context, enabled bool, listenAddr str
 			return err
 		}
 		_ = n.discovery.Start(ctx)
+		n.epSyncMu.Lock()
+		n.epAnnouncedDig = ""
+		n.epSyncMu.Unlock()
+		n.announceEndpointsAsync()
 	} else {
 		n.discovery.Stop()
 		shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -225,9 +230,136 @@ func (n *Node) SetRemoteAccess(ctx context.Context, enabled bool, listenAddr str
 	return nil
 }
 
+// LocalAdvertisedEndpoints returns this node's current classified advertised
+// endpoints (host-configured manual addresses first, followed by filtered
+// auto-detected LAN, verified mDNS, Tailscale, EasyTier, mesh, and WAN
+// endpoints while remote access is running).
+func (n *Node) LocalAdvertisedEndpoints() []peer.AdvertisedEndpoint {
+	if n.peerSrv != nil && n.peerSrv.Running() {
+		return n.peerSrv.AdvertisedEndpoints()
+	}
+	custom := n.Config().PeerAdvertiseAddrs
+	if len(custom) == 0 {
+		return nil
+	}
+	out := make([]peer.AdvertisedEndpoint, 0, len(custom))
+	for _, a := range storage.MergePeerAddresses(custom) {
+		out = append(out, peer.AdvertisedEndpoint{
+			Addr:   a,
+			Kind:   storage.InferEndpointKind(a),
+			Manual: true,
+		})
+	}
+	return out
+}
+
+// RefreshLocalEndpoints invalidates the local interface/domain probe cache,
+// recomputes this node's AdvertisedEndpoints, and pushes any change to online
+// paired peers over pinned mTLS 1.3.
+func (n *Node) RefreshLocalEndpoints() []peer.AdvertisedEndpoint {
+	peer.InvalidateLocalEndpointCache()
+	eps := n.LocalAdvertisedEndpoints()
+	n.epSyncMu.Lock()
+	n.epAnnouncedDig = ""
+	n.epSyncMu.Unlock()
+	if n.peerSrv != nil && n.peerSrv.Running() {
+		n.announceEndpointsAsync()
+	}
+	n.notify()
+	return eps
+}
+
+func endpointsDigest(eps []peer.AdvertisedEndpoint) string {
+	if len(eps) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, ep := range eps {
+		b.WriteString(ep.Addr)
+		b.WriteByte('|')
+		b.WriteString(ep.Kind)
+		if ep.Manual {
+			b.WriteString("|m;")
+		} else {
+			b.WriteString("|a;")
+		}
+	}
+	return b.String()
+}
+
+func (n *Node) announceEndpointsAsync() {
+	if n.peerSrv == nil || !n.peerSrv.Running() {
+		return
+	}
+	eps := n.peerSrv.AdvertisedEndpoints()
+	if len(eps) == 0 {
+		return
+	}
+	dig := endpointsDigest(eps)
+	n.epSyncMu.Lock()
+	if n.epAnnouncedDig == dig {
+		n.epSyncMu.Unlock()
+		return
+	}
+	n.epAnnouncedDig = dig
+	n.epSyncMu.Unlock()
+
+	n.runTrackedBg(func(bg context.Context) {
+		peers, err := n.store.ListPairedPeers(bg)
+		if err != nil || len(peers) == 0 {
+			return
+		}
+		var (
+			wg      sync.WaitGroup
+			mu      sync.Mutex
+			changed bool
+		)
+		for _, pr := range peers {
+			if len(pr.EffectiveAddresses()) == 0 {
+				continue
+			}
+			rec := pr
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				pctx, cancel := context.WithTimeout(bg, 4*time.Second)
+				defer cancel()
+				remoteEps, matchedAddr, err := peer.AnnounceEndpoints(pctx, n.peerID, rec, eps)
+				if err == nil && len(remoteEps) > 0 {
+					if n.applyRemoteAdvertisedEndpoints(pctx, rec.NodeID, matchedAddr, remoteEps) {
+						mu.Lock()
+						changed = true
+						mu.Unlock()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if changed {
+			n.notify()
+		}
+	})
+}
+
+func (n *Node) applyRemoteAdvertisedEndpoints(ctx context.Context, peerID identity.NodeID, connectedAddr string, eps []peer.AdvertisedEndpoint) bool {
+	if peerID == "" || len(eps) == 0 {
+		return false
+	}
+	filtered := peer.FilterRemoteEndpoints(eps, storage.IsLoopbackPeerAddress(connectedAddr))
+	if len(filtered) == 0 {
+		return false
+	}
+	enriched := peer.EnrichPeerEndpointsByLocalPTR(ctx, filtered)
+	if _, err := n.store.SyncPeerRemoteEndpoints(ctx, peerID, enriched, true); err != nil {
+		return false
+	}
+	return true
+}
+
 // SetPeerAdvertiseAddrs persists explicit advertised peer addresses (such as
-// Tailscale, EasyTier, or DDNS endpoints) in node.json and updates the active
-// peer server immediately for subsequent pairing invites and handshakes.
+// Tailscale, EasyTier, or DDNS endpoints) in node.json, updates the active
+// peer server immediately for subsequent pairing invites and handshakes, and
+// actively pushes the updated host-shared manual endpoints to online peers.
 func (n *Node) SetPeerAdvertiseAddrs(_ context.Context, addrs []string) ([]string, error) {
 	norm := storage.MergePeerAddresses(addrs)
 	n.mu.Lock()
@@ -242,7 +374,11 @@ func (n *Node) SetPeerAdvertiseAddrs(_ context.Context, addrs []string) ([]strin
 	if n.peerSrv != nil {
 		n.peerSrv.SetAdvertiseAddrs(norm)
 	}
+	n.epSyncMu.Lock()
+	n.epAnnouncedDig = ""
+	n.epSyncMu.Unlock()
 	n.notify()
+	n.announceEndpointsAsync()
 	return norm, nil
 }
 
@@ -284,17 +420,21 @@ func (n *Node) PairWithPeer(ctx context.Context, addr, code, expectedCertSHA256 
 
 // PairWithPeerAddrs connects to a remote Media Core node across multiple
 // candidate addresses in parallel, completes pairing once against the first
-// reachable address, and stores the winning address alongside all candidates
-// and server-advertised addresses.
+// reachable address, enriches any discovered overlay endpoints via local
+// MagicDNS PTR, and stores the peer record.
 func (n *Node) PairWithPeerAddrs(ctx context.Context, addrs []string, code, expectedCertSHA256 string) (storage.PairedPeer, error) {
 	cfg := n.Config()
-	var localAddrs []string
-	if n.peerSrv != nil {
-		localAddrs = n.peerSrv.AdvertisedAddrs()
+	var localEndpoints []peer.AdvertisedEndpoint
+	if n.peerSrv != nil && n.peerSrv.Running() {
+		localEndpoints = n.peerSrv.AdvertisedEndpoints()
 	}
-	rec, err := peer.PairWithPeerAddrs(ctx, n.peerID, cfg.DisplayName, localAddrs, addrs, code, expectedCertSHA256)
+	rec, err := peer.PairWithPeerEndpoints(ctx, n.peerID, cfg.DisplayName, localEndpoints, addrs, code, expectedCertSHA256)
 	if err != nil {
 		return storage.PairedPeer{}, err
+	}
+	if len(rec.RemoteEndpoints) > 0 {
+		rec.RemoteEndpoints = peer.EnrichPeerEndpointsByLocalPTR(ctx, rec.RemoteEndpoints)
+		rec.Addresses = rec.RankedEffectiveAddresses()
 	}
 	if err := n.store.UpsertPairedPeer(ctx, rec); err != nil {
 		return storage.PairedPeer{}, err
@@ -323,9 +463,32 @@ func (n *Node) syncNewPeerAsync(peerID identity.NodeID) {
 	})
 }
 
-// SetPeerAddresses replaces peerNodeID's stored address list (e.g. LAN,
-// Tailscale, EasyTier), probes for the first reachable endpoint when non-empty,
-// and returns the updated PairedPeer record.
+// SetPeerManualAddresses replaces only this device's Tier 1 manual override
+// addresses for peerNodeID without touching peer-shared or auto-discovered
+// endpoints. An empty slice clears all local manual overrides. When any
+// effective address exists, probes the peer immediately under strict
+// Tier 1 > Tier 2 > Tier 3 precedence.
+func (n *Node) SetPeerManualAddresses(ctx context.Context, peerNodeID identity.NodeID, manualAddrs []string) (storage.PairedPeer, error) {
+	updated, err := n.store.SetPeerManualAddresses(ctx, peerNodeID, manualAddrs)
+	if err != nil {
+		return storage.PairedPeer{}, err
+	}
+	if len(updated.RankedEffectiveAddresses()) > 0 {
+		pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		_, _ = n.ProbePeer(pctx, peerNodeID)
+		cancel()
+		if fresh, ferr := n.store.GetPairedPeer(ctx, peerNodeID); ferr == nil {
+			updated = fresh
+		}
+	} else {
+		n.notify()
+	}
+	return updated, nil
+}
+
+// SetPeerAddresses replaces peerNodeID's stored address list (legacy API;
+// prefer SetPeerManualAddresses for Tier 1 manual overrides), probes for the
+// first reachable endpoint when non-empty, and returns the updated PairedPeer.
 func (n *Node) SetPeerAddresses(ctx context.Context, peerNodeID identity.NodeID, addrs []string) (storage.PairedPeer, error) {
 	updated, err := n.store.SetPeerAddresses(ctx, peerNodeID, addrs)
 	if err != nil {
@@ -344,8 +507,8 @@ func (n *Node) SetPeerAddresses(ctx context.Context, peerNodeID identity.NodeID,
 	return updated, nil
 }
 
-// ListPeers returns paired nodes, their per-library permissions, and nearby
-// discovered LAN nodes.
+// ListPeers returns paired nodes, their per-library permissions, local
+// advertised endpoints, and nearby discovered LAN nodes.
 func (n *Node) ListPeers(ctx context.Context) (PeerOverview, error) {
 	paired, err := n.store.ListPairedPeers(ctx)
 	if err != nil {
@@ -364,6 +527,7 @@ func (n *Node) ListPeers(ctx context.Context) (PeerOverview, error) {
 		RemoteAccessEnabled: n.Config().RemoteAccessEnabled,
 		PeerListenAddr:      n.PeerListenAddr(),
 		PeerAdvertiseAddrs:  append([]string(nil), n.Config().PeerAdvertiseAddrs...),
+		LocalEndpoints:      n.LocalAdvertisedEndpoints(),
 		CertSHA256:          n.peerID.CertSHA256,
 		Paired:              paired,
 		Permissions:         perms,
@@ -390,7 +554,9 @@ func (n *Node) SetPeerUserdataPermission(ctx context.Context, peerNodeID identit
 	return nil
 }
 
-// ProbePeer tests live mTLS connectivity to peerNodeID and updates its online state and RTT.
+// ProbePeer tests live mTLS connectivity to peerNodeID across all tiers
+// (Tier 1 > Tier 2 > Tier 3), refreshes the peer's advertised endpoints,
+// purges certificate-mismatched auto endpoints, and updates online state/RTT.
 func (n *Node) ProbePeer(ctx context.Context, peerNodeID identity.NodeID) (int, error) {
 	rec, err := n.store.GetPairedPeer(ctx, peerNodeID)
 	if err != nil {
@@ -399,15 +565,17 @@ func (n *Node) ProbePeer(ctx context.Context, peerNodeID identity.NodeID) (int, 
 	localName := strings.TrimSpace(n.Config().DisplayName)
 	info, err := peer.PingPeerInfoWithName(ctx, n.peerID, localName, rec)
 	if err != nil {
+		if len(info.ProbeResults) > 0 || len(info.CertMismatchAddrs) > 0 {
+			_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, "", info.ProbeResults, info.CertMismatchAddrs)
+		}
 		_ = n.store.SetPeerOnline(ctx, peerNodeID, false)
 		n.notify()
 		return 0, err
 	}
-	promoted := ""
-	if info.MatchedAddr != "" && info.MatchedAddr != rec.Address {
-		promoted = info.MatchedAddr
+	if len(info.AdvertisedEndpoints) > 0 {
+		n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, info.MatchedAddr, info.AdvertisedEndpoints)
 	}
-	_ = n.store.TouchPeerSeen(ctx, peerNodeID, promoted)
+	_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, info.MatchedAddr, info.ProbeResults, info.CertMismatchAddrs)
 	n.applyPeerDisplayName(ctx, peerNodeID, rec.DisplayName, info.DisplayName)
 	if localName != "" && info.NameHeaderSeen {
 		n.markDisplayNameAnnounced(peerNodeID, localName)
@@ -489,9 +657,28 @@ func (n *Node) RefreshPeerAddresses(ctx context.Context) int {
 		if !strings.EqualFold(strings.TrimSpace(d.CertSHA256), strings.TrimSpace(p.CertSHA256)) {
 			continue
 		}
-		if p.Address != d.PeerAddr {
-			if err := n.store.TouchPeerSeen(ctx, d.NodeID, d.PeerAddr); err == nil {
-				updated++
+		if norm := storage.NormalizePeerAddress(d.PeerAddr); norm != "" && !storage.IsInvalidProxyOrReservedAddress(norm) {
+			known := false
+			for _, a := range p.RankedEffectiveAddresses() {
+				if strings.EqualFold(a, norm) {
+					known = true
+					break
+				}
+			}
+			if !known {
+				if _, err := n.store.SyncPeerRemoteEndpoints(ctx, d.NodeID, []storage.PeerEndpoint{{
+					Addr:   norm,
+					Kind:   storage.EndpointKindLAN,
+					Source: storage.EndpointSourceLANDiscovery,
+				}}, false); err == nil {
+					updated++
+				}
+				pid := d.NodeID
+				n.runTrackedBg(func(bg context.Context) {
+					pctx, cancel := context.WithTimeout(bg, 4*time.Second)
+					defer cancel()
+					_, _ = n.ProbePeer(pctx, pid)
+				})
 			}
 		}
 		n.Downloads.replay(d.NodeID)
@@ -508,16 +695,18 @@ func (n *Node) RefreshPeerAddresses(ctx context.Context) int {
 }
 
 // SyncCycle runs one maintenance round: purges expired caches and recovery
-// entries, refreshes discovered LAN addresses, reconciles paired peer catalogs,
-// runs the symmetric peer sync engine (never auto-resuming paused_warning),
-// runs bidirectional user-data sync for online peers with CanSyncUserdata
-// enabled, and triggers any elapsed scheduled backup rules.
+// entries, announces changed local endpoints, refreshes discovered LAN
+// addresses, reconciles paired peer catalogs, runs the symmetric peer sync
+// engine (never auto-resuming paused_warning), runs bidirectional user-data
+// sync for online peers with CanSyncUserdata enabled, and triggers any elapsed
+// scheduled backup rules.
 func (n *Node) SyncCycle(ctx context.Context) {
 	_, _ = n.store.PurgeExpiredCaches(ctx)
 	_, _, _ = n.PurgeExpiredOptimizerRecoveries(ctx)
 	if n.peersync != nil {
 		_, _, _ = n.peersync.PurgeExpiredRecoveries(ctx)
 	}
+	n.announceEndpointsAsync()
 	n.RefreshPeerAddresses(ctx)
 	peers, err := n.store.ListPairedPeers(ctx)
 	if err != nil || len(peers) == 0 {

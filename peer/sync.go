@@ -81,17 +81,18 @@ type CatalogChangesResponse struct {
 // peers can detect permission changes, stale cursors, or snapshot drift before
 // or after incremental sync without transferring titles or paths.
 type CatalogManifestResponse struct {
-	NodeID           identity.NodeID      `json:"nodeId"`
-	DisplayName      string               `json:"displayName,omitempty"`
-	ProtocolVersion  int                  `json:"protocolVersion"`
-	PermVersion      int64                `json:"permVersion"`
-	AllowedLibraries []identity.LibraryID `json:"allowedLibraries"`
-	Count            int                  `json:"count"`
-	HeadSeq          int64                `json:"headSeq"`
-	SnapshotHash     string               `json:"snapshotHash"`
-	CanTranscode     bool                 `json:"canTranscode"`
-	ServerAddr       string               `json:"serverAddr,omitempty"`
-	NameHeaderSeen   bool                 `json:"-"`
+	NodeID              identity.NodeID      `json:"nodeId"`
+	DisplayName         string               `json:"displayName,omitempty"`
+	ProtocolVersion     int                  `json:"protocolVersion"`
+	PermVersion         int64                `json:"permVersion"`
+	AllowedLibraries    []identity.LibraryID `json:"allowedLibraries"`
+	Count               int                  `json:"count"`
+	HeadSeq             int64                `json:"headSeq"`
+	SnapshotHash        string               `json:"snapshotHash"`
+	CanTranscode        bool                 `json:"canTranscode"`
+	ServerAddr          string               `json:"serverAddr,omitempty"`
+	AdvertisedEndpoints []AdvertisedEndpoint `json:"advertisedEndpoints,omitempty"`
+	NameHeaderSeen      bool                 `json:"-"`
 }
 
 // CatalogSnapshotResponse returns one deterministic page of all active
@@ -148,16 +149,17 @@ func (s *Server) handleCatalogManifest(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(CatalogManifestResponse{
-		NodeID:           s.id.NodeID,
-		DisplayName:      s.DisplayName(),
-		ProtocolVersion:  PeerProtocolVersion,
-		PermVersion:      caller.GrantedPermVersion,
-		AllowedLibraries: allowedSlice,
-		Count:            count,
-		HeadSeq:          headSeq,
-		SnapshotHash:     hash,
-		CanTranscode:     s.CanTranscode(),
-		ServerAddr:       s.AdvertisedAddr(),
+		NodeID:              s.id.NodeID,
+		DisplayName:         s.DisplayName(),
+		ProtocolVersion:     PeerProtocolVersion,
+		PermVersion:         caller.GrantedPermVersion,
+		AllowedLibraries:    allowedSlice,
+		Count:               count,
+		HeadSeq:             headSeq,
+		SnapshotHash:        hash,
+		CanTranscode:        s.CanTranscode(),
+		ServerAddr:          s.AdvertisedAddr(),
+		AdvertisedEndpoints: s.AdvertisedEndpoints(),
 	})
 }
 
