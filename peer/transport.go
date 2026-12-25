@@ -145,21 +145,24 @@ func CallerFromContext(ctx context.Context) (storage.PairedPeer, bool) {
 // EasyTier MyGo userspace bridge.ListenInbound connections) so both pass
 // through the same TLS 1.3 mTLS listener while preserving real peer RemoteAddr.
 type muxListener struct {
-	base  net.Listener
-	conns chan net.Conn
-	errs  chan error
-	done  chan struct{}
-	once  sync.Once
+	base       net.Listener
+	conns      chan net.Conn
+	errs       chan error
+	done       chan struct{}
+	acceptDone chan struct{}
+	once       sync.Once
 }
 
 func newMuxListener(base net.Listener) *muxListener {
 	ml := &muxListener{
-		base:  base,
-		conns: make(chan net.Conn, 32),
-		errs:  make(chan error, 1),
-		done:  make(chan struct{}),
+		base:       base,
+		conns:      make(chan net.Conn, 32),
+		errs:       make(chan error, 1),
+		done:       make(chan struct{}),
+		acceptDone: make(chan struct{}),
 	}
 	go func() {
+		defer close(ml.acceptDone)
 		for {
 			c, err := base.Accept()
 			if err != nil {
@@ -173,6 +176,12 @@ func newMuxListener(base net.Listener) *muxListener {
 				default:
 				}
 				return
+			}
+			select {
+			case <-ml.done:
+				_ = c.Close()
+				return
+			default:
 			}
 			select {
 			case ml.conns <- c:
@@ -202,6 +211,7 @@ func (ml *muxListener) Close() error {
 		close(ml.done)
 		err = ml.base.Close()
 	})
+	<-ml.acceptDone
 	return err
 }
 
@@ -235,6 +245,7 @@ type Server struct {
 	srv                 *http.Server
 	ln                  net.Listener
 	muxLn               *muxListener
+	serveDone           chan struct{}
 	onPaired            func(storage.PairedPeer)
 	onPeerUpdated       func()
 	onUnpaired          func(identity.NodeID, string)
@@ -414,10 +425,13 @@ func (s *Server) Start(addr string) error {
 		Handler:           s.mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	serveDone := make(chan struct{})
 	s.muxLn = ml
 	s.ln = tlsLn
 	s.srv = srv
+	s.serveDone = serveDone
 	go func() {
+		defer close(serveDone)
 		_ = srv.Serve(tlsLn)
 	}()
 	return nil
@@ -440,22 +454,32 @@ func (s *Server) InjectRawConn(rawConn net.Conn) error {
 	return ml.Inject(rawConn)
 }
 
-// Stop shuts down the peer TLS listener immediately.
+// Stop shuts down the peer TLS listener and waits for the underlying listening
+// socket to close before returning.
 func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.srv
 	ln := s.ln
+	serveDone := s.serveDone
 	s.srv = nil
 	s.ln = nil
 	s.muxLn = nil
+	s.serveDone = nil
 	s.mu.Unlock()
+	var err error
 	if srv != nil {
-		return srv.Shutdown(ctx)
+		err = srv.Shutdown(ctx)
 	}
 	if ln != nil {
-		return ln.Close()
+		_ = ln.Close()
 	}
-	return nil
+	if serveDone != nil {
+		select {
+		case <-serveDone:
+		case <-ctx.Done():
+		}
+	}
+	return err
 }
 
 // Port returns the active TCP listener port, or 0 when stopped.

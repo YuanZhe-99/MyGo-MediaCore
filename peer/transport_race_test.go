@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -28,11 +29,17 @@ func TestServerImmediateStartStopNoRace(t *testing.T) {
 		if err := srv.Start("127.0.0.1:0"); err != nil {
 			t.Fatalf("iter %d Start: %v", i, err)
 		}
+		addr := srv.Addr()
 		stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if err := srv.Stop(stopCtx); err != nil {
 			cancel()
 			t.Fatalf("iter %d Stop: %v", i, err)
 		}
 		cancel()
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("iter %d rebind %s after Stop: %v", i, addr, err)
+		}
+		_ = ln.Close()
 	}
 }
