@@ -118,6 +118,8 @@ type Node struct {
 	syncProgSubs        map[uint64]func([]peersync.TransferProgress)
 	syncTaskMu          sync.Mutex
 	syncTasks           map[string]*activeSyncTask
+	userdataPullMu      sync.Mutex
+	userdataPullAt      map[identity.NodeID]time.Time
 	subSeq              uint64
 	subs                map[uint64]func()
 }
@@ -360,7 +362,7 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 	n.peerSrv.RegisterCatalogRoutes(n.CoverAssetPath)
 	n.peerSrv.RegisterStreamRoute(n.ResolveLocalStreamFile)
 	n.peersync.RegisterPeerRoutes(n.peerSrv)
-	backup.RegisterPeerRoutes(n.peerSrv, st, n.ResolveLocalStreamFile)
+	backup.RegisterPeerRoutesWithNotify(n.peerSrv, st, n.ResolveLocalStreamFile, n.notify)
 	optimizer.MountWorkerRoutesWithOptions(n.peerSrv, st, filepath.Join(dir, "cache", "av1-worker"), n.ProbeAV1Encoders, func(rep optimizer.ProbeReport) optimizer.Runner {
 		return optimizer.FFmpegRunner{
 			FFmpegBin:  rep.FFmpegPath,
@@ -844,17 +846,24 @@ func (n *Node) GetWorkDetail(ctx context.Context, mediaID identity.MediaID) (Wor
 	if err != nil {
 		return WorkDetail{}, err
 	}
+	files, err := n.store.ListMediaFiles(ctx, mediaID)
+	if err != nil {
+		return WorkDetail{}, err
+	}
+	n.pullUserdataForMediaBounded(ctx, mediaID, 2*time.Second)
+	edDurFallback := singlePartFileDurations(files)
 	edDetails := make([]EditionDetail, 0, len(eds))
 	for _, ed := range eds {
+		if ed.DurationMs <= 0 && ed.PartCount <= 1 {
+			if d := edDurFallback[ed.EditionID]; d > 0 {
+				ed.DurationMs = d
+			}
+		}
 		prog, err := n.ResolveEditionProgress(ctx, mediaID, ed, ed.EditionID)
 		if err != nil {
 			return WorkDetail{}, err
 		}
 		edDetails = append(edDetails, EditionDetail{Edition: ed, Progress: prog})
-	}
-	files, err := n.store.ListMediaFiles(ctx, mediaID)
-	if err != nil {
-		return WorkDetail{}, err
 	}
 	locks, err := n.store.ListFieldLocks(ctx, mediaID)
 	if err != nil {
@@ -911,9 +920,18 @@ func (n *Node) SetFavorite(ctx context.Context, mediaID identity.MediaID, favore
 	return rec, nil
 }
 
-// UpdateEditionProgress saves playback position strictly for one EditionID.
+// UpdateEditionProgress saves playback position strictly for one EditionID,
+// flushing userdata_oplog unconditionally so explicit saves (pause, seek,
+// close, and API updates) always replicate to paired devices.
 func (n *Node) UpdateEditionProgress(ctx context.Context, mediaID identity.MediaID, editionID identity.EditionID, positionMs, durationMs int64, completed bool) (storage.EditionProgress, error) {
-	p, err := n.store.RecordEditionProgress(ctx, mediaID, editionID, positionMs, durationMs, completed)
+	return n.UpdateEditionProgressWithOpts(ctx, mediaID, editionID, positionMs, durationMs, completed, storage.EditionProgressOptions{ForceFlush: true})
+}
+
+// UpdateEditionProgressWithOpts saves playback position strictly for one
+// EditionID using explicit storage options (periodic background playback ticks
+// pass ForceFlush=false to coalesce high-frequency oplog writes).
+func (n *Node) UpdateEditionProgressWithOpts(ctx context.Context, mediaID identity.MediaID, editionID identity.EditionID, positionMs, durationMs int64, completed bool, opts storage.EditionProgressOptions) (storage.EditionProgress, error) {
+	p, err := n.store.RecordEditionProgressWithOpts(ctx, mediaID, editionID, positionMs, durationMs, completed, opts)
 	if err != nil {
 		return storage.EditionProgress{}, err
 	}
@@ -992,11 +1010,67 @@ func (n *Node) ResolveLocalStreamFile(ctx context.Context, fileID identity.FileI
 		return "", "", fmt.Errorf("%w: not a regular file", ErrAccessDenied)
 	}
 
-	ct := mime.TypeByExtension(filepath.Ext(realFile))
-	if ct == "" {
-		ct = "application/octet-stream"
+	ext := strings.ToLower(filepath.Ext(realFile))
+	ct := mime.TypeByExtension(ext)
+	if ct == "" || ct == "application/octet-stream" {
+		ct = fallbackVideoMIME(ext)
 	}
 	return realFile, ct, nil
+}
+
+func fallbackVideoMIME(ext string) string {
+	switch ext {
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
+	case ".ts", ".m2ts":
+		return "video/mp2t"
+	case ".avi":
+		return "video/x-msvideo"
+	case ".wmv":
+		return "video/x-ms-wmv"
+	case ".flv":
+		return "video/x-flv"
+	case ".mpg", ".mpeg", ".vob":
+		return "video/mpeg"
+	case ".3gp":
+		return "video/3gpp"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func singlePartFileDurations(files []identity.MediaFile) map[identity.EditionID]int64 {
+	out := map[identity.EditionID]int64{}
+	multi := map[identity.EditionID]bool{}
+	count := map[identity.EditionID]int{}
+	for _, f := range files {
+		if f.EditionID == "" {
+			continue
+		}
+		if f.PartNumber > 1 {
+			multi[f.EditionID] = true
+			delete(out, f.EditionID)
+			continue
+		}
+		if f.PartNumber == 1 {
+			count[f.EditionID]++
+			if count[f.EditionID] > 1 {
+				multi[f.EditionID] = true
+				delete(out, f.EditionID)
+				continue
+			}
+		}
+		if !multi[f.EditionID] && f.DurationMs > out[f.EditionID] {
+			out[f.EditionID] = f.DurationMs
+		}
+	}
+	return out
 }
 
 // libraryScanLock returns the per-library mutex serializing concurrent scans

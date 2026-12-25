@@ -1,5 +1,11 @@
 # Version history
 
+## v0.1.11
+
+Hardened cross-device playback progress synchronization, Stream-mode on-demand userdata pulls, remote `HEAD` byte-range preflighting, and watch-history tombstone replication across `backup`, `core`, `peer`, and `streaming`, and upgraded `MyGo-UI` to `v0.1.2` (no database schema migration required).
+
+Added `backup.RegisterPeerRoutesWithNotify` so inbound `POST /peer/v1/userdata/push` updates invoke host change notifications (`Node.notify`) whenever entries apply, added `Tier 1 > Tier 2 > Tier 3` multi-address failover (`RankedEffectiveAddresses`) and peer-seen healing to `PushUserdataToPeer` and `SyncUserdataFromPeer`, and authorized `"watch_history"` tombstones over `/peer/v1/userdata/*` within each peer's media scope. Added `Node.UpdateEditionProgressWithOpts` and set `ForceFlush: true` on `Node.UpdateEditionProgress` so explicit progress saves always emit `userdata_oplog` entries even for short playback deltas. Wired bounded on-demand peer userdata pulls before `ResolveEditionProgress` in `GetWorkDetail`, remote work detail hydration, and `OpenPlaybackSession`, backfilled missing `Edition.DurationMs` from single-part `MediaFile.DurationMs` (locally and in remote work detail responses), switched peer endpoint presence checks to `EffectiveAddresses`, added deterministic container MIME fallbacks in `ResolveLocalStreamFile`, and updated `streaming.Manager` `ModeDirectPlay` proxying to forward HTTP `HEAD` requests without copying a response body. Upgraded `MyGo-UI` to `v0.1.2`; checked Go `1.27.5` and MyGo `v1.0.0-beta.16`, unchanged.
+
 ## v0.1.10
 
 Hardened remote playback recovery, live-transcode start-offset seeking, cross-device timeline-safe progress resolution, Android ExoPlayer idle recovery, and clean background-loop shutdown on `Node.Close` (no database schema migration required).

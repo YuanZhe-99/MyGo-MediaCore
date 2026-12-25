@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/backup"
 	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
@@ -92,6 +93,13 @@ func (n *Node) ResolveEditionProgress(ctx context.Context, mediaID identity.Medi
 	if foundExact {
 		bestExact.EditionID = target.EditionID
 		return bestExact, nil
+	}
+	if target.DurationMs <= 0 && target.EditionID != "" && mediaID != "" {
+		if files, ferr := n.store.ListMediaFiles(ctx, mediaID); ferr == nil {
+			if d := singlePartFileDurations(files)[target.EditionID]; d > 0 {
+				target.DurationMs = d
+			}
+		}
 	}
 	if mediaID == "" || target.DurationMs <= 0 || target.PartCount > 1 {
 		return storage.EditionProgress{EditionID: target.EditionID, MediaID: mediaID}, nil
@@ -364,7 +372,9 @@ func (n *Node) ResolveFailoverWithCaps(ctx context.Context, mediaID identity.Med
 }
 
 // OpenPlaybackSession prepares either a direct local file path or a short-lived
-// loopback stream ticket for remote mTLS Direct Play / live remux / transcode.
+// loopback stream ticket for remote mTLS Direct Play / live remux / transcode,
+// pulling fresh incremental userdata from online paired peers advertising the
+// work so subsequent progress resolution sees recent cross-device playback.
 func (n *Node) OpenPlaybackSession(ctx context.Context, cand resolver.Candidate, localAPIAddr string) (PlaybackSession, error) {
 	sess := PlaybackSession{Candidate: cand}
 	if cand.IsLocal {
@@ -372,6 +382,7 @@ func (n *Node) OpenPlaybackSession(ctx context.Context, cand resolver.Candidate,
 		if err != nil {
 			return PlaybackSession{}, err
 		}
+		n.pullUserdataForMediaBounded(ctx, cand.MediaID, 2*time.Second)
 		sess.LocalPath = absPath
 		if cand.Mode == resolver.ModeDirectStream || cand.Mode == resolver.ModeLiveTranscode {
 			tid := n.streams.Issue(streaming.Ticket{
@@ -397,6 +408,8 @@ func (n *Node) OpenPlaybackSession(ctx context.Context, cand resolver.Candidate,
 	if err != nil {
 		return PlaybackSession{}, err
 	}
+	n.pullUserdataFromPeerBounded(ctx, p, 2*time.Second)
+	n.pullUserdataForMediaBounded(ctx, cand.MediaID, 2*time.Second)
 	mode := cand.Mode
 	if mode == "" {
 		mode = resolver.ModeDirectPlay
@@ -414,4 +427,53 @@ func (n *Node) OpenPlaybackSession(ctx context.Context, cand resolver.Candidate,
 		sess.StreamURL = fmt.Sprintf("http://%s/stream/%s", localAPIAddr, tid)
 	}
 	return sess, nil
+}
+
+func (n *Node) shouldPullPeerUserdata(peerID identity.NodeID, minInterval time.Duration) bool {
+	if peerID == "" {
+		return false
+	}
+	now := n.clock().UTC()
+	n.userdataPullMu.Lock()
+	defer n.userdataPullMu.Unlock()
+	if n.userdataPullAt == nil {
+		n.userdataPullAt = map[identity.NodeID]time.Time{}
+	}
+	if last, ok := n.userdataPullAt[peerID]; ok && minInterval > 0 && now.Sub(last) < minInterval {
+		return false
+	}
+	n.userdataPullAt[peerID] = now
+	return true
+}
+
+func (n *Node) pullUserdataFromPeerBounded(ctx context.Context, p storage.PairedPeer, minInterval time.Duration) {
+	if ctx.Err() != nil || !p.Online || len(p.EffectiveAddresses()) == 0 {
+		return
+	}
+	if !n.shouldPullPeerUserdata(p.NodeID, minInterval) {
+		return
+	}
+	uctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	applied, err := backup.SyncUserdataFromPeer(uctx, n.store, n.peerID, p)
+	cancel()
+	if err == nil && applied > 0 {
+		n.notify()
+	}
+}
+
+func (n *Node) pullUserdataForMediaBounded(ctx context.Context, mediaID identity.MediaID, minInterval time.Duration) {
+	if ctx.Err() != nil || mediaID == "" {
+		return
+	}
+	peerIDs, err := n.store.ListPeerNodesForMedia(ctx, mediaID)
+	if err != nil || len(peerIDs) == 0 {
+		return
+	}
+	for _, pid := range peerIDs {
+		p, err := n.store.GetPairedPeer(ctx, pid)
+		if err != nil || !p.Online || len(p.EffectiveAddresses()) == 0 {
+			continue
+		}
+		n.pullUserdataFromPeerBounded(ctx, p, minInterval)
+	}
 }

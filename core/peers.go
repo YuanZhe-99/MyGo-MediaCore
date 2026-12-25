@@ -858,18 +858,23 @@ func (n *Node) SyncCycle(ctx context.Context) {
 	}
 	_, _ = n.SyncAllPeers(ctx)
 	_ = n.runPeerSyncCycle(ctx)
+	appliedUD := 0
 	for _, p := range peers {
 		if len(p.EffectiveAddresses()) == 0 {
 			continue
 		}
 		fresh, err := n.store.GetPairedPeer(ctx, p.NodeID)
-		if err != nil || !fresh.Online || fresh.Address == "" {
+		if err != nil || !fresh.Online || len(fresh.EffectiveAddresses()) == 0 {
 			continue
 		}
 		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		_, _ = backup.SyncUserdataFromPeer(sctx, n.store, n.peerID, fresh)
+		applied, _ := backup.SyncUserdataFromPeer(sctx, n.store, n.peerID, fresh)
 		_, _ = backup.PushUserdataToPeer(sctx, n.store, n.peerID, fresh)
 		cancel()
+		appliedUD += applied
+	}
+	if appliedUD > 0 {
+		n.notify()
 	}
 	n.RunScheduledBackups(ctx)
 }

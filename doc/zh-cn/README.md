@@ -22,10 +22,10 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）面向 **Windows、mac
 
 | 组件 | 版本 | 版本来源 |
 |---|---|---|
-| 模块当前发行标签 | v0.1.10 | Git 标签 / [version-history.md](version-history.md) |
+| 模块当前发行标签 | v0.1.11 | Git 标签 / [version-history.md](version-history.md) |
 | Go | 1.27.5 | `go.mod` |
 | MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.16 | `go.mod` |
-| MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.1.1 | `go.mod` |
+| MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.1.2 | `go.mod` |
 | SQLite 驱动 (`modernc.org/sqlite`) | v1.64.0 | `go.mod` |
 | FFmpeg（桌面端可选私有托管安装） | 9.1 | `ffmpegbin/ffmpegbin.go` (`DesktopVersion`) |
 | aria2（桌面端可选安装 / Android `full` 构建） | 1.37.0-motrix.28 / 1.37.0 | `download/install.go` / `tools/build_android_aria2.sh` |

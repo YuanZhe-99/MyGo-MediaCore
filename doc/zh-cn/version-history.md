@@ -1,5 +1,11 @@
 # 版本历史
 
+## v0.1.11
+
+强化跨设备播放进度同步、纯串流（`Stream`）模式按需用户数据拉取、远端 `HEAD` 字节范围探测与观看历史墓碑复制，覆盖 `backup`、`core`、`peer` 与 `streaming` 包，并将 `MyGo-UI` 升级至 `v0.1.2`（无需数据库架构迁移）。
+
+新增 `backup.RegisterPeerRoutesWithNotify`，使入站 `POST /peer/v1/userdata/push` 在写入变更时即时触发宿主通知回调（`Node.notify`）；为 `PushUserdataToPeer` 与 `SyncUserdataFromPeer` 补齐 `第一梯队 > 第二梯队 > 第三梯队` 多地址故障切换（`RankedEffectiveAddresses`）与对端在线时间戳刷新，并在对端已授权媒体范围内放行 `/peer/v1/userdata/*` 中的 `"watch_history"` 墓碑同步。新增 `Node.UpdateEditionProgressWithOpts` 并在 `Node.UpdateEditionProgress` 默认启用 `ForceFlush: true`，确保暂停、拖动或退出时的显式进度保存即便时间差很短也会写入 `userdata_oplog`。在 `GetWorkDetail`、远端作品详情水合与 `OpenPlaybackSession` 中于调用 `ResolveEditionProgress` 前接入有界按需拉取，在本地及远端详情响应中从单段 `MediaFile.DurationMs` 回填缺失的 `Edition.DurationMs`，将对端地址判空统一迁至 `EffectiveAddresses`，为 `ResolveLocalStreamFile` 补充确定性容器 MIME 兜底，并更新 `streaming.Manager` 的 `ModeDirectPlay` 代理以正确转发 HTTP `HEAD` 请求且不复制响应体。已将 `MyGo-UI` 升级至 `v0.1.2`；已核对 Go `1.27.5` 与 MyGo `v1.0.0-beta.16`，版本未变。
+
 ## v0.1.10
 
 强化远程播放断流自愈、实时转码起始时间偏移定位、跨设备同时间轴进度解析、Android ExoPlayer 错误态恢复以及 `Node.Close` 后台循环等待（无需数据库架构迁移）。

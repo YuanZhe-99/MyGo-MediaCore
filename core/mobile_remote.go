@@ -106,7 +106,7 @@ func (n *Node) purgePeerCoverCache(peerNodeID identity.NodeID, mediaIDs []identi
 }
 
 // PushUserdataAllPeers pushes local userdata_oplog operations (favorites,
-// ratings, per-edition playback progress) to every online paired PC node.
+// ratings, per-edition playback progress) to every online paired node.
 func (n *Node) PushUserdataAllPeers(ctx context.Context) (int, error) {
 	peers, err := n.store.ListPairedPeers(ctx)
 	if err != nil {
@@ -114,7 +114,7 @@ func (n *Node) PushUserdataAllPeers(ctx context.Context) (int, error) {
 	}
 	total := 0
 	for _, p := range peers {
-		if !p.Online || p.Address == "" {
+		if !p.Online || len(p.EffectiveAddresses()) == 0 {
 			continue
 		}
 		applied, err := backup.PushUserdataToPeer(ctx, n.store, n.peerID, p)

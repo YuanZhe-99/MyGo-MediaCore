@@ -50,7 +50,14 @@ const maxDrillDownloadBytes = 64 << 20
 // verification, remote backup restore download, index/metadata backup commit,
 // and userdata op-log sync endpoints on srv.
 func RegisterPeerRoutes(srv *peer.Server, store *storage.Store, resolveFileFn func(context.Context, identity.FileID) (string, string, error)) {
-	r := &receiver{store: store, resolveFile: resolveFileFn}
+	RegisterPeerRoutesWithNotify(srv, store, resolveFileFn, nil)
+}
+
+// RegisterPeerRoutesWithNotify mounts the mTLS-authenticated backup and
+// userdata op-log sync endpoints on srv, invoking onChanged whenever inbound
+// userdata operations mutate local state so open UI views refresh immediately.
+func RegisterPeerRoutesWithNotify(srv *peer.Server, store *storage.Store, resolveFileFn func(context.Context, identity.FileID) (string, string, error), onChanged func()) {
+	r := &receiver{store: store, resolveFile: resolveFileFn, onChanged: onChanged}
 	srv.HandleAuthenticated("HEAD /peer/v1/backup/upload/{transferID}", r.handleUploadHead)
 	srv.HandleAuthenticated("PUT /peer/v1/backup/upload/{transferID}", r.handleUploadChunk)
 	srv.HandleAuthenticated("POST /peer/v1/backup/commit/{transferID}", r.handleCommit)
@@ -66,6 +73,7 @@ func RegisterPeerRoutes(srv *peer.Server, store *storage.Store, resolveFileFn fu
 type receiver struct {
 	store       *storage.Store
 	resolveFile func(context.Context, identity.FileID) (string, string, error)
+	onChanged   func()
 }
 
 func (r *receiver) findBackupTarget(ctx context.Context, caller identity.NodeID, requestedLib identity.LibraryID) (storage.Library, string, error) {
@@ -673,14 +681,7 @@ func opMediaID(op storage.UserdataOp) identity.MediaID {
 	switch op.EntityKind {
 	case "favorite":
 		return identity.MediaID(op.EntityID)
-	case "edition_progress":
-		var p struct {
-			MediaID string `json:"mediaId"`
-		}
-		if json.Unmarshal([]byte(op.OpJSON), &p) == nil {
-			return identity.MediaID(p.MediaID)
-		}
-	case "custom_list_item":
+	case "edition_progress", "watch_history", "custom_list_item":
 		var p struct {
 			MediaID string `json:"mediaId"`
 		}
@@ -723,7 +724,7 @@ func mediaAuthorizedForPeer(ctx context.Context, store *storage.Store, peerNode 
 // peerNode), op, and isSender (true on outbound pull/push filtering).
 func opAuthorizedForPeer(ctx context.Context, store *storage.Store, peerNode identity.NodeID, allowedLibs map[identity.LibraryID]bool, op storage.UserdataOp, isSender bool) bool {
 	switch op.EntityKind {
-	case "favorite", "edition_progress", "custom_list_item":
+	case "favorite", "edition_progress", "watch_history", "custom_list_item":
 		mid := opMediaID(op)
 		return mediaAuthorizedForPeer(ctx, store, peerNode, allowedLibs, mid)
 	case "custom_list":
@@ -895,8 +896,121 @@ func (r *receiver) handleUserdataPush(w http.ResponseWriter, req *http.Request) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if applied > 0 && r.onChanged != nil {
+		r.onChanged()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"applied": applied, "rejected": rejected})
+}
+
+func userdataPeerAddresses(p storage.PairedPeer) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		a := strings.TrimSpace(raw)
+		if a == "" || storage.IsInvalidProxyOrReservedAddress(a) {
+			return
+		}
+		key := strings.ToLower(a)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, a)
+	}
+	if p.Online {
+		add(p.Address)
+	}
+	for _, a := range p.RankedEffectiveAddresses() {
+		add(a)
+	}
+	add(p.Address)
+	return out
+}
+
+func doUserdataRequestWithFailover(
+	ctx context.Context,
+	cli *http.Client,
+	store *storage.Store,
+	peerRec storage.PairedPeer,
+	addrs []string,
+	activeAddr *string,
+	buildReq func(context.Context, string) (*http.Request, error),
+) (*http.Response, error) {
+	ordered := make([]string, 0, len(addrs)+1)
+	if cur := strings.TrimSpace(*activeAddr); cur != "" {
+		ordered = append(ordered, cur)
+	}
+	for _, a := range addrs {
+		if !strings.EqualFold(a, *activeAddr) {
+			ordered = append(ordered, a)
+		}
+	}
+	if len(ordered) == 0 {
+		return nil, errors.New("backup: peer has no reachable address")
+	}
+	var lastErr error
+	for i, addr := range ordered {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		tryCtx := ctx
+		var cancel context.CancelFunc
+		if len(ordered) > 1 && i < len(ordered)-1 {
+			tryCtx, cancel = context.WithTimeout(ctx, 4*time.Second)
+		}
+		req, err := buildReq(tryCtx, addr)
+		if err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			return nil, err
+		}
+		resp, err := cli.Do(req)
+		if err == nil && resp != nil {
+			if resp.StatusCode >= 500 && len(ordered) > 1 && i < len(ordered)-1 {
+				resp.Body.Close()
+				if cancel != nil {
+					cancel()
+				}
+				lastErr = fmt.Errorf("backup: userdata peer HTTP %d", resp.StatusCode)
+				continue
+			}
+			if *activeAddr != addr {
+				*activeAddr = addr
+				if addr != peerRec.Address && store != nil && peerRec.NodeID != "" {
+					_ = store.TouchPeerSeen(ctx, peerRec.NodeID, addr)
+				}
+			}
+			if cancel != nil {
+				// Read body before cancelling tryCtx; wrap Body.Close so cancel runs on close.
+				origBody := resp.Body
+				resp.Body = readCloserWithCancel{ReadCloser: origBody, cancel: cancel}
+			}
+			return resp, nil
+		}
+		if cancel != nil {
+			cancel()
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("backup: peer unreachable")
+	}
+	return nil, lastErr
+}
+
+type readCloserWithCancel struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (rc readCloserWithCancel) Close() error {
+	err := rc.ReadCloser.Close()
+	if rc.cancel != nil {
+		rc.cancel()
+	}
+	return err
 }
 
 // PushUserdataToPeer pushes all pending authorized local userdata_oplog
@@ -923,7 +1037,13 @@ func PushUserdataToPeer(ctx context.Context, store *storage.Store, localID peer.
 		cursor = 0
 	}
 
+	addrs := userdataPeerAddresses(remote)
+	if len(addrs) == 0 {
+		return 0, errors.New("backup: peer has no address")
+	}
+	activeAddr := addrs[0]
 	cli := peer.NewPinnedHTTPClient(localID, remote.CertSHA256, 15*time.Second)
+	defer cli.CloseIdleConnections()
 	totalApplied := 0
 	var pending []storage.UserdataOp
 	flush := func(advanceSeq int64, final bool) error {
@@ -932,12 +1052,14 @@ func PushUserdataToPeer(ctx context.Context, store *storage.Store, localID peer.
 			if err != nil {
 				return err
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+remote.Address+"/peer/v1/userdata/push", bytes.NewReader(raw))
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := cli.Do(req)
+			resp, err := doUserdataRequestWithFailover(ctx, cli, store, remote, addrs, &activeAddr, func(rctx context.Context, addr string) (*http.Request, error) {
+				req, reqErr := http.NewRequestWithContext(rctx, http.MethodPost, "https://"+addr+"/peer/v1/userdata/push", bytes.NewReader(raw))
+				if reqErr != nil {
+					return nil, reqErr
+				}
+				req.Header.Set("Content-Type", "application/json")
+				return req, nil
+			})
 			if err != nil {
 				return err
 			}
@@ -2004,17 +2126,21 @@ func SyncUserdataFromPeer(ctx context.Context, store *storage.Store, localID pee
 		afterSeq = 0
 	}
 
+	addrs := userdataPeerAddresses(peerRec)
+	if len(addrs) == 0 {
+		return 0, errors.New("backup: peer has no address")
+	}
+	activeAddr := addrs[0]
 	cli := peer.NewPinnedHTTPClient(localID, peerRec.CertSHA256, 15*time.Second)
+	defer cli.CloseIdleConnections()
 	totalApplied := 0
 	restarted := false
 	var lastRemotePermVer int64 = sentPermVer
 	for {
-		u := fmt.Sprintf("https://%s/peer/v1/userdata/ops?afterSeq=%d&limit=500&permVersion=%d", peerRec.Address, afterSeq, sentPermVer)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return totalApplied, err
-		}
-		resp, err := cli.Do(req)
+		resp, err := doUserdataRequestWithFailover(ctx, cli, store, peerRec, addrs, &activeAddr, func(rctx context.Context, addr string) (*http.Request, error) {
+			u := fmt.Sprintf("https://%s/peer/v1/userdata/ops?afterSeq=%d&limit=500&permVersion=%d", addr, afterSeq, sentPermVer)
+			return http.NewRequestWithContext(rctx, http.MethodGet, u, nil)
+		})
 		if err != nil {
 			return totalApplied, err
 		}

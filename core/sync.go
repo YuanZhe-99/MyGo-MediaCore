@@ -1002,13 +1002,16 @@ func (n *Node) notifyPeersForMedia(ctx context.Context, mediaID identity.MediaID
 
 func (n *Node) syncUserdataForPeer(ctx context.Context, peerID identity.NodeID) error {
 	peerRec, err := n.store.GetPairedPeer(ctx, peerID)
-	if err != nil || strings.TrimSpace(peerRec.Address) == "" {
+	if err != nil || len(peerRec.EffectiveAddresses()) == 0 {
 		return err
 	}
 	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	_, pullErr := backup.SyncUserdataFromPeer(sctx, n.store, n.peerID, peerRec)
+	applied, pullErr := backup.SyncUserdataFromPeer(sctx, n.store, n.peerID, peerRec)
 	_, pushErr := backup.PushUserdataToPeer(sctx, n.store, n.peerID, peerRec)
+	if applied > 0 {
+		n.notify()
+	}
 	if pullErr != nil {
 		return pullErr
 	}

@@ -2,8 +2,11 @@ package core
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -197,5 +200,204 @@ func TestCrossDeviceSameTimelineProgressResolutionAndLiveArgs(t *testing.T) {
 	}
 	if sawDirCut {
 		t.Fatalf("Director's Cut must not be included when resolving Standard edition sources")
+	}
+}
+
+func TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 0, 15, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	// Host node owns the library; client node has 0 local libraries (pure Stream mode).
+	hostNode, err := Open(ctx, t.TempDir(), clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hostNode.Close() })
+	clientNode, err := Open(ctx, t.TempDir(), clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = clientNode.Close() })
+
+	if err := hostNode.SetRemoteAccess(ctx, true, "127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := clientNode.SetRemoteAccess(ctx, true, "127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+
+	rootHost := t.TempDir()
+	libHost, err := hostNode.CreateLibrary(ctx, CreateLibraryInput{Name: "HostMedia", Roots: []string{rootHost}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	videoBytes := []byte("0123456789abcdef-synthetic-matroska-payload")
+	if err := os.WriteFile(filepath.Join(rootHost, "STR-301.mkv"), videoBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mid, err := identity.MediaIDForCode(identity.NamespaceStandard, "STR-301")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wk, err := hostNode.Store().UpsertWork(ctx, storage.WorkMetadataUpdate{
+		MediaID:   mid,
+		Namespace: identity.NamespaceStandard,
+		Code:      "STR-301",
+		RawCodes:  []string{"STR-301"},
+		Title:     "Stream Resume Verification",
+		Source:    storage.SourceUser,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed edition with DurationMs == 0 while single-part file has DurationMs == 180_000
+	// to verify automatic duration backfill on GetWorkDetail / handleRemoteWorkDetail.
+	edHost, err := hostNode.Store().AddEdition(ctx, identity.Edition{
+		MediaID: wk.MediaID,
+		Label:   "Standard",
+		CutKind: identity.CutStandard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hostNode.Store().AddMediaFile(ctx, identity.MediaFile{
+		MediaID:    wk.MediaID,
+		EditionID:  edHost.EditionID,
+		LibraryID:  libHost.LibraryID,
+		RootPath:   rootHost,
+		RelPath:    "STR-301.mkv",
+		SizeBytes:  int64(len(videoBytes)),
+		DurationMs: 180_000,
+		VideoCodec: "h264",
+		AudioCodec: "aac",
+		Container:  "mkv",
+		Available:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hostNode.Store().UpsertLocalCatalogEntry(ctx, wk.MediaID, libHost.LibraryID, wk.Namespace, wk.Code, storage.AvailabilityAvailable, wk.MetadataRevision); err != nil {
+		t.Fatal(err)
+	}
+
+	pairTwoCoreNodes(t, ctx, hostNode, clientNode)
+	if _, err := clientNode.SyncPeer(ctx, hostNode.Config().NodeID); err != nil {
+		t.Fatalf("client SyncPeer host: %v", err)
+	}
+
+	var hostNotifyCount atomic.Int32
+	unsubHost := hostNode.Subscribe(func() { hostNotifyCount.Add(1) })
+	defer unsubHost()
+
+	// 1. Client saves initial progress (40s) and then pauses 7s later (47s, <15s delta & <30s dt).
+	// UpdateEditionProgress must ForceFlush userdata_oplog so 47s is never dropped!
+	if _, err := clientNode.UpdateEditionProgressWithOpts(ctx, wk.MediaID, edHost.EditionID, 40_000, 180_000, false, storage.EditionProgressOptions{ForceFlush: false}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientNode.UpdateEditionProgress(ctx, wk.MediaID, edHost.EditionID, 47_000, 180_000, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poison primary Address on client's record of host while keeping live address in ManualAddresses
+	// to verify multi-address failover in PushUserdataToPeer + inbound notify on hostNode.
+	liveHostAddr := hostNode.PeerServer().Addr()
+	if _, err := clientNode.Store().SetPeerManualAddresses(ctx, hostNode.Config().NodeID, []string{liveHostAddr}); err != nil {
+		t.Fatal(err)
+	}
+	_ = clientNode.Store().TouchPeerSeen(ctx, hostNode.Config().NodeID, "127.0.0.1:1")
+
+	beforeNotify := hostNotifyCount.Load()
+	if pushed, err := clientNode.PushUserdataAllPeers(ctx); err != nil || pushed == 0 {
+		t.Fatalf("PushUserdataAllPeers over failover address: pushed=%d err=%v", pushed, err)
+	}
+	if hostNotifyCount.Load() <= beforeNotify {
+		t.Fatal("expected inbound userdata push on hostNode to invoke Node.notify()")
+	}
+	progOnHost, err := hostNode.ResolveEditionProgress(ctx, wk.MediaID, edHost, edHost.EditionID)
+	if err != nil || progOnHost.PositionMs != 47_000 {
+		t.Fatalf("hostNode progress after <15s ForceFlush push = %+v (err=%v), want 47000", progOnHost, err)
+	}
+
+	// 2. Host advances playback to 93s (without pushing). Opening WorkDetail / PlaybackSession
+	// on clientNode must automatically pull incremental userdata from hostNode!
+	now = now.Add(5 * time.Second)
+	if _, err := hostNode.UpdateEditionProgress(ctx, wk.MediaID, edHost.EditionID, 93_000, 180_000, false); err != nil {
+		t.Fatal(err)
+	}
+	remDetail, err := clientNode.GetWorkDetail(ctx, wk.MediaID)
+	if err != nil || len(remDetail.Editions) != 1 {
+		t.Fatalf("clientNode GetWorkDetail: detail=%+v err=%v", remDetail, err)
+	}
+	if remDetail.Editions[0].Edition.DurationMs != 180_000 {
+		t.Fatalf("expected Edition.DurationMs backfilled to 180000, got %d", remDetail.Editions[0].Edition.DurationMs)
+	}
+	if remDetail.Editions[0].Progress.PositionMs != 93_000 {
+		t.Fatalf("expected clientNode GetWorkDetail to pull 93000ms from host, got %d", remDetail.Editions[0].Progress.PositionMs)
+	}
+
+	// 3. Verify loopback HEAD /stream/{ticketID} probe returns 200, video/x-matroska,
+	// Accept-Ranges: bytes, and exact Content-Length with zero body transfer errors.
+	cands, err := clientNode.ResolvePlaybackSources(ctx, wk.MediaID, edHost.EditionID, resolver.PolicyBestOverall)
+	if err != nil || len(cands) == 0 {
+		t.Fatalf("ResolvePlaybackSources on clientNode: cands=%+v err=%v", cands, err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /stream/{ticketID}", clientNode.StreamManager().ServeHTTP)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	now = now.Add(3 * time.Second)
+	if _, err := hostNode.UpdateEditionProgress(ctx, wk.MediaID, edHost.EditionID, 108_000, 180_000, false); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := clientNode.OpenPlaybackSession(ctx, cands[0], ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("OpenPlaybackSession: %v", err)
+	}
+	resumed, err := clientNode.ResolveEditionProgress(ctx, wk.MediaID, identity.Edition{EditionID: cands[0].EditionID, MediaID: wk.MediaID, DurationMs: cands[0].DurationMs})
+	if err != nil || resumed.PositionMs != 108_000 {
+		t.Fatalf("expected OpenPlaybackSession to refresh remote progress to 108000, got %+v err=%v", resumed, err)
+	}
+
+	headReq, _ := http.NewRequestWithContext(ctx, http.MethodHead, sess.StreamURL, nil)
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil {
+		t.Fatalf("HEAD stream ticket: %v", err)
+	}
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD status = %d, want 200", headResp.StatusCode)
+	}
+	if ct := headResp.Header.Get("Content-Type"); ct != "video/x-matroska" {
+		t.Fatalf("Content-Type = %q, want video/x-matroska", ct)
+	}
+	if ar := headResp.Header.Get("Accept-Ranges"); ar != "bytes" {
+		t.Fatalf("Accept-Ranges = %q, want bytes", ar)
+	}
+	if headResp.ContentLength != int64(len(videoBytes)) {
+		t.Fatalf("HEAD ContentLength = %d, want %d", headResp.ContentLength, len(videoBytes))
+	}
+
+	// 4. Watch-history tombstone replicates over userdata sync.
+	histOnClient, err := clientNode.Store().ListWatchHistory(ctx, 10, 0)
+	if err != nil || len(histOnClient) == 0 {
+		t.Fatalf("expected watch history entry on clientNode, got %+v err=%v", histOnClient, err)
+	}
+	evID := histOnClient[0].EventID
+	if err := clientNode.Store().DeleteWatchHistoryEntry(ctx, evID); err != nil {
+		t.Fatalf("DeleteWatchHistoryEntry: %v", err)
+	}
+	if _, err := clientNode.PushUserdataAllPeers(ctx); err != nil {
+		t.Fatalf("PushUserdataAllPeers tombstone: %v", err)
+	}
+	histOnHost, err := hostNode.Store().ListWatchHistory(ctx, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range histOnHost {
+		if h.EventID == evID {
+			t.Fatalf("deleted watch_history event %s survived on hostNode: %+v", evID, h)
+		}
 	}
 }

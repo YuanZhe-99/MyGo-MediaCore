@@ -345,11 +345,28 @@ func (s *Server) handleRemoteWorkDetail(w http.ResponseWriter, r *http.Request) 
 	// Sanitize remote files: ONLY FileID and specs, NEVER RootPath or RelPath!
 	specs := make([]RemoteFileSpec, 0, len(files))
 	allowedEds := map[identity.EditionID]bool{}
+	edSingleDur := map[identity.EditionID]int64{}
+	edMulti := map[identity.EditionID]bool{}
+	edPart1Count := map[identity.EditionID]int{}
 	for _, f := range files {
 		if !allowedLibs[f.LibraryID] {
 			continue
 		}
 		allowedEds[f.EditionID] = true
+		if f.PartNumber > 1 {
+			edMulti[f.EditionID] = true
+			delete(edSingleDur, f.EditionID)
+		} else if f.PartNumber == 1 {
+			edPart1Count[f.EditionID]++
+			if edPart1Count[f.EditionID] > 1 {
+				edMulti[f.EditionID] = true
+				delete(edSingleDur, f.EditionID)
+			} else if !edMulti[f.EditionID] && f.DurationMs > edSingleDur[f.EditionID] {
+				edSingleDur[f.EditionID] = f.DurationMs
+			}
+		} else if !edMulti[f.EditionID] && f.DurationMs > edSingleDur[f.EditionID] {
+			edSingleDur[f.EditionID] = f.DurationMs
+		}
 		specs = append(specs, RemoteFileSpec{
 			FileID:      f.FileID,
 			NodeID:      s.id.NodeID,
@@ -371,6 +388,11 @@ func (s *Server) handleRemoteWorkDetail(w http.ResponseWriter, r *http.Request) 
 	visibleEds := make([]identity.Edition, 0, len(allowedEds))
 	for _, ed := range eds {
 		if allowedEds[ed.EditionID] {
+			if ed.DurationMs <= 0 && ed.PartCount <= 1 {
+				if d := edSingleDur[ed.EditionID]; d > 0 {
+					ed.DurationMs = d
+				}
+			}
 			visibleEds = append(visibleEds, ed)
 		}
 	}

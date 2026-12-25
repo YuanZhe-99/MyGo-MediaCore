@@ -377,18 +377,30 @@ func (n *Node) fetchRemoteWorkDetail(ctx context.Context, mediaID identity.Media
 	}
 	for _, nid := range nodeIDs {
 		p, err := n.store.GetPairedPeer(ctx, nid)
-		if err != nil || !p.Online || p.Address == "" {
+		if err != nil || !p.Online || len(p.EffectiveAddresses()) == 0 {
 			continue
 		}
+		if p.Address == "" {
+			if ranked := p.RankedEffectiveAddresses(); len(ranked) > 0 {
+				p.Address = ranked[0]
+			}
+		}
 		remote, err := peer.FetchRemoteWorkDetail(ctx, n.peerID, p, mediaID)
+		if err != nil && len(p.EffectiveAddresses()) > 1 {
+			localName := strings.TrimSpace(n.Config().DisplayName)
+			pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
+			info, perr := peer.PingPeerInfoWithName(pctx, n.peerID, localName, p)
+			pcancel()
+			if perr == nil && info.MatchedAddr != "" && info.MatchedAddr != p.Address {
+				_ = n.store.TouchPeerSeen(ctx, p.NodeID, info.MatchedAddr)
+				p.Address = info.MatchedAddr
+				remote, err = peer.FetchRemoteWorkDetail(ctx, n.peerID, p, mediaID)
+			}
+		}
 		if err != nil {
 			continue
 		}
-		eds := make([]EditionDetail, 0, len(remote.Editions))
-		for _, ed := range remote.Editions {
-			prog, _ := n.ResolveEditionProgress(ctx, mediaID, ed, ed.EditionID)
-			eds = append(eds, EditionDetail{Edition: ed, Progress: prog})
-		}
+		n.pullUserdataFromPeerBounded(ctx, p, 2*time.Second)
 		files := make([]identity.MediaFile, 0, len(remote.Files))
 		for _, rf := range remote.Files {
 			// Remote files carry FileID and technical specs ONLY — zero disk paths!
@@ -408,6 +420,17 @@ func (n *Node) fetchRemoteWorkDetail(ctx context.Context, mediaID identity.Media
 				SizeBytes:  rf.SizeBytes,
 				Available:  rf.Available,
 			})
+		}
+		edDurFallback := singlePartFileDurations(files)
+		eds := make([]EditionDetail, 0, len(remote.Editions))
+		for _, ed := range remote.Editions {
+			if ed.DurationMs <= 0 && ed.PartCount <= 1 {
+				if d := edDurFallback[ed.EditionID]; d > 0 {
+					ed.DurationMs = d
+				}
+			}
+			prog, _ := n.ResolveEditionProgress(ctx, mediaID, ed, ed.EditionID)
+			eds = append(eds, EditionDetail{Edition: ed, Progress: prog})
 		}
 		fav, _ := n.store.GetFavorite(ctx, mediaID)
 		return WorkDetail{

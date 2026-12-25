@@ -22,10 +22,10 @@ MyGo-MediaCore (`github.com/YuanZhe-99/MyGo-MediaCore`) provides domain-neutral 
 
 | Component | Version | Source of Truth |
 |---|---|---|
-| Module Release | v0.1.10 | Git tags / [version-history.md](version-history.md) |
+| Module Release | v0.1.11 | Git tags / [version-history.md](version-history.md) |
 | Go | 1.27.5 | `go.mod` |
 | MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.16 | `go.mod` |
-| MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.1.1 | `go.mod` |
+| MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.1.2 | `go.mod` |
 | SQLite Driver (`modernc.org/sqlite`) | v1.64.0 | `go.mod` |
 | FFmpeg (optional managed desktop install) | 9.1 | `ffmpegbin/ffmpegbin.go` (`DesktopVersion`) |
 | aria2 (optional desktop / Android `full` build) | 1.37.0-motrix.28 / 1.37.0 | `download/install.go` / `tools/build_android_aria2.sh` |

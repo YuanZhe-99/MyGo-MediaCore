@@ -461,7 +461,11 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 	}
 
 	attemptAddr := func(reqCtx context.Context, addr string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, buildTargetURL(addr), nil)
+		method := http.MethodGet
+		if r.Method == http.MethodHead && t.Mode == resolver.ModeDirectPlay {
+			method = http.MethodHead
+		}
+		req, err := http.NewRequestWithContext(reqCtx, method, buildTargetURL(addr), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -550,6 +554,9 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
 	reader := &idleWatchdogReader{
 		r:       resp.Body,
 		timeout: m.idleTimeout(),

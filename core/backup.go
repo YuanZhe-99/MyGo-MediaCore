@@ -231,7 +231,7 @@ func (n *Node) SyncUserdataAllPeers(ctx context.Context) (int, error) {
 	}
 	total := 0
 	for _, p := range peers {
-		if !p.Online || p.Address == "" {
+		if !p.Online || len(p.EffectiveAddresses()) == 0 {
 			continue
 		}
 		applied, err := backup.SyncUserdataFromPeer(ctx, n.store, n.peerID, p)
