@@ -27,6 +27,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
+	"github.com/YuanZhe-99/MyGo-Network/endpoints"
 	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 )
 
@@ -243,6 +244,21 @@ type Server struct {
 	extraEndpointsFn    func(port string) []AdvertisedEndpoint
 	deviceKind          string
 	advertiseAddrs      []string
+	discoverRateMu      sync.Mutex
+	discoverWindowAt    time.Time
+	discoverWindowHits  int
+}
+
+// DiscoverInfo is the strictly public, unauthenticated discovery metadata
+// returned by GET /api/v1/peer/discover while RemoteAccessEnabled is true.
+// It never contains library names, file paths, or secrets.
+type DiscoverInfo struct {
+	ProtocolVersion int             `json:"protocolVersion"`
+	NodeID          identity.NodeID `json:"nodeId"`
+	MyGoNodeID      string          `json:"mygoNodeId,omitempty"`
+	DisplayName     string          `json:"displayName"`
+	CertSHA256      string          `json:"certSha256"`
+	Platform        string          `json:"platform"`
 }
 
 // ErrPeerRevoked is returned when a remote peer rejects this node's pinned
@@ -346,6 +362,7 @@ func NewServer(id Identity, displayName string, store *storage.Store, onPaired f
 		mux:         http.NewServeMux(),
 		onPaired:    onPaired,
 	}
+	s.mux.HandleFunc("GET /api/v1/peer/discover", s.handleDiscover)
 	s.mux.HandleFunc("POST /peer/v1/pair", s.handlePair)
 	s.mux.HandleFunc("POST /peer/v1/unpair", s.requirePeer(s.handleUnpair))
 	s.mux.HandleFunc("GET /peer/v1/ping", s.requirePeer(s.handlePing))
@@ -361,17 +378,28 @@ func (s *Server) HandleAuthenticated(pattern string, h http.HandlerFunc) {
 }
 
 // Start binds addr with TLS 1.3 (requesting client certificates so /pair and
-// authenticated mTLS routes share one port securely).
+// authenticated mTLS routes share one port securely). It uses
+// endpoints.ListenDynamicTCP so port 0 allocates a free OS dynamic port and any
+// occupied preferred port falls back automatically to an OS-allocated port.
 func (s *Server) Start(addr string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ln != nil {
 		return nil
 	}
-	if strings.TrimSpace(addr) == "" {
-		addr = config.DefaultPeerListenAddr
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		trimmed = config.DefaultPeerListenAddr
 	}
-	rawLn, err := net.Listen("tcp", addr)
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return err
+	}
+	preferredPort, err := strconv.Atoi(portStr)
+	if err != nil || preferredPort < 0 || preferredPort > 65535 {
+		return fmt.Errorf("peer: invalid listen port %q", portStr)
+	}
+	rawLn, _, err := endpoints.ListenDynamicTCP(host, preferredPort)
 	if err != nil {
 		return err
 	}
@@ -747,6 +775,99 @@ type pairResponse struct {
 	AdvertisedEndpoints []AdvertisedEndpoint `json:"advertisedEndpoints,omitempty"`
 	CertSHA256          string               `json:"certSha256"`
 	Proof               string               `json:"proof"`
+}
+
+func (s *Server) allowDiscoverRequest(now time.Time) bool {
+	s.discoverRateMu.Lock()
+	defer s.discoverRateMu.Unlock()
+	if s.discoverWindowAt.IsZero() || now.Sub(s.discoverWindowAt) >= time.Minute {
+		s.discoverWindowAt = now
+		s.discoverWindowHits = 0
+	}
+	if s.discoverWindowHits >= 120 {
+		return false
+	}
+	s.discoverWindowHits++
+	return true
+}
+
+func (s *Server) handleDiscover(w http.ResponseWriter, _ *http.Request) {
+	if !s.allowDiscoverRequest(time.Now()) {
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(DiscoverInfo{
+		ProtocolVersion: PeerProtocolVersion,
+		NodeID:          s.id.NodeID,
+		MyGoNodeID:      s.MyGoNodeID(),
+		DisplayName:     s.DisplayName(),
+		CertSHA256:      s.id.CertSHA256,
+		Platform:        runtime.GOOS + "/" + runtime.GOARCH,
+	})
+}
+
+// ProbeDiscover queries GET /api/v1/peer/discover over TLS 1.3 at addr using
+// dialCtx (falling back to peerDialContext when nil) and verifies that the
+// server's presented leaf TLS certificate SHA-256 matches the reported
+// certSha256 before returning the public discovery payload.
+func ProbeDiscover(
+	ctx context.Context,
+	dialCtx func(context.Context, string, string) (net.Conn, error),
+	addr string,
+) (DiscoverInfo, error) {
+	norm := storage.NormalizePeerAddress(addr)
+	if norm == "" {
+		return DiscoverInfo{}, errors.New("peer: empty discover address")
+	}
+	if dialCtx == nil {
+		dialCtx = peerDialContext(&net.Dialer{Timeout: 1200 * time.Millisecond})
+	}
+	var presentedFP string
+	tr := &http.Transport{
+		DialContext:       dialCtx,
+		DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true, // unpaired discovery; bound to response certSha256 below
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return errors.New("peer: server presented no certificate")
+				}
+				presentedFP = CertFingerprintHex(rawCerts[0])
+				return nil
+			},
+		},
+	}
+	defer tr.CloseIdleConnections()
+	cli := &http.Client{Transport: tr, Timeout: 1500 * time.Millisecond}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+norm+"/api/v1/peer/discover", nil)
+	if err != nil {
+		return DiscoverInfo{}, err
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return DiscoverInfo{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return DiscoverInfo{}, fmt.Errorf("peer: discover HTTP %d", resp.StatusCode)
+	}
+	var info DiscoverInfo
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&info); err != nil {
+		return DiscoverInfo{}, err
+	}
+	info.MyGoNodeID = identity.NormalizeMyGoNodeID(info.MyGoNodeID)
+	info.CertSHA256 = strings.ToLower(strings.TrimSpace(info.CertSHA256))
+	info.DisplayName = strings.TrimSpace(info.DisplayName)
+	if !identity.ValidID(string(info.NodeID)) {
+		return DiscoverInfo{}, errors.New("peer: invalid discover nodeId")
+	}
+	if presentedFP == "" || info.CertSHA256 == "" || info.CertSHA256 != presentedFP {
+		return DiscoverInfo{}, ErrCertPinMismatch
+	}
+	return info, nil
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {

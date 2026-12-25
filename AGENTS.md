@@ -227,11 +227,13 @@ Do not change any of these invariants without explicit confirmation from the use
   scheduler. Credentials live in `platform.SecretStore`; logs, diagnostics
   (`Node.ExportDiagnosticsBundle`), and notifications scrub filesystem paths and secrets.
 - **External tools and AGPL-3.0-only boundary.** This module is licensed under **AGPL-3.0-only**.
-  FFmpeg/FFprobe, aria2, and optional standalone `easytier-core`/`easytier-cli` execute strictly as
-  separate child processes; desktop installers (`ffmpegbin.Install`, `download.Install`, and
-  `MyGo-Network/etcores`) download pinned, SHA-256-verified archives on demand only upon explicit
-  user request, and Android `-tags=store` builds exclude `aria2c`. Record upstream notices and
-  preserve license boundaries in `THIRD_PARTY_NOTICES.md`.
+  On desktop, FFmpeg/FFprobe, aria2, and optional standalone `easytier-core`/`easytier-cli` execute
+  strictly as separate child processes downloaded on demand (`ffmpegbin.Install`, `download.Install`,
+  and `MyGo-Network/etcores`) with SHA-256 verification. On Android, unified builds bundle
+  16 KB-aligned `libaria2c.so` (`tools/build_android_aria2.sh`) and `libeasytier_ffi.so`
+  (`tools/build_android_easytier.sh`, EasyTier `v2.7.2` under LGPL-3.0-or-later, loaded via `dlopen`
+  in `no_tun` mode) without committing binaries to git. Record upstream notices and preserve license
+  boundaries in `THIRD_PARTY_NOTICES.md`.
 
 ## Verification
 

@@ -2,9 +2,12 @@ package core
 
 import (
 	"context"
+	"encoding/binary"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,14 +20,16 @@ import (
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
 	"github.com/YuanZhe-99/MyGo-Network/netkey"
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
+	"github.com/YuanZhe-99/MyGo-Network/peerdisc"
 )
 
 type coreMockBridgeHandler struct {
-	mu       sync.Mutex
-	status   bridge.Status
-	peers    []bridge.PeerRecord
-	watchChs map[int]chan bridge.WatchEvent
-	seq      int
+	mu          sync.Mutex
+	status      bridge.Status
+	peers       []bridge.PeerRecord
+	watchChs    map[int]chan bridge.WatchEvent
+	seq         int
+	socksTarget string
 }
 
 func newCoreMockBridgeHandler(st bridge.Status, peers []bridge.PeerRecord) *coreMockBridgeHandler {
@@ -63,12 +68,17 @@ func (h *coreMockBridgeHandler) Watch(ctx context.Context, _ bridge.Caller, send
 	h.seq++
 	id := h.seq
 	h.watchChs[id] = ch
+	st := h.status
+	peers := append([]bridge.PeerRecord(nil), h.peers...)
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
 		delete(h.watchChs, id)
 		h.mu.Unlock()
 	}()
+	if err := send(bridge.WatchEvent{Kind: "snapshot", Status: &st, Peers: peers}); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -92,7 +102,66 @@ func (h *coreMockBridgeHandler) AcquireLease(context.Context, bridge.Caller, str
 func (h *coreMockBridgeHandler) ReleaseLease(context.Context, bridge.Caller, string, string) error {
 	return nil
 }
-func (h *coreMockBridgeHandler) HandleSOCKS5(context.Context, bridge.Caller, net.Conn) error {
+func (h *coreMockBridgeHandler) HandleSOCKS5(ctx context.Context, _ bridge.Caller, conn net.Conn) error {
+	var hdr [2]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return err
+	}
+	methods := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(conn, methods); err != nil {
+		return err
+	}
+	if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+		return err
+	}
+	var req [4]byte
+	if _, err := io.ReadFull(conn, req[:]); err != nil {
+		return err
+	}
+	switch req[3] {
+	case 0x01:
+		var ip [4]byte
+		if _, err := io.ReadFull(conn, ip[:]); err != nil {
+			return err
+		}
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(conn, l[:]); err != nil {
+			return err
+		}
+		dom := make([]byte, int(l[0]))
+		if _, err := io.ReadFull(conn, dom); err != nil {
+			return err
+		}
+	case 0x04:
+		var ip [16]byte
+		if _, err := io.ReadFull(conn, ip[:]); err != nil {
+			return err
+		}
+	}
+	var pbuf [2]byte
+	if _, err := io.ReadFull(conn, pbuf[:]); err != nil {
+		return err
+	}
+	_ = binary.BigEndian.Uint16(pbuf[:])
+
+	h.mu.Lock()
+	target := h.socksTarget
+	h.mu.Unlock()
+	up, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", target)
+	if err != nil {
+		_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return err
+	}
+	defer up.Close()
+	if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}); err != nil {
+		return err
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = io.Copy(up, conn) }()
+	go func() { defer wg.Done(); _, _ = io.Copy(conn, up) }()
+	wg.Wait()
 	return nil
 }
 func (h *coreMockBridgeHandler) HandleListenAccept(ctx context.Context, _ bridge.Caller, _ string, _ bridge.ListenRequest, _ net.Conn) error {
@@ -169,7 +238,7 @@ func TestNodeUnifiedMyGoNodeIDLiveUpdateAndEasyTierProfiles(t *testing.T) {
 	mockH := newCoreMockBridgeHandler(bridge.Status{
 		Protocol:  bridge.Protocol,
 		NodeID:    hubID,
-		Dataplane: bridge.DataplaneTUN,
+		Dataplane: bridge.DataplaneUserspaceSOCKS5,
 		Networks: []bridge.NetworkStatus{{
 			ID:          "net-1",
 			Kind:        "easytier",
@@ -182,7 +251,7 @@ func TestNodeUnifiedMyGoNodeIDLiveUpdateAndEasyTierProfiles(t *testing.T) {
 		NodeID:           peerBID,
 		DisplayName:      "Node-B",
 		SameHostVerified: true,
-		IPv4s:            []string{"127.0.0.1"},
+		IPv4s:            []string{"10.126.126.20"},
 		NetworkIDs:       []string{"net-1"},
 		Services: []bridge.ServiceRegistration{{
 			AppID:   "org.example.mediacore",
@@ -192,10 +261,13 @@ func TestNodeUnifiedMyGoNodeIDLiveUpdateAndEasyTierProfiles(t *testing.T) {
 			Meta:    map[string]string{"cert_fp": nodeB.PeerIdentity().CertSHA256[:16]},
 		}},
 	}})
+	mockH.socksTarget = nodeB.PeerServer().Addr()
 	bsrv := bridge.NewServer(mockH, localipc.Permissions{})
-	bcli := bridge.NewClient(func(dctx context.Context) (net.Conn, error) {
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	t.Cleanup(cancelSrv)
+	bcli := bridge.NewClient(func(_ context.Context) (net.Conn, error) {
 		c1, c2 := net.Pipe()
-		go bsrv.ServeConn(dctx, c2, bridge.Caller{TrustedAndroid: true})
+		go bsrv.ServeConn(srvCtx, c2, bridge.Caller{TrustedAndroid: true})
 		return c1, nil
 	})
 	if err := nodeA.StartNetwork(NetworkOptions{BridgeClient: bcli}); err != nil {
@@ -348,9 +420,11 @@ func TestAsymmetricChannel1HostToChannel3StandalonePeerAutoSync(t *testing.T) {
 		},
 	}, nil)
 	bsrv := bridge.NewServer(mockH, localipc.Permissions{})
-	bcli := bridge.NewClient(func(dctx context.Context) (net.Conn, error) {
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	t.Cleanup(cancelSrv)
+	bcli := bridge.NewClient(func(_ context.Context) (net.Conn, error) {
 		c1, c2 := net.Pipe()
-		go bsrv.ServeConn(dctx, c2, bridge.Caller{TrustedAndroid: true})
+		go bsrv.ServeConn(srvCtx, c2, bridge.Caller{TrustedAndroid: true})
 		return c1, nil
 	})
 	if err := nodeA.StartNetwork(NetworkOptions{BridgeClient: bcli}); err != nil {
@@ -450,5 +524,173 @@ func TestNetworkStatusAndListPeersBeforeStartNetworkNeverNotify(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("read-only NetworkStatus/ListPeers before StartNetwork fired %d notify callbacks (expected 0)", calls.Load())
+	}
+}
+
+func TestCoreListPeersMergesOverlayDiscoveryAndPairsByUnregisteredNodeID(t *testing.T) {
+	ctx := context.Background()
+	nodeA, err := Open(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = nodeA.Close() })
+	nodeB, err := Open(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = nodeB.Close() })
+
+	if !nodeA.UpdateMyGoNodeID("aaaa000011112222") || !nodeB.UpdateMyGoNodeID("bbbb333344445555") {
+		t.Fatal("failed to assign distinct MyGoNodeIDs")
+	}
+	if err := nodeB.SetDisplayName(ctx, "Remote Studio"); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeB.SetRemoteAccess(ctx, true, "127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	invB, err := nodeB.CreatePairingInvite(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Node B appearing in Node A's EasyTier MyGo peer table WITHOUT
+	// ServiceRegistration, encoding its dynamic port via FormatMeshHostname!
+	hubID, _ := nodeid.Parse("aaaa000011112222")
+	mockH := newCoreMockBridgeHandler(bridge.Status{
+		Protocol:  bridge.Protocol,
+		NodeID:    hubID,
+		Dataplane: bridge.DataplaneUserspaceSOCKS5,
+		Networks: []bridge.NetworkStatus{{
+			ID:        "et-1",
+			Kind:      "easytier",
+			Name:      "home",
+			Connected: true,
+			SelfIPv4:  "10.144.0.1",
+		}},
+	}, []bridge.PeerRecord{{
+		DisplayName: "remote-host",
+		Hostname:    peerdisc.FormatMeshHostname("media-peer", "bbbb333344445555", nodeB.PeerServer().Port()),
+		IPv4s:       []string{"10.144.0.20"},
+		NetworkIDs:  []string{"et-1"},
+	}})
+	mockH.socksTarget = nodeB.PeerServer().Addr()
+	bsrv := bridge.NewServer(mockH, localipc.Permissions{})
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	t.Cleanup(cancelSrv)
+	bcli := bridge.NewClient(func(_ context.Context) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go bsrv.ServeConn(srvCtx, c2, bridge.Caller{TrustedAndroid: true})
+		return c1, nil
+	})
+	if err := nodeA.StartNetwork(NetworkOptions{
+		ServiceName:  "media-peer",
+		BridgeClient: bcli,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for assistant to connect, then trigger on-demand RefreshDiscovery (zero background polling!).
+	connDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(connDeadline) {
+		if nodeA.NetworkStatus().Assistant.Connected {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !nodeA.NetworkStatus().Assistant.Connected {
+		t.Fatal("expected nodeA Assistant to connect")
+	}
+	if _, err := nodeA.RefreshDiscovery(ctx); err != nil {
+		t.Fatalf("RefreshDiscovery: %v", err)
+	}
+
+	// Node A's ListPeers().Discovered & DiscoveredByNetwork must include Node B with verified CertSHA256!
+	ov, err := nodeA.ListPeers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, dp := range ov.Discovered {
+		if dp.MyGoNodeID == "bbbb333344445555" &&
+			dp.NodeID == nodeB.Config().NodeID &&
+			dp.CertSHA256 == nodeB.PeerIdentity().CertSHA256 &&
+			dp.Source == peer.DiscoverySourceAssistant &&
+			dp.NetworkName == "EasyTier MyGo · EasyTier" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected ListPeers().Discovered to contain unregistered Channel 1 peer nodeB; got %+v", ov.Discovered)
+	}
+	if len(ov.Network.DiscoveredByNetwork["et-1"]) == 0 {
+		t.Fatalf("expected DiscoveredByNetwork[et-1] populated, got %+v", ov.Network.DiscoveredByNetwork)
+	}
+
+	// Pairing by 4x4 MyGo NodeID must succeed seamlessly even without ServiceRegistration or DiscoverPort!
+	paired, err := nodeA.PairWithPeer(ctx, "bbbb 3333 4444 5555", invB.Code, invB.CertSHA256)
+	if err != nil {
+		t.Fatalf("PairWithPeer by 4x4 NodeID failed: %v", err)
+	}
+	if paired.NodeID != nodeB.Config().NodeID || paired.MyGoNodeID != "bbbb333344445555" {
+		t.Fatalf("unexpected paired peer: %+v", paired)
+	}
+}
+
+func TestDynamicPortPersistenceAndOccupiedFallback(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// 1. First boot defaults to dynamic port ("0.0.0.0:0") and persists the OS-assigned port in node.json.
+	n1, err := Open(ctx, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n1.Config().PeerListenAddr != "0.0.0.0:0" {
+		t.Fatalf("initial PeerListenAddr = %q, want 0.0.0.0:0", n1.Config().PeerListenAddr)
+	}
+	if err := n1.SetRemoteAccess(ctx, true, "127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	p1 := n1.PeerServer().Port()
+	if p1 == 0 {
+		t.Fatal("expected non-zero OS-allocated dynamic port")
+	}
+	want1 := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(p1)))
+	if got := n1.Config().PeerListenAddr; got != want1 {
+		t.Fatalf("persisted PeerListenAddr = %q, want %q", got, want1)
+	}
+	_ = n1.Close()
+
+	// 2. Restart reuses persisted dynamic port P1 seamlessly while free.
+	n2, err := Open(ctx, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := n2.PeerServer().Port(); got != p1 {
+		t.Fatalf("restart port = %d, want persisted %d", got, p1)
+	}
+	_ = n2.Close()
+
+	// 3. When P1 is occupied by another process, ListenDynamicTCP falls back to a fresh port P2 and updates node.json!
+	blocker, err := net.Listen("tcp", want1)
+	if err != nil {
+		t.Fatalf("occupy %s: %v", want1, err)
+	}
+	t.Cleanup(func() { _ = blocker.Close() })
+
+	n3, err := Open(ctx, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n3.Close() })
+	p2 := n3.PeerServer().Port()
+	if p2 == 0 || p2 == p1 {
+		t.Fatalf("fallback port = %d, want non-zero != occupied %d", p2, p1)
+	}
+	want2 := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(p2)))
+	if got := n3.Config().PeerListenAddr; got != want2 {
+		t.Fatalf("re-persisted PeerListenAddr = %q, want %q", got, want2)
 	}
 }

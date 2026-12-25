@@ -23,6 +23,9 @@ func TestLoadOrCreateDefaultsAndPersistence(t *testing.T) {
 	if cfg.ListenAddr != "127.0.0.1:0" {
 		t.Fatalf("ListenAddr = %q, want 127.0.0.1:0", cfg.ListenAddr)
 	}
+	if cfg.PeerListenAddr != "0.0.0.0:0" {
+		t.Fatalf("PeerListenAddr = %q, want 0.0.0.0:0", cfg.PeerListenAddr)
+	}
 
 	cfg.PrivacyBlur = true
 	if err := Save(dir, cfg); err != nil {
@@ -188,5 +191,37 @@ func TestMyGoNodeIDAndNetworkFieldsPersistence(t *testing.T) {
 	}
 	if len(got.EasyTierProfiles) != 1 || got.EasyTierProfiles[0].PublicNetID != "aabbccdd00112233445566778899aabb" || len(got.EasyTierProfiles[0].Peers) != 1 {
 		t.Fatalf("EasyTierProfiles normalization mismatch: %+v", got.EasyTierProfiles)
+	}
+}
+
+func TestLegacyPeerListenAddrMigratesToDynamicWhilePreservingCustomPort(t *testing.T) {
+	id := identity.NewNodeID()
+	for _, legacyAddr := range []string{"", "0.0.0.0:42891", ":42891", "[::]:42891"} {
+		dir := t.TempDir()
+		raw := `{"nodeId":"` + string(id) + `","displayName":"Node","peerListenAddr":"` + legacyAddr + `"}` + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "node.json"), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadOrCreate(dir)
+		if err != nil {
+			t.Fatalf("LoadOrCreate(%q): %v", legacyAddr, err)
+		}
+		if cfg.PeerListenAddr != "0.0.0.0:0" {
+			t.Fatalf("legacy %q -> PeerListenAddr = %q, want 0.0.0.0:0", legacyAddr, cfg.PeerListenAddr)
+		}
+	}
+
+	// User-configured or previously persisted dynamic port must be preserved.
+	dir := t.TempDir()
+	raw := `{"nodeId":"` + string(id) + `","displayName":"Node","peerListenAddr":"0.0.0.0:54321"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "node.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreate custom port: %v", err)
+	}
+	if cfg.PeerListenAddr != "0.0.0.0:54321" {
+		t.Fatalf("custom PeerListenAddr = %q, want 0.0.0.0:54321", cfg.PeerListenAddr)
 	}
 }

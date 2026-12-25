@@ -133,6 +133,9 @@ type Host interface {
 	// OpenBridgeFD binds EasyTier MyGo's exported BridgeService via Binder and
 	// returns a detached AF_UNIX Os.socketpair file descriptor (>= 0).
 	OpenBridgeFD(timeoutMs int) (int, error)
+	// CloseBridge immediately unbinds any active Android BridgeService
+	// ServiceConnection when bridge.Manager enters idle suspend.
+	CloseBridge()
 	// LinkSnapshotsJSON returns active Android ConnectivityManager network links
 	// serialized as a JSON array matching []androidbridge.LinkSnapshot.
 	LinkSnapshotsJSON() string

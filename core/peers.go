@@ -3,8 +3,10 @@ package core
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +81,9 @@ func (n *Node) SetDisplayName(_ context.Context, name string) error {
 	}
 	if n.discovery != nil {
 		n.discovery.SetDisplayName(clean)
+	}
+	if nm := n.networkManager(); nm != nil {
+		nm.SetDisplayName(clean)
 	}
 	n.notify()
 	n.announceDisplayNameAsync()
@@ -198,16 +203,42 @@ func (n *Node) PeerIdentity() peer.Identity {
 	return id
 }
 
+// persistBoundPeerListenAddr writes the actual OS-assigned TCP port back into
+// node.json whenever the peer listener bound a dynamic port (or fell back to a
+// new free port because the previously saved port was occupied).
+func (n *Node) persistBoundPeerListenAddr(requestedAddr string) {
+	if n.peerSrv == nil {
+		return
+	}
+	port := n.peerSrv.Port()
+	if port == 0 {
+		return
+	}
+	host := "0.0.0.0"
+	if h, _, err := net.SplitHostPort(strings.TrimSpace(requestedAddr)); err == nil {
+		host = h
+	}
+	persisted := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	n.mu.Lock()
+	if n.cfg.PeerListenAddr != persisted {
+		cfg := n.cfg
+		cfg.PeerListenAddr = persisted
+		if err := config.Save(n.dir, cfg); err == nil {
+			n.cfg = cfg
+		}
+	}
+	n.mu.Unlock()
+}
+
 // SetRemoteAccess enables or disables incoming mTLS peer connections and LAN
-// discovery, persisting RemoteAccessEnabled and PeerListenAddr to node.json.
+// discovery, persisting RemoteAccessEnabled and the bound PeerListenAddr to node.json.
 func (n *Node) SetRemoteAccess(ctx context.Context, enabled bool, listenAddr string) error {
 	n.mu.Lock()
 	cfg := n.cfg
 	prevAddr := cfg.PeerListenAddr
 	if strings.TrimSpace(listenAddr) != "" {
 		cfg.PeerListenAddr = strings.TrimSpace(listenAddr)
-	}
-	if cfg.PeerListenAddr == "" {
+	} else if config.IsLegacyDefaultPeerListenAddr(cfg.PeerListenAddr) {
 		cfg.PeerListenAddr = config.DefaultPeerListenAddr
 	}
 	cfg.RemoteAccessEnabled = enabled
@@ -227,6 +258,7 @@ func (n *Node) SetRemoteAccess(ctx context.Context, enabled bool, listenAddr str
 		if err := n.peerSrv.Start(cfg.PeerListenAddr); err != nil {
 			return err
 		}
+		n.persistBoundPeerListenAddr(cfg.PeerListenAddr)
 		_ = n.discovery.Start(ctx)
 		n.notifyNetworkListenerChanged()
 		n.epSyncMu.Lock()
@@ -305,52 +337,107 @@ func (n *Node) announceEndpointsAsync() {
 	if n.peerSrv == nil || !n.peerSrv.Running() {
 		return
 	}
-	eps := n.peerSrv.AdvertisedEndpoints()
-	if len(eps) == 0 {
-		return
-	}
-	dig := endpointsDigest(eps)
 	n.epSyncMu.Lock()
-	if n.epAnnouncedDig == dig {
+	n.epAnnouncePending = true
+	if n.epAnnounceRunning {
 		n.epSyncMu.Unlock()
 		return
 	}
-	n.epAnnouncedDig = dig
+	n.epAnnounceRunning = true
 	n.epSyncMu.Unlock()
 
 	n.runTrackedBg(func(bg context.Context) {
-		peers, err := n.store.ListPairedPeers(bg)
-		if err != nil || len(peers) == 0 {
-			return
-		}
-		var (
-			wg      sync.WaitGroup
-			mu      sync.Mutex
-			changed bool
-		)
-		for _, pr := range peers {
-			if len(pr.EffectiveAddresses()) == 0 {
+		exitedClean := false
+		defer func() {
+			if !exitedClean {
+				n.epSyncMu.Lock()
+				n.epAnnounceRunning = false
+				n.epSyncMu.Unlock()
+			}
+		}()
+		for {
+			if bg.Err() != nil {
+				return
+			}
+			n.epSyncMu.Lock()
+			if !n.epAnnouncePending {
+				n.epAnnounceRunning = false
+				exitedClean = true
+				n.epSyncMu.Unlock()
+				return
+			}
+			n.epAnnouncePending = false
+			n.epSyncMu.Unlock()
+
+			if n.peerSrv == nil || !n.peerSrv.Running() {
 				continue
 			}
-			rec := pr
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				pctx, cancel := context.WithTimeout(bg, 8*time.Second)
-				defer cancel()
-				remoteEps, matchedAddr, err := peer.AnnounceEndpoints(pctx, n.PeerIdentity(), rec, eps)
-				if err == nil && len(remoteEps) > 0 {
-					if n.applyRemoteAdvertisedEndpoints(pctx, rec.NodeID, matchedAddr, remoteEps) {
-						mu.Lock()
-						changed = true
-						mu.Unlock()
-					}
+			eps := n.peerSrv.AdvertisedEndpoints()
+			if len(eps) == 0 {
+				continue
+			}
+			dig := endpointsDigest(eps)
+			n.epSyncMu.Lock()
+			if n.epAnnouncedDig == dig {
+				n.epSyncMu.Unlock()
+				continue
+			}
+			n.epAnnouncedDig = dig
+			n.epSyncMu.Unlock()
+
+			clearDigest := func() {
+				n.epSyncMu.Lock()
+				if n.epAnnouncedDig == dig {
+					n.epAnnouncedDig = ""
 				}
-			}()
-		}
-		wg.Wait()
-		if changed {
-			n.notify()
+				n.epSyncMu.Unlock()
+			}
+			peers, err := n.store.ListPairedPeers(bg)
+			if err != nil || len(peers) == 0 {
+				clearDigest()
+				continue
+			}
+			var (
+				wg        sync.WaitGroup
+				mu        sync.Mutex
+				changed   bool
+				transient bool
+			)
+			for _, pr := range peers {
+				if len(pr.EffectiveAddresses()) == 0 {
+					continue
+				}
+				rec := pr
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					pctx, cancel := context.WithTimeout(bg, 8*time.Second)
+					defer cancel()
+					remoteEps, matchedAddr, err := peer.AnnounceEndpoints(pctx, n.PeerIdentity(), rec, eps)
+					if err != nil {
+						if !errors.Is(err, peer.ErrEndpointUnsupported) && !errors.Is(err, peer.ErrPeerRevoked) {
+							mu.Lock()
+							transient = true
+							mu.Unlock()
+						}
+						return
+					}
+					if len(remoteEps) > 0 {
+						if n.applyRemoteAdvertisedEndpoints(pctx, rec.NodeID, matchedAddr, remoteEps) {
+							mu.Lock()
+							changed = true
+							mu.Unlock()
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			if transient {
+				clearDigest()
+			}
+			if changed {
+				n.notify()
+			}
 		}
 	})
 }
@@ -561,11 +648,16 @@ func (n *Node) ListPeers(ctx context.Context) (PeerOverview, error) {
 		list, _ := n.store.ListPeerLibraryPermissions(ctx, p.NodeID)
 		perms[p.NodeID] = list
 	}
-	var disc []peer.DiscoveredPeer
-	if n.discovery != nil && n.Config().RemoteAccessEnabled {
-		disc = n.discovery.List()
-	}
 	cfg := n.Config()
+	var lanDisc []peer.DiscoveredPeer
+	if n.discovery != nil && cfg.RemoteAccessEnabled {
+		lanDisc = n.discovery.List()
+	}
+	var overlayDisc []peer.DiscoveredPeer
+	if nm := n.networkManager(); nm != nil {
+		overlayDisc = nm.DiscoveredPeers()
+	}
+	disc := peer.MergeDiscoveredPeers(cfg.NodeID, cfg.MyGoNodeID, lanDisc, overlayDisc)
 	return PeerOverview{
 		RemoteAccessEnabled: cfg.RemoteAccessEnabled,
 		PeerListenAddr:      n.PeerListenAddr(),

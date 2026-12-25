@@ -27,15 +27,13 @@ func (e *Engine) BindAndroid(q *Queue, copy func() (string, string)) (transferho
 		}
 		return nil
 	}
-	if bundledEngine {
-		e.NativeBinary = func() (string, string, error) {
-			exe := host.Binary()
-			if exe == "" {
-				return "", "", ErrEngine
-			}
-			certs, err := androidRoots(q.host.StateDir, []string{"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"}, time.Now())
-			return exe, certs, err
+	e.NativeBinary = func() (string, string, error) {
+		exe := host.Binary()
+		if exe == "" {
+			return "", "", ErrEngine
 		}
+		certs, err := androidRoots(q.host.StateDir, []string{"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"}, time.Now())
+		return exe, certs, err
 	}
 	closer := host.Watch(func(timeout bool) {
 		if !timeout {

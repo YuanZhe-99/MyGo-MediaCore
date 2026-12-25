@@ -67,6 +67,7 @@ type Node struct {
 	peerID              peer.Identity
 	peerSrv             *peer.Server
 	network             *peer.NetworkManager
+	appForeground       *bool
 	peersync            *peersync.Engine
 	discovery           *peer.Discovery
 	streams             *streaming.Manager
@@ -90,6 +91,8 @@ type Node struct {
 	nameAnnounced       map[identity.NodeID]string
 	epSyncMu            sync.Mutex
 	epAnnouncedDig      string
+	epAnnounceRunning   bool
+	epAnnouncePending   bool
 	scanMu              sync.Mutex
 	scanLocks           map[identity.LibraryID]*sync.Mutex
 	peerRTTMu           sync.Mutex
@@ -415,6 +418,7 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 	}
 	if cfg.RemoteAccessEnabled {
 		if err := n.peerSrv.Start(cfg.PeerListenAddr); err == nil {
+			n.persistBoundPeerListenAddr(cfg.PeerListenAddr)
 			_ = n.discovery.Start(ctx)
 		}
 	}
@@ -473,7 +477,7 @@ func (n *Node) Close() error {
 		nm.Close()
 	}
 	if n.discovery != nil {
-		n.discovery.Stop()
+		n.discovery.Close()
 	}
 	if n.peerSrv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

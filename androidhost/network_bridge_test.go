@@ -6,16 +6,18 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/YuanZhe-99/MyGo-Network/androidbridge"
 	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 )
 
 type fakeAndroidHost struct {
-	mu          sync.Mutex
-	nodeID      string
-	snapshots   string
-	onConverged func(string)
-	closedWatch bool
-	fdErr       error
+	mu           sync.Mutex
+	nodeID       string
+	snapshots    string
+	onConverged  func(string)
+	closedWatch  bool
+	closeBridges int
+	fdErr        error
 }
 
 func (f *fakeAndroidHost) Info() (DeviceInfo, error) { return DeviceInfo{}, nil }
@@ -52,6 +54,11 @@ func (f *fakeAndroidHost) WatchNodeID(fn func(string)) io.Closer {
 }
 func (f *fakeAndroidHost) OpenBridgeFD(int) (int, error) {
 	return -1, f.fdErr
+}
+func (f *fakeAndroidHost) CloseBridge() {
+	f.mu.Lock()
+	f.closeBridges++
+	f.mu.Unlock()
 }
 func (f *fakeAndroidHost) LinkSnapshotsJSON() string {
 	f.mu.Lock()
@@ -94,14 +101,28 @@ func TestRegisterNetworkBridgeWiresSnapshotsAndConvergence(t *testing.T) {
 		t.Fatalf("converged = %v, want [e4a91c087b3d2f10]", converged)
 	}
 
-	// 3. Closing tears down watcher cleanly.
+	// 3. IdleSuspendHook invokes CloseBridge() on registered Host (unbinding Android BridgeService).
+	androidbridge.IdleSuspendHook()()
+	fh.mu.Lock()
+	closes := fh.closeBridges
+	fh.mu.Unlock()
+	if closes != 1 {
+		t.Fatalf("expected IdleSuspendHook to invoke CloseBridge once, got %d", closes)
+	}
+
+	// 4. Closing tears down watcher and clears idle suspender hook cleanly.
 	if err := closer.Close(); err != nil {
 		t.Fatalf("closer.Close: %v", err)
 	}
+	androidbridge.IdleSuspendHook()()
 	fh.mu.Lock()
 	closed := fh.closedWatch
+	closesAfter := fh.closeBridges
 	fh.mu.Unlock()
 	if !closed {
 		t.Fatal("expected WatchNodeID closer to be invoked")
+	}
+	if closesAfter != 1 {
+		t.Fatalf("expected IdleSuspendHook to be no-op after closer.Close, got %d", closesAfter)
 	}
 }

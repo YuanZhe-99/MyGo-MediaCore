@@ -10,7 +10,7 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）面向 **Windows、mac
 |---|---|---|
 | [user-guide.md](user-guide.md) | 宿主接入方与运维人员 | 宿主初始化流程、媒体库管理、增量扫描与模板整理、本机 API 与串流播放、托管 FFmpeg 与 AV1 优化、mTLS 配对与双向同步、下载视图挂载、Android 接入、快照与诊断导出 |
 | [architecture.md](architecture.md) | 开发者 | 宿主策略冻结（`domain`）、三库物理隔离与快照升级边界、扫描与根目录保护、分层 mTLS 对等网络、双向同步生命周期、串流与 AV1 流水线、移动端与 UI 桥接 |
-| [downloads.md](downloads.md) | 宿主接入方与开发者 | 窗口级 `DownloadPanel` 与 `DownloadDraft` 挂载、mTLS 远端委派协议与加密待发队列、托管/外部 aria2 与 HTTP 直链执行、`.owner` 暂存归属隔离、Android `full` 与 `store` 双渠道构建 |
+| [downloads.md](downloads.md) | 宿主接入方与开发者 | 窗口级 `DownloadPanel` 与 `DownloadDraft` 挂载、mTLS 远端委派协议与加密待发队列、托管/外部 aria2 与 HTTP 直链执行、`.owner` 暂存归属隔离、Android 统一原生库打包 |
 | [platform-notes.md](platform-notes.md) | 宿主接入方与开发者 | Windows、macOS、Linux 与 Android 各平台底层系统机制（零覆盖重命名、目录锁、凭据存储、登录自启、子进程与原生桥接）、验证范围及真实平台限制 |
 | [development.md](development.md) | 开发者 | 工具链前置条件、`GOWORK=off` 独立验证门禁、5 万行级 SQLite 竞态测试时限、`guard` 领域隔离检查、仓外 `go.work` 联调规范 |
 | [third-party.md](third-party.md) | 宿主接入方与分发方 | AGPL-3.0-only 模块许可边界、MIT / BSD-3-Clause / Apache-2.0 依赖项及可选独立 FFmpeg 与 aria2 运行时分发义务 |
@@ -22,12 +22,12 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）面向 **Windows、mac
 
 | 组件 | 版本 | 版本来源 |
 |---|---|---|
-| 模块当前发行标签 | v0.2.1 | Git 标签 / [version-history.md](version-history.md) |
+| 模块当前发行标签 | v0.2.2 | Git 标签 / [version-history.md](version-history.md) |
 | Go | 1.27.5 | `go.mod` |
 | MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.16 | `go.mod` |
 | MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.1.2 | `go.mod` |
 | MyGo-Network (`github.com/YuanZhe-99/MyGo-Network`) | v0.1.4 | `go.mod` |
 | SQLite 驱动 (`modernc.org/sqlite`) | v1.64.0 | `go.mod` |
-| EasyTier（桌面端可选 `no_tun` 核心） | v2.7.2 | `MyGo-Network/etcores`（`PinnedTag`） |
+| EasyTier（桌面 `no_tun` 核心 / Android `libeasytier_ffi.so`） | v2.7.2 | `MyGo-Network/etcores`（`PinnedTag`）/ `tools/build_android_easytier.sh` |
 | FFmpeg（桌面端可选私有托管安装） | 9.1 | `ffmpegbin/ffmpegbin.go` (`DesktopVersion`) |
-| aria2（桌面端可选安装 / Android `full` 构建） | 1.37.0-motrix.28 / 1.37.0 | `download/install.go` / `tools/build_android_aria2.sh` |
+| aria2（桌面端按需安装 / Android 内置 PIE） | 1.37.0-motrix.28 / 1.37.0 | `download/install.go` / `tools/build_android_aria2.sh` |

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -26,13 +27,19 @@ import (
 // on-demand EasyTier connectivity manager. Unset naming fields default to
 // domain.Current() so MediaCore remains 100% domain-neutral.
 type NetworkOptions struct {
-	AppID        string
-	AppName      string
-	ServiceName  string
-	BridgeClient *bridge.Client
-	CoresDir     string
-	Debounce     time.Duration
-	Now          func() time.Time
+	AppID             string
+	AppName           string
+	ServiceName       string
+	BackgroundPolicy  bridge.BackgroundPolicy
+	InitialForeground *bool
+	IdleGrace         time.Duration
+	BridgeClient      *bridge.Client
+	CoresDir          string
+	DiscoverPort      uint16
+	Debounce          time.Duration
+	Now               func() time.Time
+	OnIdleSuspend     func()
+	OnWake            func()
 }
 
 // EasyTierProfileInput creates or updates one standalone EasyTier network
@@ -67,19 +74,41 @@ func (n *Node) buildNetworkManager(opts NetworkOptions, readOnly bool) *peer.Net
 	}
 	cfg := n.Config()
 	pid := n.PeerIdentity()
+	initFG := opts.InitialForeground
+	if initFG == nil {
+		n.mu.RLock()
+		if n.appForeground != nil {
+			v := *n.appForeground
+			initFG = &v
+		}
+		n.mu.RUnlock()
+	}
 	nc := peer.NetworkConfig{
-		AppID:           appID,
-		AppName:         appName,
-		ServiceName:     svcName,
-		UseAppAssistant: cfg.EffectiveUseAppAssistant(),
-		LocalMyGoNodeID: cfg.MyGoNodeID,
-		CertSHA256:      pid.CertSHA256,
-		BridgeClient:    opts.BridgeClient,
-		CoresDir:        opts.CoresDir,
-		Debounce:        opts.Debounce,
-		Now:             opts.Now,
+		AppID:             appID,
+		AppName:           appName,
+		ServiceName:       svcName,
+		UseAppAssistant:   cfg.EffectiveUseAppAssistant(),
+		BackgroundPolicy:  opts.BackgroundPolicy,
+		InitialForeground: initFG,
+		IdleGrace:         opts.IdleGrace,
+		LocalNodeID:       cfg.NodeID,
+		LocalMyGoNodeID:   cfg.MyGoNodeID,
+		DisplayName:       cfg.DisplayName,
+		CertSHA256:        pid.CertSHA256,
+		DiscoverPort:      opts.DiscoverPort,
+		BridgeClient:      opts.BridgeClient,
+		CoresDir:          opts.CoresDir,
+		Debounce:          opts.Debounce,
+		Now:               opts.Now,
+		OnIdleSuspend:     opts.OnIdleSuspend,
+		OnWake:            opts.OnWake,
 	}
 	if !readOnly {
+		if n.discovery != nil {
+			n.discovery.SetService(svcName, appID)
+			nc.LANService = n.discovery.LANService()
+		}
+		nc.DisplayNameFunc = func() string { return n.Config().DisplayName }
 		nc.LocalPortFunc = func() uint16 {
 			if n.peerSrv == nil {
 				return 0
@@ -453,6 +482,49 @@ func (n *Node) DeleteEasyTierProfile(_ context.Context, profileID string) error 
 	return nil
 }
 
+// SetForeground updates whether the host application currently has a visible
+// foreground UI, driving battery-safe BackgroundSuspend / BackgroundPassiveInbound
+// transitions via MyGo-Network/bridge.Manager and Channel 3 landisc suspension.
+// Safe to call before or after StartNetwork.
+func (n *Node) SetForeground(fg bool) {
+	val := fg
+	n.mu.Lock()
+	n.appForeground = &val
+	nm := n.network
+	n.mu.Unlock()
+	if nm != nil {
+		nm.SetForeground(fg)
+		return
+	}
+	if runtime.GOOS == "android" && n.discovery != nil {
+		n.discovery.SetSuspended(!fg)
+	}
+}
+
+// RefreshDiscovery executes strictly on-demand, bounded Channel 3 LAN mDNS
+// queries (_mygo._tcp.local.) in parallel with Channel 1 (EasyTier MyGo
+// Assistant) and Channel 2 (built-in no_tun EasyTier) /api/v1/peer/discover
+// probes, returning the freshly merged DiscoveredPeer list.
+func (n *Node) RefreshDiscovery(ctx context.Context) ([]peer.DiscoveredPeer, error) {
+	cfg := n.Config()
+	if nm := n.networkManager(); nm != nil {
+		disc := nm.RefreshDiscovery(ctx)
+		if n.discovery != nil && cfg.RemoteAccessEnabled {
+			disc = peer.MergeDiscoveredPeers(cfg.NodeID, cfg.MyGoNodeID, n.discovery.List(), disc)
+		}
+		return disc, nil
+	}
+	var lanDisc []peer.DiscoveredPeer
+	if n.discovery != nil {
+		if queried, err := n.discovery.Query(ctx); err == nil {
+			lanDisc = queried
+		} else {
+			lanDisc = n.discovery.List()
+		}
+	}
+	return peer.MergeDiscoveredPeers(cfg.NodeID, cfg.MyGoNodeID, lanDisc), nil
+}
+
 // AcquireNetworkLease acquires a transfer-scoped EasyTier MyGo wake lease for
 // the duration of an active sync, download, or remote streaming transfer.
 // Returns an idempotent release function that must be called when the transfer ends.
@@ -464,10 +536,27 @@ func (n *Node) AcquireNetworkLease(reason string) func() {
 }
 
 func (n *Node) resolveNodeIDAddrs(ctx context.Context, targetID nodeid.NodeID) []string {
+	wantHex := identity.NormalizeMyGoNodeID(targetID.Hex())
+	var addrs []string
 	if nm := n.networkManager(); nm != nil {
-		return nm.ResolveTargetAddrs(ctx, targetID, 42891)
+		addrs = append(addrs, nm.ResolveTargetAddrs(ctx, targetID, 0)...)
+	} else if n.discovery != nil && wantHex != "" {
+		if queried, err := n.discovery.Query(ctx); err == nil {
+			for _, dp := range queried {
+				if identity.NormalizeMyGoNodeID(dp.MyGoNodeID) == wantHex && dp.PeerAddr != "" {
+					addrs = append(addrs, dp.PeerAddr)
+				}
+			}
+		}
 	}
-	return nil
+	if n.discovery != nil && wantHex != "" {
+		for _, dp := range n.discovery.List() {
+			if identity.NormalizeMyGoNodeID(dp.MyGoNodeID) == wantHex && dp.PeerAddr != "" {
+				addrs = append(addrs, dp.PeerAddr)
+			}
+		}
+	}
+	return storage.MergePeerAddresses(addrs)
 }
 
 func (n *Node) onBridgePeersUpdated(_ *bridge.Status, _ []bridge.PeerRecord) {
@@ -510,7 +599,7 @@ func peerFallbackPort(p storage.PairedPeer) uint16 {
 			}
 		}
 	}
-	return 42891
+	return 0
 }
 
 func splitHostPortSafe(addr string) (string, string, error) {

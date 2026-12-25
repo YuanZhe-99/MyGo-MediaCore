@@ -48,9 +48,9 @@ MyGo-MediaCore 提供统一的传输与委派下载服务（涵盖 `download`、
 
 ## Android 构建
 
-Android 端基于同一套 Go 与 Kotlin 源码支持两种分发构建渠道：
+Android 端统一采用单一全功能构建，将两枚 16 KB 页对齐的原生二进制统一打包进 `MEDIA_JNI_LIBS`（或兼容环境变量 `MEDIA_ARIA_JNI`，默认 `build/full/jniLibs`）：
 
-- **`full` 完整渠道（内置 Bionic PIE `aria2c`）**：设置 `ANDROID_NDK_HOME` 后运行 `bash tools/build_android_aria2.sh`。脚本依次校验 `zlib 1.3.1`、`OpenSSL 3.5.10` 与 `aria2 1.37.0` 源码归档 SHA-256 摘要，基于 Bionic 编译位置无关可执行文件（默认输出至 `build/full/jniLibs/arm64-v8a`），并自动检查动态依赖与 16 KB ELF 加载段对齐。外部构建可将 `MEDIA_ARIA_JNI` 指向 `jniLibs` 绝对路径并开启原生库解压；分发包含该独立程序的二进制包时须随附对应完整源码与许可声明。
-- **`store` 商店渠道（`-tags=store`，HTTP 直链与对端委派）**：向 Go 与 Gradle 同时传入 `GOFLAGS=-tags=store`，生成的 APK 与 AAB 不包含 `aria2c` 二进制文件，同时完整保留本机 HTTP/HTTPS 直链下载与向已配对桌面节点委派下载的能力。在仅支持直链的设备上，若尝试将待发队列中的磁力链接或 `.torrent` 任务转移为本机存储，事务会整体安全回滚并继续保留在待发队列中等待投递；HTTP 直链任务则可立即转为本机执行。
+- **内置 Bionic PIE `aria2c`（`tools/build_android_aria2.sh`）**：设置 `ANDROID_NDK_HOME` 后运行 `bash tools/build_android_aria2.sh`。脚本依次校验 `zlib 1.3.1`、`OpenSSL 3.5.10` 与 `aria2 1.37.0` 源码归档 SHA-256 摘要，基于 Bionic 编译位置无关可执行文件（默认输出至 `build/full/jniLibs/arm64-v8a/libaria2c.so`），并自动检查动态依赖与 16 KB ELF 加载段对齐。
+- **内置进程内 EasyTier FFI（`tools/build_android_easytier.sh`）**：向同一 `jniLibs` 目录运行 `bash tools/build_android_easytier.sh`，从固定版本 EasyTier `v2.7.2` 编译 16 KB 对齐的 `ET_DYN` 共享库（`libeasytier_ffi.so`）以支持免 `VpnService` 的 `no_tun` 独立组网。外部构建可将 `MEDIA_JNI_LIBS`（或 `MEDIA_ARIA_JNI`）指向 `jniLibs` 绝对路径并开启原生库解压；分发包含上述独立程序的二进制包时须随附对应完整源码、构建脚本与许可声明。
 
 在 Android 设备上，默认开启“仅限 Wi-Fi 下载”（`transferhost.Host.WiFi`）。前台服务通知（`transferhost.Host.Foreground`）仅在本机下载任务处于活跃传输时显示通用本地化文案；遇到系统数据同步前台服务时限时会自动暂停任务，等待用户恢复。设备本地下载库与离线播放缓存相互独立，清理离线缓存不会误删已下载文件；用户执行手动归档（`transferhost.Host.ChooseTree`、`transferhost.Host.Archive`）时，会将文件复制到经 Storage Access Framework 授权的目录树中并校验摘要一致性，同时保留私有目录内的原文件。

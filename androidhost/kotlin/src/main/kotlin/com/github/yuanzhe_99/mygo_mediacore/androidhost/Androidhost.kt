@@ -342,6 +342,10 @@ private class AndroidHost : Host {
         return bridgeClient.openBridgeFd(bounded).toLong()
     }
 
+    override fun closeBridge() {
+        bridgeClient.close()
+    }
+
     override fun linkSnapshotsJSON(): String {
         return MyGoNetworkSnapshot.snapshotJson(Native.context.applicationContext)
     }

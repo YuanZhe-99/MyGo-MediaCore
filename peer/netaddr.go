@@ -62,6 +62,7 @@ type MeshProbeResult struct {
 type overlayDialMatch struct {
 	opener     dialer.ProxyConnOpener
 	hubDNSAddr string
+	resolvedIP string
 	forceProxy bool
 }
 
@@ -667,7 +668,7 @@ func peerDialContext(base *net.Dialer) func(ctx context.Context, network, addr s
 		base = &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return base.DialContext(ctx, network, addr)
 		}
@@ -701,6 +702,9 @@ func peerDialContext(base *net.Dialer) func(ctx context.Context, network, addr s
 				cfg.HubDNSAddr = match.hubDNSAddr
 			}
 			cfg.ForceProxy = match.forceProxy
+			if match.resolvedIP != "" {
+				addr = net.JoinHostPort(match.resolvedIP, port)
+			}
 		}
 		return dialer.New(cfg).DialContext(ctx, network, addr)
 	}

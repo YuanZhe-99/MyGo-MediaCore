@@ -18,6 +18,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"github.com/YuanZhe-99/MyGo-Network/etcores"
 	"github.com/YuanZhe-99/MyGo-Network/netaddr"
+	"github.com/YuanZhe-99/MyGo-Network/peerdisc"
 )
 
 // StandaloneRunOptions configures one standalone no_tun easytier-core process.
@@ -57,9 +58,10 @@ type standaloneRunnerFactory func(
 ) standaloneProcess
 
 type standaloneRunner struct {
-	profileID string
-	prof      config.EasyTierProfile
-	localPort uint16
+	profileID  string
+	prof       config.EasyTierProfile
+	mygoNodeID string
+	localPort  uint16
 
 	mu      sync.Mutex
 	proc    standaloneProcess
@@ -68,8 +70,8 @@ type standaloneRunner struct {
 	stopped bool
 }
 
-func (r *standaloneRunner) needsRestart(prof config.EasyTierProfile, localPort uint16) bool {
-	if r.localPort != localPort {
+func (r *standaloneRunner) needsRestart(prof config.EasyTierProfile, mygoNodeID string, localPort uint16) bool {
+	if r.localPort != localPort || r.mygoNodeID != mygoNodeID {
 		return true
 	}
 	if r.prof.Name != prof.Name || r.prof.PublicNetID != prof.PublicNetID {
@@ -105,7 +107,7 @@ func (r *standaloneRunner) Stop() {
 	}
 }
 
-func (m *NetworkManager) launchStandaloneAsync(prof config.EasyTierProfile, localPort uint16) {
+func (m *NetworkManager) launchStandaloneAsync(prof config.EasyTierProfile, mygoID string, localPort uint16) {
 	m.mu.Lock()
 	if !m.started || m.closed {
 		m.mu.Unlock()
@@ -113,14 +115,16 @@ func (m *NetworkManager) launchStandaloneAsync(prof config.EasyTierProfile, loca
 	}
 	rctx, rcancel := context.WithCancel(m.runCtx)
 	runner := &standaloneRunner{
-		profileID: prof.ID,
-		prof:      prof,
-		localPort: localPort,
-		cancel:    rcancel,
-		snap:      standaloneSnapshot{State: "starting"},
+		profileID:  prof.ID,
+		prof:       prof,
+		mygoNodeID: mygoID,
+		localPort:  localPort,
+		cancel:     rcancel,
+		snap:       standaloneSnapshot{State: "starting"},
 	}
 	m.runners[prof.ID] = runner
 	factory := m.cfg.standaloneFactory
+	serviceName := m.cfg.ServiceName
 	m.wg.Add(1)
 	m.mu.Unlock()
 
@@ -153,6 +157,63 @@ func (m *NetworkManager) launchStandaloneAsync(prof config.EasyTierProfile, loca
 			return
 		}
 
+		hostname := peerdisc.FormatMeshHostname(serviceName, mygoID, localPort)
+		if hostname == "" {
+			hostname = "mygo-node"
+		}
+
+		if m.cfg.ffiLib != nil || androidEasyTierFFISupported {
+			lib := m.cfg.ffiLib
+			var err error
+			if lib == nil {
+				lib, err = openAndroidEasyTierFFI()
+				m.mu.Lock()
+				if err != nil {
+					m.coreStatus.Installed = false
+					m.coreStatus.LastError = storage.RedactLog(err.Error())
+				} else {
+					m.coreStatus.Installed = true
+					m.coreStatus.LastError = ""
+				}
+				m.mu.Unlock()
+			}
+			if err != nil {
+				runner.mu.Lock()
+				runner.snap = standaloneSnapshot{
+					State:     "error",
+					LastError: storage.RedactLog(err.Error()),
+				}
+				runner.mu.Unlock()
+				m.notifyChanged()
+				return
+			}
+			proc, err := startFFIEasyTierProcess(rctx, lib, m.ffiReg, prof, secret, hostname, localPort, m.cfg.ffiPollInterval, func() {
+				m.notifyStandaloneEndpoints()
+				m.notifyChanged()
+			})
+			if err != nil {
+				runner.mu.Lock()
+				runner.snap = standaloneSnapshot{
+					State:     "error",
+					LastError: storage.RedactLog(err.Error()),
+				}
+				runner.mu.Unlock()
+				m.notifyChanged()
+				return
+			}
+			runner.mu.Lock()
+			if runner.stopped || rctx.Err() != nil {
+				runner.mu.Unlock()
+				proc.Stop()
+				return
+			}
+			runner.proc = proc
+			runner.mu.Unlock()
+			m.notifyStandaloneEndpoints()
+			m.notifyChanged()
+			return
+		}
+
 		core, err := m.ensureEasyTierCoreInstalled(rctx)
 		if err != nil {
 			runner.mu.Lock()
@@ -163,14 +224,6 @@ func (m *NetworkManager) launchStandaloneAsync(prof config.EasyTierProfile, loca
 			runner.mu.Unlock()
 			m.notifyChanged()
 			return
-		}
-
-		m.mu.RLock()
-		mygoID := m.localMyGoNodeID
-		m.mu.RUnlock()
-		hostname := "mygo-node"
-		if mygoID != "" {
-			hostname = "mg-" + mygoID
 		}
 
 		proc, err := startRealEasyTierProcess(rctx, core, prof, secret, hostname, localPort, func() {

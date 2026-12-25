@@ -7,6 +7,7 @@ plugins {
 
 android {
     namespace = "com.github.yuanzhe_99.mygo_mediacore.androidhost"
+    packaging.jniLibs.keepDebugSymbols += "**/libeasytier_ffi.so"
 }
 
 dependencies {

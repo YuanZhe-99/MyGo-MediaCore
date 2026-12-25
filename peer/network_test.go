@@ -91,8 +91,10 @@ type mockBridgeHandler struct {
 	services      map[string]bridge.ServiceRegistration
 	leases        map[string]bridge.LeaseRequest
 	watchChs      map[int]chan bridge.WatchEvent
+	watchDrops    map[int]chan struct{}
 	watchSeq      int
 	socksTarget   string
+	socksTargets  map[string]string
 	inboundBridge chan func(net.Conn)
 }
 
@@ -103,8 +105,18 @@ func newMockBridgeHandler(st bridge.Status, peers []bridge.PeerRecord) *mockBrid
 		services:      map[string]bridge.ServiceRegistration{},
 		leases:        map[string]bridge.LeaseRequest{},
 		watchChs:      map[int]chan bridge.WatchEvent{},
+		watchDrops:    map[int]chan struct{}{},
 		inboundBridge: make(chan func(net.Conn), 4),
 	}
+}
+
+func (h *mockBridgeHandler) disconnectAll() {
+	h.mu.Lock()
+	for id, ch := range h.watchDrops {
+		close(ch)
+		delete(h.watchDrops, id)
+	}
+	h.mu.Unlock()
 }
 
 func (h *mockBridgeHandler) pushUpdate(st bridge.Status, peers []bridge.PeerRecord) {
@@ -148,20 +160,30 @@ func (h *mockBridgeHandler) Resolve(_ context.Context, _ bridge.Caller, q bridge
 
 func (h *mockBridgeHandler) Watch(ctx context.Context, _ bridge.Caller, send func(bridge.WatchEvent) error) error {
 	ch := make(chan bridge.WatchEvent, 8)
+	drop := make(chan struct{})
 	h.mu.Lock()
 	h.watchSeq++
 	id := h.watchSeq
 	h.watchChs[id] = ch
+	h.watchDrops[id] = drop
+	st := h.status
+	peers := append([]bridge.PeerRecord(nil), h.peers...)
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
 		delete(h.watchChs, id)
+		delete(h.watchDrops, id)
 		h.mu.Unlock()
 	}()
+	if err := send(bridge.WatchEvent{Kind: "snapshot", Status: &st, Peers: peers}); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-drop:
+			return bridge.ErrUnavailable
 		case ev := <-ch:
 			if err := send(ev); err != nil {
 				return err
@@ -216,12 +238,14 @@ func (h *mockBridgeHandler) HandleSOCKS5(ctx context.Context, _ bridge.Caller, c
 	if _, err := io.ReadFull(conn, req[:]); err != nil {
 		return err
 	}
+	var dstHost string
 	switch req[3] {
 	case 0x01:
 		var ip [4]byte
 		if _, err := io.ReadFull(conn, ip[:]); err != nil {
 			return err
 		}
+		dstHost = net.IP(ip[:]).String()
 	case 0x03:
 		var l [1]byte
 		if _, err := io.ReadFull(conn, l[:]); err != nil {
@@ -231,11 +255,13 @@ func (h *mockBridgeHandler) HandleSOCKS5(ctx context.Context, _ bridge.Caller, c
 		if _, err := io.ReadFull(conn, dom); err != nil {
 			return err
 		}
+		dstHost = string(dom)
 	case 0x04:
 		var ip [16]byte
 		if _, err := io.ReadFull(conn, ip[:]); err != nil {
 			return err
 		}
+		dstHost = net.IP(ip[:]).String()
 	}
 	var pbuf [2]byte
 	if _, err := io.ReadFull(conn, pbuf[:]); err != nil {
@@ -244,7 +270,10 @@ func (h *mockBridgeHandler) HandleSOCKS5(ctx context.Context, _ bridge.Caller, c
 	_ = binary.BigEndian.Uint16(pbuf[:])
 
 	h.mu.Lock()
-	target := h.socksTarget
+	target := h.socksTargets[dstHost]
+	if target == "" {
+		target = h.socksTarget
+	}
 	h.mu.Unlock()
 	up, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", target)
 	if err != nil {
@@ -595,7 +624,10 @@ func TestNetworkManagerAssistantUserspaceSOCKS5InboundAndArbitrator(t *testing.T
 
 	// 7. Assistant disconnect triggers debounce, then resumes standalone no_tun EasyTier!
 	bridgeDown.Store(true)
-	nm.handleAssistantDisconnected(bridge.ErrUnavailable)
+	handler.disconnectAll()
+	waitUntil(t, 2*time.Second, func() bool {
+		return !nm.Status().Assistant.Connected
+	})
 	if standaloneStarts.Load() != 0 {
 		t.Fatalf("standalone must wait for disconnect debounce before starting, starts=%d", standaloneStarts.Load())
 	}
@@ -604,6 +636,83 @@ func TestNetworkManagerAssistantUserspaceSOCKS5InboundAndArbitrator(t *testing.T
 	clockMu.Unlock()
 	waitUntil(t, 2*time.Second, func() bool {
 		return standaloneStarts.Load() == 1 && !nm.Status().EasyTierProfiles[0].DelegatedToAssistant && nm.Status().EasyTierProfiles[0].State == "running"
+	})
+}
+
+func TestNetworkManagerBackgroundSuspendIdleUnbindAndWake(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hubID, _ := nodeid.Parse("1111222233334444")
+	handler := newMockBridgeHandler(bridge.Status{
+		Protocol:  bridge.Protocol,
+		NodeID:    hubID,
+		Dataplane: bridge.DataplaneAndroidUserspace,
+		Networks: []bridge.NetworkStatus{{
+			ID:        "et-1",
+			Kind:      "easytier",
+			Name:      "office",
+			Connected: true,
+			SelfIPv4:  "10.126.0.10",
+		}},
+	}, nil)
+	bsrv := bridge.NewServer(handler, localipc.Permissions{})
+	bcli := bridge.NewClient(func(dctx context.Context) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go bsrv.ServeConn(ctx, c2, bridge.Caller{TrustedAndroid: true})
+		return c1, nil
+	})
+
+	var suspendCalls, wakeCalls, standaloneStarts, standaloneStops atomic.Int32
+	nm := NewNetworkManager(NetworkConfig{
+		AppID:            "org.example.host",
+		AppName:          "Media Host",
+		ServiceName:      "media-peer",
+		UseAppAssistant:  true,
+		BackgroundPolicy: bridge.BackgroundSuspend,
+		IdleGrace:        50 * time.Millisecond,
+		LocalMyGoNodeID:  "1111222233334444",
+		LocalPortFunc:    func() uint16 { return 54321 },
+		BridgeClient:     bcli,
+		OnIdleSuspend:    func() { suspendCalls.Add(1) },
+		OnWake:           func() { wakeCalls.Add(1) },
+		standaloneFactory: func(_ context.Context, _ config.EasyTierProfile, _ string, _ uint16, _ func()) standaloneProcess {
+			standaloneStarts.Add(1)
+			fp := &fakeStandaloneProc{snap: standaloneSnapshot{State: "running", VirtualIPv4: "10.144.0.9", Socks5Addr: "127.0.0.1:19998"}}
+			return &countingStandaloneProc{fakeStandaloneProc: fp, onStop: func() { standaloneStops.Add(1) }}
+		},
+	})
+	nm.SetProfiles([]config.EasyTierProfile{{ID: "prof-own", Name: "my-own-mesh", Enabled: true}})
+	nm.Start(ctx)
+	t.Cleanup(nm.Close)
+
+	waitUntil(t, 3*time.Second, func() bool {
+		st := nm.Status()
+		return st.Assistant.Connected && st.Assistant.ServiceRegistered && standaloneStarts.Load() == 1
+	})
+
+	// 1. Holding an active transfer lease prevents idle suspend while backgrounded.
+	rel := nm.AcquireTransferLease("remote-stream")
+	waitUntil(t, 2*time.Second, func() bool { return nm.Status().Assistant.ActiveLease })
+	nm.SetForeground(false)
+	time.Sleep(120 * time.Millisecond)
+	if nm.Status().Suspended || suspendCalls.Load() != 0 {
+		t.Fatalf("must NOT idle-suspend while active transfer lease is held (suspended=%v calls=%d)", nm.Status().Suspended, suspendCalls.Load())
+	}
+
+	// 2. Releasing transfer lease while backgrounded triggers idle suspend after IdleGrace:
+	// closes OpWatch, stops standalone EasyTier (0% idle CPU), and fires OnIdleSuspend (CloseBridge).
+	rel()
+	waitUntil(t, 2*time.Second, func() bool {
+		st := nm.Status()
+		return st.Suspended && !st.Assistant.Connected && suspendCalls.Load() >= 1 && standaloneStops.Load() >= 1 && nm.disc.IsSuspended()
+	})
+
+	// 3. Returning to foreground wakes cleanly: OnWake fires, assistant reconnects, standalone resumes!
+	nm.SetForeground(true)
+	waitUntil(t, 3*time.Second, func() bool {
+		st := nm.Status()
+		return !st.Suspended && st.Assistant.Connected && wakeCalls.Load() >= 1 && standaloneStarts.Load() >= 2 && !nm.disc.IsSuspended()
 	})
 }
 

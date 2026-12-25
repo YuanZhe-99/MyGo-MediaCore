@@ -17,7 +17,21 @@ import (
 
 // DefaultPeerListenAddr is the default TCP bind address for the mTLS 1.3 peer
 // listener when remote access is enabled without an explicit override.
-const DefaultPeerListenAddr = "0.0.0.0:42891"
+// Port 0 delegates allocation to the OS kernel (endpoints.ListenDynamicTCP),
+// and the allocated port is persisted back to node.json for stable restarts.
+const DefaultPeerListenAddr = "0.0.0.0:0"
+
+// IsLegacyDefaultPeerListenAddr reports whether addr is empty or matches one of
+// the retired legacy fixed-port defaults (:42891) that must migrate to dynamic
+// port allocation (DefaultPeerListenAddr).
+func IsLegacyDefaultPeerListenAddr(addr string) bool {
+	switch strings.TrimSpace(addr) {
+	case "", "0.0.0.0:42891", ":42891", "[::]:42891":
+		return true
+	default:
+		return false
+	}
+}
 
 // DefaultEasyTierPeer is the default public bootstrap relay used when a
 // standalone EasyTier network profile specifies no custom peer servers.
@@ -240,7 +254,7 @@ func LoadOrCreate(dir string) (NodeConfig, error) {
 		if cfg.ListenAddr == "" {
 			cfg.ListenAddr = "127.0.0.1:0"
 		}
-		if cfg.PeerListenAddr == "" {
+		if IsLegacyDefaultPeerListenAddr(cfg.PeerListenAddr) {
 			cfg.PeerListenAddr = DefaultPeerListenAddr
 		}
 		if cfg.AV1MinFreeGB <= 0 {

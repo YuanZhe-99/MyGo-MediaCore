@@ -15,34 +15,49 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
+	"github.com/YuanZhe-99/MyGo-Network/androidbridge"
 	"github.com/YuanZhe-99/MyGo-Network/arbitrator"
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
 	"github.com/YuanZhe-99/MyGo-Network/dialer"
 	"github.com/YuanZhe-99/MyGo-Network/etcores"
+	"github.com/YuanZhe-99/MyGo-Network/landisc"
 	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
+	"github.com/YuanZhe-99/MyGo-Network/peerdisc"
 )
 
 // EasyTierSecretStore loads write-only EasyTier network secrets on demand when
-// starting a standalone no_tun easytier-core process. Secrets are never logged
-// or emitted in status structs.
+// starting a standalone no_tun easytier-core process or Android FFI instance.
+// Secrets are never logged or emitted in status structs.
 type EasyTierSecretStore interface {
 	LoadEasyTierSecret(profileID string) (string, error)
 }
 
 // NetworkConfig configures a domain-neutral peer.NetworkManager coordinating
-// EasyTier MyGo App Network Assistant, standalone on-demand no_tun EasyTier
-// profiles, and direct/LAN endpoint dialing.
+// EasyTier MyGo App Network Assistant (via MyGo-Network/bridge.Manager),
+// standalone on-demand no_tun EasyTier profiles (desktop binary or Android FFI),
+// unified Channel 1/2 NodeID discovery (via MyGo-Network/peerdisc.Engine), and
+// direct/LAN endpoint dialing.
 type NetworkConfig struct {
 	AppID              string
 	AppName            string
 	ServiceName        string
 	UseAppAssistant    bool
+	BackgroundPolicy   bridge.BackgroundPolicy
+	InitialForeground  *bool
+	IdleGrace          time.Duration
+	LocalNodeID        identity.NodeID
 	LocalMyGoNodeID    string
+	DisplayName        string
+	DisplayNameFunc    func() string
 	CertSHA256         string
+	DiscoverPort       uint16
 	LocalPortFunc      func() uint16
 	InjectInboundConn  func(net.Conn) error
 	BridgeClient       *bridge.Client
+	EnableLAN          bool
+	LANService         *landisc.Service
+	LANConfig          *landisc.Config
 	CoresDir           string
 	SecretStore        EasyTierSecretStore
 	Debounce           time.Duration
@@ -50,8 +65,12 @@ type NetworkConfig struct {
 	OnStatusChanged    func()
 	OnBridgePeers      func(status *bridge.Status, peers []bridge.PeerRecord)
 	OnStandaloneUpdate func(endpoints []AdvertisedEndpoint)
+	OnIdleSuspend      func()
+	OnWake             func()
 
 	standaloneFactory standaloneRunnerFactory
+	ffiLib            easyTierFFILib
+	ffiPollInterval   time.Duration
 }
 
 // AssistantNetworkInfo describes one EasyTier or Tailscale overlay network
@@ -91,11 +110,13 @@ type AssistantStatus struct {
 	LastError            string                 `json:"lastError,omitempty"`
 }
 
-// EasyTierCoreStatus reports desktop on-demand EasyTier core binary availability
-// and live download progress.
+// EasyTierCoreStatus reports built-in EasyTier runtime availability (on-demand
+// desktop easytier-core binary or bundled Android libeasytier_ffi.so library)
+// and desktop download progress.
 type EasyTierCoreStatus struct {
 	Supported       bool   `json:"supported"`
 	Installed       bool   `json:"installed"`
+	Bundled         bool   `json:"bundled,omitempty"`
 	Version         string `json:"version"`
 	Downloading     bool   `json:"downloading,omitempty"`
 	DownloadedBytes int64  `json:"downloadedBytes,omitempty"`
@@ -125,11 +146,14 @@ type EasyTierProfileStatus struct {
 
 // NetworkStatus summarizes all three connectivity layers for UI and API consumers.
 type NetworkStatus struct {
-	MyGoNodeID          string                  `json:"mygoNodeId,omitempty"`
-	MyGoNodeIDFormatted string                  `json:"mygoNodeIdFormatted,omitempty"`
-	Assistant           AssistantStatus         `json:"assistant"`
-	EasyTierCore        EasyTierCoreStatus      `json:"easytierCore"`
-	EasyTierProfiles    []EasyTierProfileStatus `json:"easytierProfiles,omitempty"`
+	MyGoNodeID          string                      `json:"mygoNodeId,omitempty"`
+	MyGoNodeIDFormatted string                      `json:"mygoNodeIdFormatted,omitempty"`
+	Suspended           bool                        `json:"suspended,omitempty"`
+	BackgroundPolicy    string                      `json:"backgroundPolicy,omitempty"`
+	Assistant           AssistantStatus             `json:"assistant"`
+	EasyTierCore        EasyTierCoreStatus          `json:"easytierCore"`
+	EasyTierProfiles    []EasyTierProfileStatus     `json:"easytierProfiles,omitempty"`
+	DiscoveredByNetwork map[string][]DiscoveredPeer `json:"discoveredByNetwork,omitempty"`
 }
 
 // DataplaneNeedsProxy reports whether outbound overlay traffic through EasyTier
@@ -152,62 +176,56 @@ func DataplaneNeedsInboundForward(st *bridge.Status) bool {
 	if st == nil {
 		return false
 	}
-	if st.Dataplane == bridge.DataplaneAndroidUserspace ||
-		(st.Dataplane == bridge.DataplaneAndroidVPN && !st.CallerRouted) {
-		return true
-	}
-	if st.Dataplane == bridge.DataplaneUserspaceSOCKS5 {
-		for _, c := range st.Capabilities {
-			lc := strings.ToLower(strings.TrimSpace(c))
-			if lc == "listen.accept" || lc == "inbound_forward" {
-				return true
-			}
-		}
-	}
-	return false
+	return bridge.DataplaneNeedsInboundForward(*st)
 }
 
-// NetworkManager coordinates EasyTier MyGo App Network Assistant, standalone
-// on-demand no_tun EasyTier profiles with duplicate-mesh arbitration, and
-// overlay-aware SOCKS5/DNS peer dialing.
+// NetworkManager coordinates EasyTier MyGo App Network Assistant (via
+// MyGo-Network/bridge.Manager), standalone on-demand no_tun EasyTier profiles
+// with duplicate-mesh arbitration, unified Channel 1/2 NodeID discovery (via
+// MyGo-Network/peerdisc.Engine), and overlay-aware SOCKS5/DNS peer dialing.
+//
+// Lock ordering invariant: never hold m.mu while calling any method on m.mgr.
 type NetworkManager struct {
-	cfg     NetworkConfig
-	client  *bridge.Client
-	arb     *arbitrator.Arbitrator
-	debDur  time.Duration
-	certPre string
+	cfg        NetworkConfig
+	client     *bridge.Client
+	arb        *arbitrator.Arbitrator
+	disc       *peerdisc.Engine
+	debDur     time.Duration
+	idleGrace  time.Duration
+	certSHA256 string
+	certPre    string
 
-	mu              sync.RWMutex
-	started         bool
-	closed          bool
-	runCtx          context.Context
-	runCancel       context.CancelFunc
-	watchCancel     context.CancelFunc
-	useAppAssistant bool
-	localMyGoNodeID string
-	profiles        []config.EasyTierProfile
-
+	mu                   sync.RWMutex
+	started              bool
+	closed               bool
+	runCtx               context.Context
+	runCancel            context.CancelFunc
+	mgr                  *bridge.Manager
+	useAppAssistant      bool
+	foreground           bool
+	bgPolicy             bridge.BackgroundPolicy
+	suspended            bool
+	standaloneSuspended  bool
+	standaloneIdleTimer  *time.Timer
+	activeTransfers      int
+	localMyGoNodeID      string
+	displayName          string
+	profiles             []config.EasyTierProfile
 	bridgeConnected      bool
 	initialAssistantDone bool
 	bridgeStatus         *bridge.Status
 	bridgePeers          []bridge.PeerRecord
 	bridgeErr            string
-
-	svcSession    *bridge.Session
-	svcPort       uint16
-	svcNodeID     string
-	inboundCancel context.CancelFunc
-	inboundPort   uint16
-
-	leaseRefs    int
-	leaseReason  string
-	leaseSession *bridge.Session
+	bridgeServiceReg     bool
+	bridgeActiveLease    bool
+	lastBridgeDigest     string
+	lastServiceKey       string
 
 	coreStatus    EasyTierCoreStatus
 	coreInstallMu sync.Mutex
+	ffiReg        *ffiInstanceRegistry
 	evals         map[string]arbitrator.Evaluation
 	runners       map[string]*standaloneRunner
-	debounceTimer *time.Timer
 
 	wg sync.WaitGroup
 }
@@ -233,9 +251,37 @@ func NewNetworkManager(cfg NetworkConfig) *NetworkManager {
 	if deb <= 0 {
 		deb = arbitrator.DefaultDisconnectDebounce
 	}
-	certPre := strings.ToLower(strings.TrimSpace(cfg.CertSHA256))
+	bgPolicy := cfg.BackgroundPolicy
+	if bgPolicy == "" {
+		if runtime.GOOS == "android" {
+			bgPolicy = bridge.BackgroundSuspend
+		} else {
+			bgPolicy = bridge.BackgroundPassiveInbound
+		}
+	}
+	initFG := true
+	if cfg.InitialForeground != nil {
+		initFG = *cfg.InitialForeground
+	}
+	idleGrace := cfg.IdleGrace
+	if idleGrace == 0 {
+		idleGrace = bridge.DefaultIdleGrace
+	} else if idleGrace < 0 {
+		idleGrace = 0
+	}
+	if cfg.OnIdleSuspend == nil {
+		cfg.OnIdleSuspend = androidbridge.IdleSuspendHook()
+	}
+
+	certFull := strings.ToLower(strings.TrimSpace(cfg.CertSHA256))
+	certPre := certFull
 	if len(certPre) > 16 {
 		certPre = certPre[:16]
+	}
+
+	ffiReg := defaultFFIRegistry
+	if cfg.ffiLib != nil {
+		ffiReg = newFFIInstanceRegistry()
 	}
 
 	m := &NetworkManager{
@@ -243,19 +289,50 @@ func NewNetworkManager(cfg NetworkConfig) *NetworkManager {
 		client:          client,
 		arb:             arbitrator.New(arbitrator.Options{Debounce: deb, Now: cfg.Now}),
 		debDur:          deb,
+		idleGrace:       idleGrace,
+		certSHA256:      certFull,
 		certPre:         certPre,
 		useAppAssistant: cfg.UseAppAssistant,
+		foreground:      initFG,
+		bgPolicy:        bgPolicy,
 		localMyGoNodeID: identity.NormalizeMyGoNodeID(cfg.LocalMyGoNodeID),
+		displayName:     strings.TrimSpace(cfg.DisplayName),
+		ffiReg:          ffiReg,
 		evals:           map[string]arbitrator.Evaluation{},
 		runners:         map[string]*standaloneRunner{},
 	}
+
+	var defaultPorts []uint16
+	if cfg.DiscoverPort > 0 {
+		defaultPorts = []uint16{cfg.DiscoverPort}
+	}
+	m.disc = peerdisc.New(peerdisc.Config{
+		Service: cfg.ServiceName,
+		AppID:   cfg.AppID,
+		SelfNodeID: func() nodeid.NodeID {
+			m.mu.RLock()
+			raw := m.localMyGoNodeID
+			m.mu.RUnlock()
+			id, _ := nodeid.Parse(raw)
+			return id
+		},
+		BridgeClient:   client,
+		EnableLAN:      cfg.EnableLAN,
+		LANService:     cfg.LANService,
+		LANConfig:      cfg.LANConfig,
+		DefaultPorts:   defaultPorts,
+		ProbeEndpoint:  m.probeDiscoverForPeerDisc,
+		StandaloneDial: m.standaloneDialerForPeerDisc,
+		Now:            cfg.Now,
+	})
+
 	m.refreshCoreStatusLocked()
 	return m
 }
 
-// Start activates background EasyTier MyGo assistant watching, overlay routing,
-// and standalone no_tun EasyTier reconciliation. Safe to call once; repeated
-// calls are no-ops.
+// Start activates zero-polling EasyTier MyGo assistant lifecycle management
+// (via bridge.Manager), overlay routing, and standalone no_tun EasyTier
+// reconciliation. Safe to call once; repeated calls are no-ops.
 func (m *NetworkManager) Start(parent context.Context) {
 	if parent == nil {
 		parent = context.Background()
@@ -268,22 +345,69 @@ func (m *NetworkManager) Start(parent context.Context) {
 	m.started = true
 	m.runCtx, m.runCancel = context.WithCancel(parent)
 	useAssistant := m.useAppAssistant
+	fg := m.foreground
+	bgPolicy := m.bgPolicy
+	svcReg, svcKey := m.buildServiceRegistrationLocked()
+	m.lastServiceKey = svcKey
+	if !useAssistant {
+		m.initialAssistantDone = true
+	}
+
+	var onInbound func(net.Conn)
+	if m.cfg.InjectInboundConn != nil {
+		inject := m.cfg.InjectInboundConn
+		onInbound = func(c net.Conn) {
+			if err := inject(c); err != nil {
+				_ = c.Close()
+			}
+		}
+	}
+	mgrCfg := bridge.ManagerConfig{
+		Client:            m.client,
+		AppID:             m.cfg.AppID,
+		AppName:           m.cfg.AppName,
+		Service:           svcReg,
+		InitialForeground: fg,
+		BackgroundPolicy:  bgPolicy,
+		Disabled:          !useAssistant,
+		IdleGrace:         m.cfg.IdleGrace,
+		ReconnectInitial:  200 * time.Millisecond,
+		ReconnectMax:      10 * time.Second,
+		ArbitrateDebounce: m.debDur,
+		ListenFilter:      bridge.DataplaneNeedsInboundForward,
+		OnInbound:         onInbound,
+		Arbitrate:         m.arbitrateFromManager,
+		OnUpdate:          m.onManagerUpdate,
+		OnIdleSuspend:     m.onManagerIdleSuspend,
+		OnWake:            m.onManagerWake,
+	}
+	rctx := m.runCtx
+	if !useAssistant && !fg && bgPolicy == bridge.BackgroundSuspend && m.activeTransfers == 0 {
+		m.armStandaloneIdleTimerLocked()
+	}
 	m.mu.Unlock()
 
 	registerOverlayMatcher(m)
-	if useAssistant {
-		m.startAssistantWatch()
+	// Construct bridge.Manager outside m.mu because NewManager invokes OnUpdate synchronously.
+	mgr := bridge.NewManager(mgrCfg)
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = mgr.Close()
 		return
 	}
-	m.mu.Lock()
-	m.initialAssistantDone = true
+	m.mgr = mgr
 	m.mu.Unlock()
-	m.Reconcile()
+
+	mgr.Start(rctx)
+	if !useAssistant {
+		m.Reconcile()
+	}
 }
 
-// Close shuts down assistant watchers, releases active leases and service
-// registrations, stops inbound forwarders, terminates standalone easytier-core
-// child processes, and unregisters overlay dialing.
+// Close shuts down bridge.Manager (releasing OpWatch, service registrations,
+// leases, and inbound listeners), terminates standalone easytier-core / FFI
+// instances, and unregisters overlay dialing.
 func (m *NetworkManager) Close() {
 	unregisterOverlayMatcher(m)
 
@@ -294,21 +418,17 @@ func (m *NetworkManager) Close() {
 	}
 	m.closed = true
 	runCancel := m.runCancel
-	watchCancel := m.watchCancel
-	inboundCancel := m.inboundCancel
-	svc := m.svcSession
-	lease := m.leaseSession
-	m.svcSession = nil
-	m.leaseSession = nil
-	m.inboundCancel = nil
-	m.watchCancel = nil
+	mgr := m.mgr
+	m.mgr = nil
+	if m.standaloneIdleTimer != nil {
+		m.standaloneIdleTimer.Stop()
+		m.standaloneIdleTimer = nil
+	}
 	m.bridgeConnected = false
 	m.bridgeStatus = nil
 	m.bridgePeers = nil
-	if m.debounceTimer != nil {
-		m.debounceTimer.Stop()
-		m.debounceTimer = nil
-	}
+	m.bridgeServiceReg = false
+	m.bridgeActiveLease = false
 	runners := make([]*standaloneRunner, 0, len(m.runners))
 	for id, r := range m.runners {
 		runners = append(runners, r)
@@ -316,25 +436,90 @@ func (m *NetworkManager) Close() {
 	}
 	m.mu.Unlock()
 
-	if watchCancel != nil {
-		watchCancel()
+	if mgr != nil {
+		_ = mgr.Close()
 	}
-	if inboundCancel != nil {
-		inboundCancel()
+	if m.disc != nil {
+		_ = m.disc.Close()
 	}
 	if runCancel != nil {
 		runCancel()
-	}
-	if svc != nil {
-		_ = svc.Close()
-	}
-	if lease != nil {
-		_ = lease.Close()
 	}
 	for _, r := range runners {
 		r.Stop()
 	}
 	m.wg.Wait()
+}
+
+// SetForeground updates whether the host application currently has a visible
+// foreground UI. On Android (BackgroundSuspend), leaving foreground with zero
+// active transfer leases transitions after IdleGrace (default 15s) to full
+// idle suspend: closing OpWatch, unregistering service, stopping standalone
+// EasyTier, pausing active peerdisc probes, and calling OnIdleSuspend
+// (Host.CloseBridge -> MyGoBridgeClient.close -> unbindService).
+func (m *NetworkManager) SetForeground(fg bool) {
+	m.mu.Lock()
+	if m.foreground == fg {
+		m.mu.Unlock()
+		return
+	}
+	m.foreground = fg
+	started := m.started && !m.closed
+	useAssistant := m.useAppAssistant
+	bgPolicy := m.bgPolicy
+	mgr := m.mgr
+	needWakeStandalone := false
+	if started && !useAssistant && bgPolicy == bridge.BackgroundSuspend {
+		if fg {
+			if m.standaloneIdleTimer != nil {
+				m.standaloneIdleTimer.Stop()
+				m.standaloneIdleTimer = nil
+			}
+			if m.standaloneSuspended {
+				m.standaloneSuspended = false
+				needWakeStandalone = true
+			}
+		} else if m.activeTransfers == 0 {
+			m.armStandaloneIdleTimerLocked()
+		}
+	}
+	m.mu.Unlock()
+
+	if !started {
+		return
+	}
+	if mgr != nil {
+		mgr.SetForeground(fg)
+	}
+	if needWakeStandalone {
+		m.disc.SetSuspended(false)
+		m.Reconcile()
+		if m.cfg.OnWake != nil {
+			m.cfg.OnWake()
+		}
+		m.notifyChanged()
+	}
+}
+
+// SetBackgroundPolicy switches between bridge.BackgroundSuspend and
+// bridge.BackgroundPassiveInbound at runtime.
+func (m *NetworkManager) SetBackgroundPolicy(policy bridge.BackgroundPolicy) {
+	if policy != bridge.BackgroundPassiveInbound {
+		policy = bridge.BackgroundSuspend
+	}
+	m.mu.Lock()
+	if m.bgPolicy == policy {
+		m.mu.Unlock()
+		return
+	}
+	m.bgPolicy = policy
+	started := m.started && !m.closed
+	mgr := m.mgr
+	m.mu.Unlock()
+
+	if started && mgr != nil {
+		mgr.SetBackgroundPolicy(policy)
+	}
 }
 
 // SetUseAppAssistant enables or disables EasyTier MyGo App Network Assistant
@@ -347,27 +532,39 @@ func (m *NetworkManager) SetUseAppAssistant(enabled bool) {
 	}
 	m.useAppAssistant = enabled
 	started := m.started && !m.closed
+	mgr := m.mgr
+	if !enabled {
+		m.initialAssistantDone = true
+		m.suspended = false
+		if started && !m.foreground && m.bgPolicy == bridge.BackgroundSuspend && m.activeTransfers == 0 {
+			m.armStandaloneIdleTimerLocked()
+		}
+	} else {
+		if m.standaloneIdleTimer != nil {
+			m.standaloneIdleTimer.Stop()
+			m.standaloneIdleTimer = nil
+		}
+		m.standaloneSuspended = false
+	}
 	m.mu.Unlock()
 
 	if !started {
 		return
 	}
-	if enabled {
-		m.startAssistantWatch()
-		m.notifyChanged()
-		return
+	if mgr != nil {
+		mgr.SetEnabled(enabled)
 	}
-	m.stopAssistantWatch()
-	m.mu.Lock()
-	m.initialAssistantDone = true
-	m.mu.Unlock()
-	m.Reconcile()
+	if !enabled {
+		m.disc.SetSuspended(m.isIdleSuspended())
+		InvalidateLocalEndpointCache()
+		m.Reconcile()
+	}
 	m.notifyChanged()
 }
 
 // SetLocalMyGoNodeID updates this node's unified 16-hex MyGo NodeID at runtime
-// (for example when Android identity consensus converges) and refreshes any
-// active EasyTier MyGo service registration.
+// (for example when Android identity consensus converges), refreshing any active
+// EasyTier MyGo service registration and Channel 2 standalone mesh hostname.
 func (m *NetworkManager) SetLocalMyGoNodeID(raw string) {
 	norm := identity.NormalizeMyGoNodeID(raw)
 	m.mu.Lock()
@@ -382,12 +579,33 @@ func (m *NetworkManager) SetLocalMyGoNodeID(raw string) {
 	if !started {
 		return
 	}
-	m.reconcileAssistantSessionsAsync()
+	m.syncManagerService()
+	m.Reconcile()
+	m.notifyChanged()
+}
+
+// SetDisplayName updates the node display name advertised in EasyTier MyGo
+// service registration metadata and refreshes any active service session.
+func (m *NetworkManager) SetDisplayName(name string) {
+	clean := strings.TrimSpace(name)
+	m.mu.Lock()
+	if m.displayName == clean {
+		m.mu.Unlock()
+		return
+	}
+	m.displayName = clean
+	started := m.started && !m.closed
+	m.mu.Unlock()
+
+	if !started {
+		return
+	}
+	m.syncManagerService()
 	m.notifyChanged()
 }
 
 // SetProfiles replaces the configured standalone EasyTier profiles and
-// immediately reconciles arbitration and child processes.
+// immediately reconciles arbitration and standalone instances.
 func (m *NetworkManager) SetProfiles(profiles []config.EasyTierProfile) {
 	cp := append([]config.EasyTierProfile(nil), profiles...)
 	m.mu.Lock()
@@ -403,8 +621,9 @@ func (m *NetworkManager) SetProfiles(profiles []config.EasyTierProfile) {
 }
 
 // NotifyLocalListenerChanged refreshes EasyTier MyGo service registration,
-// userspace inbound forwarding, and standalone --tcp-whitelist forwarding
-// whenever the local peer mTLS listener starts, stops, or changes port.
+// userspace inbound forwarding, and standalone Channel 2 mesh hostname +
+// --tcp-whitelist forwarding whenever the local peer mTLS listener starts,
+// stops, or changes dynamic port.
 func (m *NetworkManager) NotifyLocalListenerChanged() {
 	m.mu.RLock()
 	started := m.started && !m.closed
@@ -412,12 +631,12 @@ func (m *NetworkManager) NotifyLocalListenerChanged() {
 	if !started {
 		return
 	}
-	m.reconcileAssistantSessionsAsync()
+	m.syncManagerService()
 	m.Reconcile()
 }
 
 // BridgeStatus returns a defensive copy of the latest live EasyTier MyGo
-// bridge.Status snapshot, or nil when disconnected or disabled.
+// bridge.Status snapshot, or nil when disconnected, suspended, or disabled.
 func (m *NetworkManager) BridgeStatus() *bridge.Status {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -430,60 +649,72 @@ func (m *NetworkManager) BridgeStatus() *bridge.Status {
 	return &cp
 }
 
-// AcquireTransferLease acquires a reference-counted EasyTier MyGo standby
-// keep-awake lease for the duration of an active sync, download, or streaming
-// transfer. Calling the returned release function decrements the reference count
-// and closes the bridge lease immediately once no transfers remain active.
+// AcquireTransferLease acquires a reference-counted activity wake lease via
+// bridge.Manager.AcquireActivity for the duration of an active sync, download,
+// or remote streaming transfer. Calling the returned release function decrements
+// the reference count and releases the hub wake lease immediately once active
+// references drop to zero so Android can enter zero-power idle suspend.
 func (m *NetworkManager) AcquireTransferLease(reason string) func() {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "active-transfer"
 	}
 	m.mu.Lock()
-	m.leaseRefs++
-	if m.leaseReason == "" {
-		m.leaseReason = reason
+	m.activeTransfers++
+	if m.standaloneIdleTimer != nil {
+		m.standaloneIdleTimer.Stop()
+		m.standaloneIdleTimer = nil
 	}
-	shouldAcquire := m.started && !m.closed && m.useAppAssistant && m.bridgeConnected && m.leaseSession == nil
+	needWakeStandalone := false
+	if m.standaloneSuspended {
+		m.standaloneSuspended = false
+		needWakeStandalone = true
+	}
+	mgr := m.mgr
 	m.mu.Unlock()
 
-	if shouldAcquire {
-		m.reconcileLeaseAsync()
+	var mgrRelease func()
+	if mgr != nil {
+		mgrRelease = mgr.AcquireActivity(reason)
+	}
+	if needWakeStandalone {
+		m.disc.SetSuspended(false)
+		m.Reconcile()
+		if m.cfg.OnWake != nil {
+			m.cfg.OnWake()
+		}
+		m.notifyChanged()
 	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			var toClose *bridge.Session
-			m.mu.Lock()
-			if m.leaseRefs > 0 {
-				m.leaseRefs--
+			if mgrRelease != nil {
+				mgrRelease()
 			}
-			if m.leaseRefs == 0 {
-				m.leaseReason = ""
-				toClose = m.leaseSession
-				m.leaseSession = nil
+			m.mu.Lock()
+			if m.activeTransfers > 0 {
+				m.activeTransfers--
+			}
+			if m.started && !m.closed && !m.useAppAssistant && !m.foreground &&
+				m.bgPolicy == bridge.BackgroundSuspend && m.activeTransfers == 0 {
+				m.armStandaloneIdleTimerLocked()
 			}
 			m.mu.Unlock()
-			if toClose != nil {
-				_ = toClose.Close()
-				m.notifyChanged()
-			}
 		})
 	}
 }
 
-// Status returns a complete snapshot of local NodeID, EasyTier MyGo App Network
-// Assistant state, on-demand easytier-core status, and standalone EasyTier profiles.
+// Status returns a complete snapshot of local NodeID, lifecycle state,
+// EasyTier MyGo App Network Assistant state, EasyTier core status, standalone
+// EasyTier profiles, and passive per-network discovered peers.
 func (m *NetworkManager) Status() NetworkStatus {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	as := AssistantStatus{
 		Enabled:           m.useAppAssistant,
 		Connected:         m.useAppAssistant && m.bridgeConnected && m.bridgeStatus != nil,
-		ServiceRegistered: m.svcSession != nil,
-		ActiveLease:       m.leaseSession != nil,
+		ServiceRegistered: m.bridgeServiceReg,
+		ActiveLease:       m.bridgeActiveLease,
 		LastError:         m.bridgeErr,
 	}
 	if as.Connected && m.bridgeStatus != nil {
@@ -517,6 +748,7 @@ func (m *NetworkManager) Status() NetworkStatus {
 		}
 	}
 
+	suspended := m.suspended || m.standaloneSuspended
 	profiles := make([]EasyTierProfileStatus, 0, len(m.profiles))
 	for _, p := range m.profiles {
 		ps := EasyTierProfileStatus{
@@ -529,41 +761,62 @@ func (m *NetworkManager) Status() NetworkStatus {
 			State:       "disabled",
 		}
 		if p.Enabled {
-			if ev, ok := m.evals[p.ID]; ok {
-				ps.DebouncePending = ev.DebouncePending
-				if ev.Decision == arbitrator.DelegatedToHub {
-					ps.State = "delegated"
-					ps.DelegatedToAssistant = true
-					ps.MatchedAssistantNetworkID = ev.MatchedHubNetworkID
+			if suspended {
+				ps.State = "suspended"
+			} else {
+				if ev, ok := m.evals[p.ID]; ok {
+					ps.DebouncePending = ev.DebouncePending
+					if ev.Decision == arbitrator.DelegatedToHub {
+						ps.State = "delegated"
+						ps.DelegatedToAssistant = true
+						ps.MatchedAssistantNetworkID = ev.MatchedHubNetworkID
+					}
 				}
-			}
-			if !ps.DelegatedToAssistant {
-				if r := m.runners[p.ID]; r != nil {
-					snap := r.Snapshot()
-					ps.State = snap.State
-					ps.VirtualIPv4 = snap.VirtualIPv4
-					ps.VirtualDomain = snap.VirtualDomain
-					ps.Socks5Addr = snap.Socks5Addr
-					ps.PeerCount = snap.PeerCount
-					ps.LastError = snap.LastError
-				} else if !m.coreStatus.Supported && m.cfg.standaloneFactory == nil {
-					ps.State = "unsupported"
-				} else if m.coreStatus.Downloading {
-					ps.State = "downloading"
-				} else {
-					ps.State = "starting"
+				if !ps.DelegatedToAssistant {
+					if r := m.runners[p.ID]; r != nil {
+						snap := r.Snapshot()
+						ps.State = snap.State
+						ps.VirtualIPv4 = snap.VirtualIPv4
+						ps.VirtualDomain = snap.VirtualDomain
+						ps.Socks5Addr = snap.Socks5Addr
+						ps.PeerCount = snap.PeerCount
+						ps.LastError = snap.LastError
+					} else if !m.coreStatus.Supported && m.cfg.standaloneFactory == nil {
+						ps.State = "unsupported"
+					} else if m.coreStatus.Downloading {
+						ps.State = "downloading"
+					} else {
+						ps.State = "starting"
+					}
 				}
 			}
 		}
 		profiles = append(profiles, ps)
 	}
 
+	mygoID := m.localMyGoNodeID
+	bgPolicy := string(m.bgPolicy)
+	coreSt := m.coreStatus
+	started := m.started
+	m.mu.RUnlock()
+
+	var byNet map[string][]DiscoveredPeer
+	if started {
+		byNet = m.DiscoveredByNetwork()
+		if len(byNet) == 0 {
+			byNet = nil
+		}
+	}
+
 	return NetworkStatus{
-		MyGoNodeID:          m.localMyGoNodeID,
-		MyGoNodeIDFormatted: identity.FormatMyGoNodeID(m.localMyGoNodeID),
+		MyGoNodeID:          mygoID,
+		MyGoNodeIDFormatted: identity.FormatMyGoNodeID(mygoID),
+		Suspended:           suspended,
+		BackgroundPolicy:    bgPolicy,
 		Assistant:           as,
-		EasyTierCore:        m.coreStatus,
+		EasyTierCore:        coreSt,
 		EasyTierProfiles:    profiles,
+		DiscoveredByNetwork: byNet,
 	}
 }
 
@@ -603,9 +856,13 @@ func (m *NetworkManager) ResolvePeerEndpoints(ctx context.Context, mygoNodeID, c
 		recs, qerr := m.client.Resolve(qctx, bridge.ResolveQuery{
 			NodeID:  targetID,
 			Service: serviceName,
+			Refresh: true,
 		})
 		if qerr == nil && len(recs) == 0 {
-			recs, qerr = m.client.Resolve(qctx, bridge.ResolveQuery{NodeID: targetID})
+			recs, qerr = m.client.Resolve(qctx, bridge.ResolveQuery{
+				NodeID:  targetID,
+				Refresh: true,
+			})
 		}
 		cancel()
 		if qerr == nil {
@@ -617,45 +874,6 @@ func (m *NetworkManager) ResolvePeerEndpoints(ctx context.Context, mygoNodeID, c
 	}
 
 	return buildBridgePeerEndpoints(matched, st, serviceName, certSHA256, fallbackPort)
-}
-
-// ResolveTargetAddrs resolves connectable host:port addresses for an arbitrary
-// target 64-bit MyGo NodeID (for example when pairing directly by 4x4 NodeID)
-// across EasyTier MyGo's Assistant and any running standalone EasyTier meshes.
-func (m *NetworkManager) ResolveTargetAddrs(ctx context.Context, targetID nodeid.NodeID, fallbackPort uint16) []string {
-	if targetID.IsZero() {
-		return nil
-	}
-	if fallbackPort == 0 {
-		fallbackPort = 42891
-	}
-	var addrs []string
-	for _, ep := range m.ResolvePeerEndpoints(ctx, targetID.Hex(), "", fallbackPort) {
-		addrs = append(addrs, ep.Addr)
-	}
-
-	// Also inspect running standalone no_tun EasyTier peers whose hostname carries mg-<16hex>.
-	m.mu.RLock()
-	runners := make([]*standaloneRunner, 0, len(m.runners))
-	for _, r := range m.runners {
-		runners = append(runners, r)
-	}
-	m.mu.RUnlock()
-
-	wantTag := strings.ToLower(targetID.Hex())
-	portStr := strconv.Itoa(int(fallbackPort))
-	for _, r := range runners {
-		snap := r.Snapshot()
-		for _, peer := range snap.Peers {
-			lh := strings.ToLower(strings.TrimSpace(peer.Hostname))
-			if lh == wantTag || lh == "mg-"+wantTag || strings.HasSuffix(lh, "-"+wantTag) {
-				if ip := net.ParseIP(strings.TrimSpace(peer.IPv4)); ip != nil && !ip.IsLoopback() && !netaddr.IsInvalidProxyOrReservedIP(ip) {
-					addrs = append(addrs, net.JoinHostPort(ip.String(), portStr))
-				}
-			}
-		}
-	}
-	return storage.MergePeerAddresses(addrs)
 }
 
 // StandaloneAdvertisedEndpoints returns virtual IPv4 and verified <hostname>.et.net
@@ -703,7 +921,7 @@ func (m *NetworkManager) StandaloneAdvertisedEndpoints(port string) []Advertised
 // transparent SOCKS5 tunneling through EasyTier MyGo (userspace/Android Mode B)
 // or standalone no_tun EasyTier when addr targets an overlay network.
 func (m *NetworkManager) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, network, addr)
 	}
@@ -717,6 +935,9 @@ func (m *NetworkManager) DialContext(ctx context.Context, network, addr string) 
 			cfg.HubDNSAddr = match.hubDNSAddr
 		}
 		cfg.ForceProxy = match.forceProxy
+		if match.resolvedIP != "" {
+			addr = net.JoinHostPort(match.resolvedIP, port)
+		}
 	}
 	return dialer.New(cfg).DialContext(ctx, network, addr)
 }
@@ -771,17 +992,31 @@ func (m *NetworkManager) matchOverlayDial(host string) (overlayDialMatch, bool) 
 	}
 
 	// 2. Check running standalone no_tun EasyTier instances (ephemeral 127.0.0.1 SOCKS5).
+	// Pass 2a: prefer an exact peer-hostname (.et.net -> peer VirtualIPv4) or peer/subnet IP match
+	// so multi-profile setups always route through the exact profile that owns the target peer.
+	var fallbackStandalone *standaloneSnapshot
 	for _, r := range runners {
 		snap := r.Snapshot()
 		if snap.State != "running" || snap.Socks5Addr == "" {
 			continue
 		}
-		if matchesStandaloneHost(cleanHost, snap) {
+		if resolvedIP, exact := matchStandaloneExactHost(cleanHost, snap); exact {
 			return overlayDialMatch{
 				opener:     dialer.TCPProxyOpener(snap.Socks5Addr, nil),
+				resolvedIP: resolvedIP,
 				forceProxy: true,
 			}, true
 		}
+		if fallbackStandalone == nil && strings.HasSuffix(cleanHost, ".et.net") {
+			cp := snap
+			fallbackStandalone = &cp
+		}
+	}
+	if fallbackStandalone != nil {
+		return overlayDialMatch{
+			opener:     dialer.TCPProxyOpener(fallbackStandalone.Socks5Addr, nil),
+			forceProxy: true,
+		}, true
 	}
 
 	return overlayDialMatch{}, false
@@ -855,30 +1090,38 @@ func matchesAssistantOverlayHost(lowerHost string, st *bridge.Status, peers []br
 	return false
 }
 
-func matchesStandaloneHost(lowerHost string, snap standaloneSnapshot) bool {
+func matchStandaloneExactHost(lowerHost string, snap standaloneSnapshot) (string, bool) {
 	if strings.HasSuffix(lowerHost, ".et.net") {
-		return true
+		label := strings.TrimSuffix(lowerHost, ".et.net")
+		if label != "" && !strings.Contains(label, ".") {
+			for _, p := range snap.Peers {
+				if sanitizeStandaloneHostname(p.Hostname) == label && p.IPv4 != "" {
+					return p.IPv4, true
+				}
+			}
+		}
+		return "", false
 	}
 	ip := net.ParseIP(lowerHost)
 	if ip == nil {
-		return false
+		return "", false
 	}
 	v4 := ip.To4()
 	if v4 == nil {
-		return false
+		return "", false
 	}
 	ipStr := v4.String()
 	for _, p := range snap.Peers {
 		if strings.EqualFold(strings.TrimSpace(p.IPv4), ipStr) {
-			return true
+			return "", true
 		}
 	}
 	if selfIP := net.ParseIP(strings.TrimSpace(snap.VirtualIPv4)).To4(); selfIP != nil {
 		if selfIP[0] == v4[0] && selfIP[1] == v4[1] && selfIP[2] == v4[2] {
-			return true
+			return "", true
 		}
 	}
-	return false
+	return "", false
 }
 
 func buildBridgePeerEndpoints(
@@ -904,7 +1147,7 @@ func buildBridgePeerEndpoints(
 
 	var out []storage.PeerEndpoint
 	for _, rec := range recs {
-		port := fallbackPort
+		var port uint16
 		for _, svc := range rec.Services {
 			if svc.Port == 0 {
 				continue
@@ -919,7 +1162,15 @@ func buildBridgePeerEndpoints(
 			break
 		}
 		if port == 0 {
-			port = 42891
+			if hi, ok := peerdisc.ParseMeshHostname(rec.Hostname); ok && hi.Port > 0 {
+				port = hi.Port
+			}
+		}
+		if port == 0 {
+			port = fallbackPort
+		}
+		if port == 0 {
+			continue
 		}
 		portStr := strconv.Itoa(int(port))
 
@@ -980,208 +1231,6 @@ func buildBridgePeerEndpoints(
 	return storage.NormalizePeerEndpoints(out)
 }
 
-func (m *NetworkManager) startAssistantWatch() {
-	m.mu.Lock()
-	if !m.started || m.closed || !m.useAppAssistant || m.watchCancel != nil {
-		m.mu.Unlock()
-		return
-	}
-	wctx, cancel := context.WithCancel(m.runCtx)
-	m.watchCancel = cancel
-	m.wg.Add(1)
-	m.mu.Unlock()
-
-	go func() {
-		defer m.wg.Done()
-		m.runAssistantWatchLoop(wctx)
-	}()
-}
-
-func (m *NetworkManager) stopAssistantWatch() {
-	m.mu.Lock()
-	cancel := m.watchCancel
-	m.watchCancel = nil
-	inboundCancel := m.inboundCancel
-	m.inboundCancel = nil
-	m.inboundPort = 0
-	svc := m.svcSession
-	m.svcSession = nil
-	m.svcPort = 0
-	m.svcNodeID = ""
-	lease := m.leaseSession
-	m.leaseSession = nil
-	m.bridgeConnected = false
-	m.bridgeStatus = nil
-	m.bridgePeers = nil
-	m.bridgeErr = ""
-	m.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if inboundCancel != nil {
-		inboundCancel()
-	}
-	if svc != nil {
-		_ = svc.Close()
-	}
-	if lease != nil {
-		_ = lease.Close()
-	}
-	InvalidateLocalEndpointCache()
-}
-
-func (m *NetworkManager) runAssistantWatchLoop(ctx context.Context) {
-	backoff := 500 * time.Millisecond
-	const maxBackoff = 10 * time.Second
-
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		sctx, scancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		st, err := m.client.Status(sctx)
-		scancel()
-		if err != nil {
-			m.handleAssistantDisconnected(err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-				backoff = min(backoff*2, maxBackoff)
-			}
-			continue
-		}
-		backoff = 500 * time.Millisecond
-
-		pctx, pcancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		peers, _ := m.client.Peers(pctx)
-		pcancel()
-
-		m.applyAssistantSnapshot(&st, peers, true)
-
-		werr := m.client.Watch(ctx, func(ev bridge.WatchEvent) {
-			m.applyAssistantWatchEvent(ev)
-		})
-		if ctx.Err() != nil {
-			return
-		}
-		m.handleAssistantDisconnected(werr)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-			backoff = min(backoff*2, maxBackoff)
-		}
-	}
-}
-
-func (m *NetworkManager) applyAssistantSnapshot(st *bridge.Status, peers []bridge.PeerRecord, replacePeers bool) {
-	m.mu.Lock()
-	if !m.useAppAssistant || m.closed {
-		m.mu.Unlock()
-		return
-	}
-	if st != nil {
-		cp := *st
-		cp.Networks = append([]bridge.NetworkStatus(nil), st.Networks...)
-		cp.Capabilities = append([]string(nil), st.Capabilities...)
-		m.bridgeStatus = &cp
-	}
-	if replacePeers {
-		m.bridgePeers = append([]bridge.PeerRecord(nil), peers...)
-	}
-	m.bridgeConnected = true
-	m.initialAssistantDone = true
-	m.bridgeErr = ""
-	stCopy := m.bridgeStatus
-	peersCopy := append([]bridge.PeerRecord(nil), m.bridgePeers...)
-	cbPeers := m.cfg.OnBridgePeers
-	m.mu.Unlock()
-
-	InvalidateLocalEndpointCache()
-	m.reconcileAssistantSessionsAsync()
-	m.reconcileLeaseAsync()
-	m.Reconcile()
-	if cbPeers != nil && stCopy != nil {
-		cbPeers(stCopy, peersCopy)
-	}
-	m.notifyChanged()
-}
-
-func (m *NetworkManager) applyAssistantWatchEvent(ev bridge.WatchEvent) {
-	m.mu.Lock()
-	if !m.useAppAssistant || m.closed {
-		m.mu.Unlock()
-		return
-	}
-	if ev.Status != nil {
-		cp := *ev.Status
-		cp.Networks = append([]bridge.NetworkStatus(nil), ev.Status.Networks...)
-		cp.Capabilities = append([]string(nil), ev.Status.Capabilities...)
-		m.bridgeStatus = &cp
-	}
-	if ev.Peers != nil {
-		m.bridgePeers = append([]bridge.PeerRecord(nil), ev.Peers...)
-	}
-	m.bridgeConnected = true
-	m.initialAssistantDone = true
-	m.bridgeErr = ""
-	stCopy := m.bridgeStatus
-	peersCopy := append([]bridge.PeerRecord(nil), m.bridgePeers...)
-	cbPeers := m.cfg.OnBridgePeers
-	m.mu.Unlock()
-
-	InvalidateLocalEndpointCache()
-	m.reconcileAssistantSessionsAsync()
-	m.reconcileLeaseAsync()
-	m.Reconcile()
-	if cbPeers != nil && stCopy != nil {
-		cbPeers(stCopy, peersCopy)
-	}
-	m.notifyChanged()
-}
-
-func (m *NetworkManager) handleAssistantDisconnected(err error) {
-	m.mu.Lock()
-	wasConnected := m.bridgeConnected
-	wasDone := m.initialAssistantDone
-	m.bridgeConnected = false
-	m.initialAssistantDone = true
-	m.bridgeStatus = nil
-	m.bridgePeers = nil
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, bridge.ErrUnavailable) {
-		m.bridgeErr = storage.RedactLog(err.Error())
-	} else {
-		m.bridgeErr = ""
-	}
-	svc := m.svcSession
-	m.svcSession = nil
-	m.svcPort = 0
-	m.svcNodeID = ""
-	lease := m.leaseSession
-	m.leaseSession = nil
-	inboundCancel := m.inboundCancel
-	m.inboundCancel = nil
-	m.inboundPort = 0
-	m.mu.Unlock()
-
-	if inboundCancel != nil {
-		inboundCancel()
-	}
-	if svc != nil {
-		_ = svc.Close()
-	}
-	if lease != nil {
-		_ = lease.Close()
-	}
-	if wasConnected || !wasDone {
-		InvalidateLocalEndpointCache()
-		m.Reconcile()
-		m.notifyChanged()
-	}
-}
-
 func (m *NetworkManager) localListenerPort() uint16 {
 	if m.cfg.LocalPortFunc == nil {
 		return 0
@@ -1189,212 +1238,341 @@ func (m *NetworkManager) localListenerPort() uint16 {
 	return m.cfg.LocalPortFunc()
 }
 
-func (m *NetworkManager) reconcileAssistantSessionsAsync() {
-	m.mu.Lock()
-	if !m.started || m.closed {
-		m.mu.Unlock()
-		return
+func (m *NetworkManager) currentDisplayNameLocked() string {
+	if m.displayName != "" {
+		return m.displayName
 	}
-	rctx := m.runCtx
-	m.wg.Add(1)
-	m.mu.Unlock()
-
-	go func() {
-		defer m.wg.Done()
-		m.reconcileServiceAndInbound(rctx)
-	}()
+	if m.cfg.DisplayNameFunc != nil {
+		return strings.TrimSpace(m.cfg.DisplayNameFunc())
+	}
+	return ""
 }
 
-func (m *NetworkManager) reconcileServiceAndInbound(ctx context.Context) {
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes || maxBytes <= 0 {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
+func (m *NetworkManager) buildServiceRegistrationLocked() (*bridge.ServiceRegistration, string) {
 	port := m.localListenerPort()
-
-	m.mu.Lock()
-	wantReg := m.useAppAssistant && m.bridgeConnected && port > 0 && !m.closed
+	if port == 0 {
+		return nil, ""
+	}
 	curNodeID := m.localMyGoNodeID
-	curSvc := m.svcSession
-	needReplaceSvc := wantReg && (curSvc == nil || m.svcPort != port || m.svcNodeID != curNodeID)
-	needStopSvc := (!wantReg && curSvc != nil) || needReplaceSvc
-	var oldSvc *bridge.Session
-	if needStopSvc {
-		oldSvc = m.svcSession
-		m.svcSession = nil
-		m.svcPort = 0
-		m.svcNodeID = ""
+	curDisplayName := truncateUTF8Bytes(m.currentDisplayNameLocked(), 128)
+	meta := map[string]string{
+		"protocol": strconv.Itoa(PeerProtocolVersion),
+		"platform": runtime.GOOS + "/" + runtime.GOARCH,
 	}
-
-	needsInbound := wantReg && DataplaneNeedsInboundForward(m.bridgeStatus) && m.cfg.InjectInboundConn != nil
-	var oldInbound context.CancelFunc
-	if !needsInbound && m.inboundCancel != nil {
-		oldInbound = m.inboundCancel
-		m.inboundCancel = nil
-		m.inboundPort = 0
-	} else if needsInbound && m.inboundCancel != nil && m.inboundPort != port {
-		oldInbound = m.inboundCancel
-		m.inboundCancel = nil
-		m.inboundPort = 0
+	if curNodeID != "" {
+		meta["mygo_node_id"] = curNodeID
 	}
-	appID := m.cfg.AppID
-	appName := m.cfg.AppName
-	serviceName := m.cfg.ServiceName
-	certPre := m.certPre
-	m.mu.Unlock()
-
-	if oldInbound != nil {
-		oldInbound()
+	if identity.ValidID(string(m.cfg.LocalNodeID)) {
+		meta["node_id"] = string(m.cfg.LocalNodeID)
 	}
-	if oldSvc != nil {
-		_ = oldSvc.Close()
+	if curDisplayName != "" {
+		meta["display_name"] = curDisplayName
 	}
-
-	if needReplaceSvc {
-		meta := map[string]string{
-			"protocol": strconv.Itoa(PeerProtocolVersion),
-		}
-		if curNodeID != "" {
-			meta["mygo_node_id"] = curNodeID
-		}
-		if certPre != "" {
-			meta["cert_fp"] = certPre
-		}
-		reg := bridge.ServiceRegistration{
-			AppID:   appID,
-			AppName: appName,
-			Service: serviceName,
-			Port:    port,
-			Protos:  []string{"tcp"},
-			Meta:    meta,
-		}
-		rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		sess, err := m.client.RegisterServiceSession(rctx, reg)
-		cancel()
-		if err == nil {
-			m.mu.Lock()
-			if !m.closed && m.useAppAssistant && m.bridgeConnected && m.localListenerPort() == port {
-				if m.svcSession != nil {
-					_ = m.svcSession.Close()
-				}
-				m.svcSession = sess
-				m.svcPort = port
-				m.svcNodeID = curNodeID
-				m.mu.Unlock()
-				m.notifyChanged()
-			} else {
-				m.mu.Unlock()
-				_ = sess.Close()
-			}
-		}
+	if m.certPre != "" {
+		meta["cert_fp"] = m.certPre
 	}
-
-	if needsInbound {
-		m.mu.Lock()
-		if !m.closed && m.inboundCancel == nil && m.useAppAssistant && m.bridgeConnected && DataplaneNeedsInboundForward(m.bridgeStatus) {
-			ictx, icancel := context.WithCancel(m.runCtx)
-			m.inboundCancel = icancel
-			m.inboundPort = port
-			m.wg.Add(1)
-			m.mu.Unlock()
-			go func() {
-				defer m.wg.Done()
-				m.runInboundForwarder(ictx, appID, serviceName, port)
-			}()
-		} else {
-			m.mu.Unlock()
-		}
+	if m.certSHA256 != "" {
+		meta["cert_sha256"] = m.certSHA256
 	}
-}
-
-func (m *NetworkManager) runInboundForwarder(ctx context.Context, appID, serviceName string, port uint16) {
-	ln := m.client.ListenInbound(ctx, bridge.ListenRequest{
-		AppID:   appID,
-		Service: serviceName,
-		Port:    port,
-		Proto:   "tcp",
-	})
-	defer ln.Close()
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, bridge.ErrClosed) {
-				return
-			}
-			var apiErr *bridge.APIError
-			if errors.As(err, &apiErr) && (apiErr.Code == bridge.CodeUnsupported || apiErr.Code == bridge.CodeForbidden) {
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(300 * time.Millisecond):
-			}
-			continue
-		}
-		if inject := m.cfg.InjectInboundConn; inject != nil {
-			if err := inject(conn); err != nil {
-				_ = conn.Close()
-			}
-		} else {
-			_ = conn.Close()
-		}
-	}
-}
-
-func (m *NetworkManager) reconcileLeaseAsync() {
-	m.mu.Lock()
-	if !m.started || m.closed || !m.useAppAssistant || !m.bridgeConnected || m.leaseRefs <= 0 || m.leaseSession != nil {
-		m.mu.Unlock()
-		return
-	}
-	rctx := m.runCtx
-	req := bridge.LeaseRequest{
+	reg := &bridge.ServiceRegistration{
 		AppID:   m.cfg.AppID,
 		AppName: m.cfg.AppName,
-		Reason:  m.leaseReason,
+		Service: m.cfg.ServiceName,
+		Port:    port,
+		Protos:  []string{"tcp"},
+		Meta:    meta,
 	}
-	m.wg.Add(1)
+	key := strconv.Itoa(int(port)) + "|" + curNodeID + "|" + curDisplayName + "|" + string(m.cfg.LocalNodeID) + "|" + m.certPre
+	return reg, key
+}
+
+func (m *NetworkManager) syncManagerService() {
+	m.mu.Lock()
+	if !m.started || m.closed || m.mgr == nil {
+		m.mu.Unlock()
+		return
+	}
+	reg, key := m.buildServiceRegistrationLocked()
+	if key == m.lastServiceKey {
+		m.mu.Unlock()
+		return
+	}
+	m.lastServiceKey = key
+	mgr := m.mgr
 	m.mu.Unlock()
 
-	go func() {
-		defer m.wg.Done()
-		lctx, cancel := context.WithTimeout(rctx, 3*time.Second)
-		sess, err := m.client.AcquireLease(lctx, req)
-		cancel()
-		if err != nil {
-			return
+	mgr.SetService(reg)
+}
+
+func bridgeSnapshotDigest(st *bridge.Status, peers []bridge.PeerRecord) string {
+	var b strings.Builder
+	if st != nil {
+		b.WriteString(string(st.Dataplane))
+		b.WriteByte('|')
+		b.WriteString(st.NodeID.Hex())
+		b.WriteByte('|')
+		b.WriteString(st.DNSAddr)
+		b.WriteByte('|')
+		b.WriteString(st.Socks5Addr)
+		b.WriteByte('|')
+		for _, n := range st.Networks {
+			b.WriteString(n.ID)
+			b.WriteByte(':')
+			if n.Connected {
+				b.WriteByte('1')
+			} else {
+				b.WriteByte('0')
+			}
+			b.WriteByte(':')
+			b.WriteString(n.SelfIPv4)
+			b.WriteByte(':')
+			b.WriteString(n.SelfIPv6)
+			b.WriteByte(':')
+			b.WriteString(n.MagicDNSDomain)
+			b.WriteByte(':')
+			b.WriteString(n.ScopedDomain)
+			b.WriteByte(';')
 		}
-		m.mu.Lock()
-		if !m.closed && m.useAppAssistant && m.bridgeConnected && m.leaseRefs > 0 && m.leaseSession == nil {
-			m.leaseSession = sess
-			m.mu.Unlock()
-			m.notifyChanged()
-			return
+	}
+	b.WriteByte('#')
+	for _, p := range peers {
+		b.WriteString(p.NodeID.Hex())
+		b.WriteByte(':')
+		b.WriteString(p.Hostname)
+		b.WriteByte(':')
+		b.WriteString(strings.Join(p.IPv4s, ","))
+		b.WriteByte(':')
+		b.WriteString(p.ScopedDomain)
+		b.WriteByte(':')
+		for _, s := range p.Services {
+			b.WriteString(s.Service)
+			b.WriteByte('@')
+			b.WriteString(strconv.Itoa(int(s.Port)))
+			b.WriteByte(',')
 		}
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+func (m *NetworkManager) onManagerUpdate(snap bridge.ManagerSnapshot) {
+	m.mu.Lock()
+	if m.closed {
 		m.mu.Unlock()
-		_ = sess.Close()
-	}()
+		return
+	}
+	prevConnected := m.bridgeConnected
+	wasDone := m.initialAssistantDone
+	m.bridgeConnected = m.useAppAssistant && snap.Connected && snap.Status != nil
+	if m.bridgeConnected {
+		m.bridgeStatus = snap.Status
+		m.bridgePeers = snap.Peers
+	} else {
+		m.bridgeStatus = nil
+		m.bridgePeers = nil
+	}
+	m.bridgeServiceReg = snap.ServiceRegistered
+	m.bridgeActiveLease = snap.LeaseHeldOnHub
+	m.suspended = snap.Suspended && snap.State == bridge.ManagerStateSuspended
+	if snap.State != bridge.ManagerStateConnecting {
+		m.initialAssistantDone = true
+	}
+	if snap.Connected || snap.LastError == nil || errors.Is(snap.LastError, context.Canceled) || errors.Is(snap.LastError, bridge.ErrUnavailable) {
+		m.bridgeErr = ""
+	} else {
+		m.bridgeErr = storage.RedactLog(snap.LastError.Error())
+	}
+
+	digest := ""
+	if m.bridgeConnected {
+		digest = bridgeSnapshotDigest(m.bridgeStatus, m.bridgePeers)
+	}
+	bridgeDataChanged := m.bridgeConnected && digest != m.lastBridgeDigest
+	if bridgeDataChanged || !m.bridgeConnected {
+		m.lastBridgeDigest = digest
+	}
+
+	firstInitialFail := !wasDone && m.initialAssistantDone && !m.bridgeConnected && !m.suspended && len(m.profiles) > 0
+	cbPeers := m.cfg.OnBridgePeers
+	stCopy := m.bridgeStatus
+	peersCopy := append([]bridge.PeerRecord(nil), m.bridgePeers...)
+	m.mu.Unlock()
+
+	if prevConnected != (stCopy != nil) || bridgeDataChanged {
+		InvalidateLocalEndpointCache()
+	}
+	if firstInitialFail {
+		m.Reconcile()
+	}
+	if bridgeDataChanged && cbPeers != nil && stCopy != nil {
+		cbPeers(stCopy, peersCopy)
+	}
+	m.notifyChanged()
+}
+
+func (m *NetworkManager) onManagerIdleSuspend() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.suspended = true
+	m.mu.Unlock()
+
+	m.disc.SetSuspended(true)
+	m.stopAllStandaloneRunners()
+	if m.cfg.OnIdleSuspend != nil {
+		m.cfg.OnIdleSuspend()
+	}
+	m.notifyChanged()
+}
+
+func (m *NetworkManager) onManagerWake() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.suspended = false
+	m.mu.Unlock()
+
+	m.disc.SetSuspended(false)
+	if m.cfg.OnWake != nil {
+		m.cfg.OnWake()
+	}
+	m.Reconcile()
+	m.notifyChanged()
+}
+
+func (m *NetworkManager) isIdleSuspended() bool {
+	m.mu.RLock()
+	mgr := m.mgr
+	useAssistant := m.useAppAssistant
+	standaloneSusp := m.standaloneSuspended
+	susp := m.suspended
+	m.mu.RUnlock()
+	if !useAssistant {
+		return standaloneSusp
+	}
+	if mgr != nil {
+		return mgr.Snapshot().State == bridge.ManagerStateSuspended
+	}
+	return susp
+}
+
+func (m *NetworkManager) armStandaloneIdleTimerLocked() {
+	if m.standaloneIdleTimer != nil {
+		m.standaloneIdleTimer.Stop()
+		m.standaloneIdleTimer = nil
+	}
+	delay := m.idleGrace
+	if delay <= 0 {
+		go m.applyStandaloneIdleSuspend()
+		return
+	}
+	m.standaloneIdleTimer = time.AfterFunc(delay, func() {
+		m.applyStandaloneIdleSuspend()
+	})
+}
+
+func (m *NetworkManager) applyStandaloneIdleSuspend() {
+	m.mu.Lock()
+	m.standaloneIdleTimer = nil
+	if m.closed || !m.started || m.useAppAssistant || m.foreground || m.activeTransfers > 0 || m.bgPolicy != bridge.BackgroundSuspend {
+		m.mu.Unlock()
+		return
+	}
+	m.standaloneSuspended = true
+	m.mu.Unlock()
+
+	m.disc.SetSuspended(true)
+	m.stopAllStandaloneRunners()
+	if m.cfg.OnIdleSuspend != nil {
+		m.cfg.OnIdleSuspend()
+	}
+	m.notifyChanged()
+}
+
+func (m *NetworkManager) stopAllStandaloneRunners() {
+	m.mu.Lock()
+	runners := make([]*standaloneRunner, 0, len(m.runners))
+	for id, r := range m.runners {
+		runners = append(runners, r)
+		delete(m.runners, id)
+	}
+	m.evals = map[string]arbitrator.Evaluation{}
+	m.mu.Unlock()
+
+	for _, r := range runners {
+		r.Stop()
+	}
+	if len(runners) > 0 {
+		m.notifyStandaloneEndpoints()
+	}
+}
+
+func (m *NetworkManager) arbitrateFromManager(hub *bridge.Status) bool {
+	if m.isIdleSuspended() {
+		m.stopAllStandaloneRunners()
+		return false
+	}
+	return m.reconcileWithHub(hub)
 }
 
 // Reconcile evaluates duplicate-mesh arbitration for all configured standalone
 // EasyTier profiles against the live EasyTier MyGo bridge status, immediately
 // pausing delegated profiles and starting/stopping standalone no_tun instances.
 func (m *NetworkManager) Reconcile() {
-	m.mu.Lock()
-	if !m.started || m.closed {
-		m.mu.Unlock()
+	m.mu.RLock()
+	started := m.started && !m.closed
+	useAssistant := m.useAppAssistant
+	initialDone := m.initialAssistantDone
+	mgr := m.mgr
+	m.mu.RUnlock()
+	if !started {
 		return
 	}
-	if m.useAppAssistant && !m.initialAssistantDone {
-		m.mu.Unlock()
+	if useAssistant && !initialDone {
 		return
+	}
+	if useAssistant && mgr != nil {
+		mgr.TriggerArbitrate()
+		return
+	}
+	if m.isIdleSuspended() {
+		m.stopAllStandaloneRunners()
+		return
+	}
+	m.reconcileWithHub(nil)
+}
+
+func (m *NetworkManager) reconcileWithHub(hub *bridge.Status) bool {
+	m.mu.RLock()
+	if !m.started || m.closed {
+		m.mu.RUnlock()
+		return false
+	}
+	if m.useAppAssistant && !m.initialAssistantDone && hub == nil {
+		m.mu.RUnlock()
+		return false
 	}
 	profiles := append([]config.EasyTierProfile(nil), m.profiles...)
-	var hub *bridge.Status
-	if m.useAppAssistant && m.bridgeConnected && m.bridgeStatus != nil {
-		cp := *m.bridgeStatus
-		cp.Networks = append([]bridge.NetworkStatus(nil), m.bridgeStatus.Networks...)
-		hub = &cp
-	}
-	m.mu.Unlock()
+	mygoID := m.localMyGoNodeID
+	m.mu.RUnlock()
 
 	var enabledConfigs []arbitrator.NetworkConfig
 	enabledByID := map[string]config.EasyTierProfile{}
@@ -1410,50 +1588,46 @@ func (m *NetworkManager) Reconcile() {
 		})
 	}
 
-	evals := m.arb.Evaluate(enabledConfigs, hub)
-	evalMap := make(map[string]arbitrator.Evaluation, len(evals))
-	wantStandalone := map[string]config.EasyTierProfile{}
-	debouncePending := false
-	for _, ev := range evals {
-		evalMap[ev.NetworkID] = ev
-		if ev.DebouncePending {
-			debouncePending = true
-		}
-		if ev.Decision == arbitrator.RunStandalone {
-			if p, ok := enabledByID[ev.NetworkID]; ok {
-				wantStandalone[ev.NetworkID] = p
+	var (
+		evalMap        map[string]arbitrator.Evaluation
+		wantStandalone map[string]config.EasyTierProfile
+	)
+	hook := m.arb.ManagerHook(
+		func() []arbitrator.NetworkConfig { return enabledConfigs },
+		func(evals []arbitrator.Evaluation) {
+			evalMap = make(map[string]arbitrator.Evaluation, len(evals))
+			wantStandalone = map[string]config.EasyTierProfile{}
+			for _, ev := range evals {
+				evalMap[ev.NetworkID] = ev
+				if ev.Decision == arbitrator.RunStandalone {
+					if p, ok := enabledByID[ev.NetworkID]; ok {
+						wantStandalone[ev.NetworkID] = p
+					}
+				}
 			}
-		}
-	}
+		},
+	)
+	debouncePending := hook(hub)
 
 	localPort := m.localListenerPort()
 	var toStop []*standaloneRunner
 	var toStart []config.EasyTierProfile
 
 	m.mu.Lock()
-	m.evals = evalMap
-	if debouncePending {
-		if m.debounceTimer != nil {
-			m.debounceTimer.Stop()
-		}
-		wait := m.debDur + 50*time.Millisecond
-		m.debounceTimer = time.AfterFunc(wait, func() {
-			m.Reconcile()
-		})
-	} else if m.debounceTimer != nil {
-		m.debounceTimer.Stop()
-		m.debounceTimer = nil
+	if m.closed {
+		m.mu.Unlock()
+		return false
 	}
-
+	m.evals = evalMap
 	for id, r := range m.runners {
 		prof, keep := wantStandalone[id]
-		if !keep || r.needsRestart(prof, localPort) {
+		if !keep || r.needsRestart(prof, mygoID, localPort) {
 			toStop = append(toStop, r)
 			delete(m.runners, id)
 		}
 	}
-	desktopOK := m.coreStatus.Supported || m.cfg.standaloneFactory != nil
-	if desktopOK {
+	runtimeOK := m.coreStatus.Supported || m.cfg.standaloneFactory != nil
+	if runtimeOK {
 		for id, prof := range wantStandalone {
 			if _, running := m.runners[id]; !running {
 				toStart = append(toStart, prof)
@@ -1466,16 +1640,39 @@ func (m *NetworkManager) Reconcile() {
 		r.Stop()
 	}
 	for _, prof := range toStart {
-		m.launchStandaloneAsync(prof, localPort)
+		m.launchStandaloneAsync(prof, mygoID, localPort)
 	}
-	m.notifyStandaloneEndpoints()
+	if len(toStop) > 0 || len(toStart) > 0 {
+		m.notifyStandaloneEndpoints()
+	}
 	m.notifyChanged()
+	return debouncePending
 }
 
 func (m *NetworkManager) refreshCoreStatusLocked() {
+	m.coreStatus.Version = etcores.PinnedTag
+	if m.cfg.ffiLib != nil {
+		m.coreStatus.Supported = true
+		m.coreStatus.Bundled = true
+		m.coreStatus.Installed = true
+		m.coreStatus.LastError = ""
+		return
+	}
+	if androidEasyTierFFISupported {
+		m.coreStatus.Supported = true
+		m.coreStatus.Bundled = true
+		if _, err := openAndroidEasyTierFFI(); err != nil {
+			m.coreStatus.Installed = false
+			m.coreStatus.LastError = storage.RedactLog(err.Error())
+		} else {
+			m.coreStatus.Installed = true
+			m.coreStatus.LastError = ""
+		}
+		return
+	}
 	_, supported := etcores.PinnedAsset(runtime.GOOS, runtime.GOARCH)
 	m.coreStatus.Supported = supported
-	m.coreStatus.Version = etcores.PinnedTag
+	m.coreStatus.Bundled = false
 	if !supported {
 		m.coreStatus.Installed = false
 		return

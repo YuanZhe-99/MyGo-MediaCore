@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the optional Android executable. Pass an output directory followed by
-# one or more NDK ABI names. Keep these files out of the store source set.
+# Build the bundled Android aria2c PIE executable. Pass an output directory
+# followed by one or more NDK ABI names (defaults to build/full/jniLibs arm64-v8a).
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)

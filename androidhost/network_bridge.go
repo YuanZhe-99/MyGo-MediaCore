@@ -25,9 +25,63 @@ func (f closerFunc) Close() error {
 	return f()
 }
 
+// hostBridgeProvider registers h with androidbridge.RegisterNativeProvider so
+// androidbridge.IdleSuspendHook() invokes Host.CloseBridge() (calling
+// MyGoBridgeClient.close() -> unbindService) whenever bridge.Manager enters
+// background idle suspend.
+type hostBridgeProvider struct {
+	h Host
+}
+
+func (p *hostBridgeProvider) SelfAndroidID() (string, error) {
+	return "", errBridgeUnsupported
+}
+
+func (p *hostBridgeProvider) QuerySiblingIdentities(context.Context) ([]androidbridge.PeerIdentity, error) {
+	return nil, nil
+}
+
+func (p *hostBridgeProvider) OpenBridgeFD(ctx context.Context) (int, error) {
+	timeoutMs := 3000
+	if dl, ok := ctx.Deadline(); ok {
+		rem := int(time.Until(dl) / time.Millisecond)
+		if rem < 500 {
+			rem = 500
+		}
+		if rem < timeoutMs {
+			timeoutMs = rem
+		}
+	}
+	return p.h.OpenBridgeFD(timeoutMs)
+}
+
+func (p *hostBridgeProvider) LinkSnapshots() ([]androidbridge.LinkSnapshot, error) {
+	raw := strings.TrimSpace(p.h.LinkSnapshotsJSON())
+	if raw == "" {
+		return nil, nil
+	}
+	var links []androidbridge.LinkSnapshot
+	if err := json.Unmarshal([]byte(raw), &links); err != nil {
+		return nil, err
+	}
+	return links, nil
+}
+
+func (p *hostBridgeProvider) CloseBridge() {
+	if p.h != nil {
+		p.h.CloseBridge()
+	}
+}
+
+var (
+	_ androidbridge.NativeProvider      = (*hostBridgeProvider)(nil)
+	_ androidbridge.BridgeIdleSuspender = (*hostBridgeProvider)(nil)
+)
+
 // RegisterNetworkBridge wires an Android Host into MyGo-Network's nodeid,
-// bridge (Binder Os.socketpair FD), and netaddr (ConnectivityManager link
-// snapshots) hooks, and subscribes to live NodeID convergence updates.
+// bridge (Binder Os.socketpair FD + BridgeIdleSuspender idle unbind hook), and
+// netaddr (ConnectivityManager link snapshots) hooks, and subscribes to live
+// NodeID convergence updates.
 // Inputs: h is the Android Host returned by NewHost (passing nil clears all
 // registered hooks); onConverged is invoked with the canonical 16-hex NodeID
 // whenever sibling consensus converges at runtime (typically wired to
@@ -35,11 +89,14 @@ func (f closerFunc) Close() error {
 // Returns: an io.Closer that stops WatchNodeID and unregisters the hooks.
 func RegisterNetworkBridge(h Host, onConverged func(nodeID string)) io.Closer {
 	if h == nil {
-		nodeid.RegisterAndroidProvider(nil)
-		bridge.RegisterPlatformDialer(nil)
-		netaddr.RegisterInterfaceProvider(nil)
+		androidbridge.RegisterNativeProvider(nil, "", "")
 		return closerFunc(nil)
 	}
+
+	// Register NativeProvider + BridgeIdleSuspender first so androidbridge.IdleSuspendHook()
+	// unbinds BridgeService via h.CloseBridge(), then install the Kotlin-backed consensus,
+	// bridge FD, and link snapshot callbacks.
+	androidbridge.RegisterNativeProvider(&hostBridgeProvider{h: h}, "", "")
 
 	var resolveProv func() (nodeid.NodeID, error)
 	resolveProv = func() (nodeid.NodeID, error) {
@@ -109,9 +166,7 @@ func RegisterNetworkBridge(h Host, onConverged func(nodeID string)) io.Closer {
 			if watcher != nil {
 				err = watcher.Close()
 			}
-			nodeid.RegisterAndroidProvider(nil)
-			bridge.RegisterPlatformDialer(nil)
-			netaddr.RegisterInterfaceProvider(nil)
+			androidbridge.RegisterNativeProvider(nil, "", "")
 		})
 		return err
 	})
