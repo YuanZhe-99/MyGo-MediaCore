@@ -1,5 +1,9 @@
 # 版本历史
 
+## v0.1.12
+
+修复 `core` 中 `TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe` 在 `-race` 与 `CGO_ENABLED=0` 下的后台协程竞态：新增内部 `Node.pairSyncDone` 计数等待双端首次配对异步 `syncNewPeerAsync` 完成后再执行显式故障切换推送断言，为测试模拟时钟加上互斥锁，并使用已关闭的临时回环端口构造故障切换地址。已核对 Go `1.27.5`、MyGo `v1.0.0-beta.16` 与 `MyGo-UI v0.1.2`，版本未变。
+
 ## v0.1.11
 
 强化跨设备播放进度同步、纯串流（`Stream`）模式按需用户数据拉取、远端 `HEAD` 字节范围探测与观看历史墓碑复制，覆盖 `backup`、`core`、`peer` 与 `streaming` 包，并将 `MyGo-UI` 升级至 `v0.1.2`（无需数据库架构迁移）。

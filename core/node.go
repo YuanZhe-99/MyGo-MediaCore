@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -120,6 +121,7 @@ type Node struct {
 	syncTasks           map[string]*activeSyncTask
 	userdataPullMu      sync.Mutex
 	userdataPullAt      map[identity.NodeID]time.Time
+	pairSyncDone        atomic.Int64
 	subSeq              uint64
 	subs                map[uint64]func()
 }

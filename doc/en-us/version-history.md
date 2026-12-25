@@ -1,5 +1,9 @@
 # Version history
 
+## v0.1.12
+
+Stabilized `TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe` in `core` under `-race` and `CGO_ENABLED=0` by tracking initial post-pair `syncNewPeerAsync` completion (`Node.pairSyncDone`) so background pairing userdata sync cannot race ahead of the explicit failover push assertion, guarding the synthetic test clock with a mutex, and using a closed ephemeral loopback port for the failover target. Checked Go `1.27.5`, MyGo `v1.0.0-beta.16`, and `MyGo-UI v0.1.2`, unchanged.
+
 ## v0.1.11
 
 Hardened cross-device playback progress synchronization, Stream-mode on-demand userdata pulls, remote `HEAD` byte-range preflighting, and watch-history tombstone replication across `backup`, `core`, `peer`, and `streaming`, and upgraded `MyGo-UI` to `v0.1.2` (no database schema migration required).

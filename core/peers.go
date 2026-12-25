@@ -466,6 +466,7 @@ func (n *Node) syncNewPeerAsync(peerID identity.NodeID) {
 		return
 	}
 	n.runTrackedBg(func(bg context.Context) {
+		defer n.pairSyncDone.Add(1)
 		pctx, cancel := context.WithTimeout(withSkipAutoRevoke(bg), 15*time.Second)
 		defer cancel()
 		if _, err := n.SyncPeer(pctx, peerID); errors.Is(err, peer.ErrPeerRevoked) {

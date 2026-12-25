@@ -2,10 +2,12 @@ package core
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -205,8 +207,18 @@ func TestCrossDeviceSameTimelineProgressResolutionAndLiveArgs(t *testing.T) {
 
 func TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe(t *testing.T) {
 	ctx := context.Background()
+	var clkMu sync.Mutex
 	now := time.Date(2026, 12, 25, 0, 15, 0, 0, time.UTC)
-	clk := func() time.Time { return now }
+	clk := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return now
+	}
+	advanceNow := func(d time.Duration) {
+		clkMu.Lock()
+		now = now.Add(d)
+		clkMu.Unlock()
+	}
 
 	// Host node owns the library; client node has 0 local libraries (pure Stream mode).
 	hostNode, err := Open(ctx, t.TempDir(), clk)
@@ -281,7 +293,19 @@ func TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe(t *tes
 		t.Fatal(err)
 	}
 
+	hostPairSyncBefore := hostNode.pairSyncDone.Load()
+	clientPairSyncBefore := clientNode.pairSyncDone.Load()
 	pairTwoCoreNodes(t, ctx, hostNode, clientNode)
+	// Wait for both nodes' initial async post-pair sync goroutines to finish so
+	// they cannot push/pull the subsequent 47s update ahead of the explicit
+	// failover PushUserdataAllPeers assertion below.
+	pairDeadline := time.Now().Add(10 * time.Second)
+	for hostNode.pairSyncDone.Load() <= hostPairSyncBefore || clientNode.pairSyncDone.Load() <= clientPairSyncBefore {
+		if time.Now().After(pairDeadline) {
+			t.Fatalf("timed out waiting for initial post-pair sync (host=%d client=%d)", hostNode.pairSyncDone.Load(), clientNode.pairSyncDone.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if _, err := clientNode.SyncPeer(ctx, hostNode.Config().NodeID); err != nil {
 		t.Fatalf("client SyncPeer host: %v", err)
 	}
@@ -301,11 +325,17 @@ func TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe(t *tes
 
 	// Poison primary Address on client's record of host while keeping live address in ManualAddresses
 	// to verify multi-address failover in PushUserdataToPeer + inbound notify on hostNode.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
 	liveHostAddr := hostNode.PeerServer().Addr()
 	if _, err := clientNode.Store().SetPeerManualAddresses(ctx, hostNode.Config().NodeID, []string{liveHostAddr}); err != nil {
 		t.Fatal(err)
 	}
-	_ = clientNode.Store().TouchPeerSeen(ctx, hostNode.Config().NodeID, "127.0.0.1:1")
+	_ = clientNode.Store().TouchPeerSeen(ctx, hostNode.Config().NodeID, deadAddr)
 
 	beforeNotify := hostNotifyCount.Load()
 	if pushed, err := clientNode.PushUserdataAllPeers(ctx); err != nil || pushed == 0 {
@@ -321,7 +351,7 @@ func TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe(t *tes
 
 	// 2. Host advances playback to 93s (without pushing). Opening WorkDetail / PlaybackSession
 	// on clientNode must automatically pull incremental userdata from hostNode!
-	now = now.Add(5 * time.Second)
+	advanceNow(5 * time.Second)
 	if _, err := hostNode.UpdateEditionProgress(ctx, wk.MediaID, edHost.EditionID, 93_000, 180_000, false); err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +377,7 @@ func TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe(t *tes
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	now = now.Add(3 * time.Second)
+	advanceNow(3 * time.Second)
 	if _, err := hostNode.UpdateEditionProgress(ctx, wk.MediaID, edHost.EditionID, 108_000, 180_000, false); err != nil {
 		t.Fatal(err)
 	}
