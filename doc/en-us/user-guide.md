@@ -7,7 +7,7 @@ This guide walks host application developers and headless node operators through
 Add `MyGo-MediaCore` to your Go `1.27.5+` module:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.1.7
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.0
 ```
 
 Every process embedding `MyGo-MediaCore` follows a strict four-step startup order so persisted IDs, SQLite databases, and peer listeners remain consistent:
@@ -15,7 +15,7 @@ Every process embedding `MyGo-MediaCore` follows a strict four-step startup orde
 1. **Freeze process policy (`domain.Install`)**: Call `domain.Install(spec)` once before `core.Open` or any call to `domain.Current()`. Changing `WorkHashPrefix`, `RootHashPrefix`, `Scheme`, `PairPrefix`, or `BundleMagic` on an existing installation would split deterministic IDs or reject existing root markers and backup bundles. If your host registers external metadata adapters, call `fetchcore.InstallCatalog(catalog)` during the same startup phase; by default, only local NFO and poster sidecars are enabled.
 2. **Acquire the data-directory lock (`platform.LockDataDir`)**: Prevents a desktop GUI instance and a `--headless` daemon from opening the same SQLite WAL files or peer port concurrently.
 3. **Open the node (`core.Open`)**: Loads or generates `node.json`, verifies or rolls back any interrupted schema upgrade (`db/.schema-upgrading`), opens `catalog.db`, `media.db`, and `userdata.db`, reconciles stale tasks and file-safety journals, prunes excess `upgrade-backup-*` snapshots beyond `updater.DefaultMaxBackups` (`7`), and starts background file watching and peer listeners when enabled.
-4. **Attach OS credentials and start downloads**: Connect `platform.NewSecretStore("")` via `node.SetSecretStore(&secrets)` and invoke `node.Downloads.Start` once credentials (and Android native bridges on mobile) are ready.
+4. **Attach OS credentials, start overlay networking, and start downloads**: Connect `platform.NewSecretStore("")` via `node.SetSecretStore(&secrets)`, invoke `node.StartNetwork(ctx, core.NetworkOptions{})` after Android native bridges (if any) are registered, and invoke `node.Downloads.Start` once credentials are ready.
 
 ```go
 spec := domain.Default()
@@ -38,6 +38,9 @@ defer node.Close()
 
 secrets := platform.NewSecretStore("")
 node.SetSecretStore(&secrets)
+if err := node.StartNetwork(ctx, core.NetworkOptions{}); err != nil {
+	return err
+}
 if err := node.Downloads.Start(ctx, "Downloads", func() (string, string) {
 	return "Transfers active", "Running background transfers"
 }); err != nil {
@@ -155,22 +158,29 @@ Permanent optimization (`optimizer`) is separate from live playback transcoding:
 
 ## 5. Pairing Devices, Peer Sync, and Multi-Node Backups
 
-### Pairing Over Mutual TLS 1.3
+### Pairing Over Mutual TLS 1.3 and Unified `4x4` MyGo `NodeID`
 
-Enable peer networking with `node.SetRemoteAccess(ctx, true, config.DefaultPeerListenAddr)` (default TCP `0.0.0.0:42891`, optional LAN discovery on UDP `42890`). Pairing uses a short-lived single-use invite code and pins both devices' Ed25519 TLS certificates:
+Enable peer networking with `node.SetRemoteAccess(ctx, true, config.DefaultPeerListenAddr)` (default TCP `0.0.0.0:42891`, optional LAN discovery on UDP `42890`). Every node preserves its legacy 32-hex database primary key (`identity.NodeID`) and Ed25519 mutual TLS 1.3 certificate pinning (`CertSHA256`), while also persisting and exchanging a unified 16-hex MyGo `NodeID` (`node.MyGoNodeIDFormatted()`, displayed in `xxxx xxxx xxxx xxxx` `4x4` format via `MyGo-Network/nodeid`). Existing paired peers automatically backfill `mygo_node_id` on their next authenticated peer request with zero re-pairing.
 
-1. On Device A, call `invite, err := node.CreatePairingInvite(ctx)` (or `POST /api/v1/peers/invite`). The returned URI fits within a `<= 340`-byte QR budget.
-2. On Device B, parse the invite URI with `peer.ParsePairingURIAll` and call `node.PairWithPeerAddrs(ctx, addrs, code, certSHA256)` (or `POST /api/v1/peers/pair`).
+1. On Device A, call `invite, err := node.CreatePairingInvite(ctx)` (or `POST /api/v1/peers/invite`). The returned URI carries the single-use code, pinned fingerprint, ranked endpoints, and optional `mg=` MyGo `NodeID` within the `<= 340`-byte QR budget.
+2. On Device B, parse the invite URI with `peer.ParsePairingURIAll` and call `node.PairWithPeerAddrs(ctx, addrs, code, certSHA256)` (or `POST /api/v1/peers/pair`). Direct manual pairing (`node.PairWithPeer`) accepts a raw IP/host, an `http://` / `https://` / `tcp://` URL, an overlay domain, or a `4x4` MyGo `NodeID` resolvable through the `EasyTier MyGo` App Network Assistant.
 
 ### Endpoint Tiers and Overlay Discovery
 
-Paired devices advertise and store endpoints in three strict priority tiers, automatically filtering out proxy TUN interfaces, container bridges, and RFC 2544 Fake-IP ranges (`198.18.0.0/15`):
+Paired devices advertise and store endpoints in three strict priority tiers, delegating local/remote filtering to `MyGo-Network/netaddr` to exclude proxy TUN interfaces, localized Hyper-V/container/VM bridges, RFC 2544 Fake-IP ranges (`198.18.0.0/15`), `EasyTier MyGo` Fusion sentinels (`100.100.100.1`, `100.100.100.2`, `100.100.100.53`, `fd4d:7947:6f00::/48`), Android cellular CGNAT adapters (`rmnet`/`ccmni`), and bare overlay DNS zones (`et.net`, `<tailnet>.ts.net`, `mygo.internal`):
 
 | Tier | Source | Behavior |
 |---|---|---|
 | **Tier 1** | Local manual override (`node.SetPeerManualAddresses` / `PUT /api/v1/peers/{nodeID}/addresses`) | Highest priority on this device; preserved across re-pairing |
 | **Tier 2** | Peer-shared manual advertise addresses (`node.SetPeerAdvertiseAddrs`) | Pushed over `POST /peer/v1/device/endpoints` when the peer's manual settings change |
-| **Tier 3** | Auto-discovered physical LAN IPs, verified `<host>.local` mDNS, Tailscale `*.ts.net`, and EasyTier `*.et.net` names | Automatically refreshed via `node.RefreshLocalEndpoints` (`POST /api/v1/peers/endpoints/refresh`) and cross-tier failover |
+| **Tier 3** | Auto-discovered LAN IPs, verified `<host>.local` mDNS, Tailscale `*.ts.net`, EasyTier `*.et.net`, standalone `no_tun` EasyTier endpoints, and `EasyTier MyGo` Assistant endpoints (`EndpointSourceBridge`) | Automatically refreshed via `node.RefreshLocalEndpoints` (`POST /api/v1/peers/endpoints/refresh`), live bridge peer updates, and cross-tier failover |
+
+### Overlay Networking: App Network Assistant and Standalone EasyTier
+
+Calling `node.StartNetwork(ctx, opts)` activates two coordinated overlay layers alongside direct IP/LAN discovery (`node.NetworkStatus()` / `GET /api/v1/network/status`):
+
+- **`EasyTier MyGo` App Network Assistant (`node.SetUseAppAssistant` / `PUT /api/v1/network/assistant`, default `true`)**: Connects to `MyGo-Network/bridge`, registers the local mTLS listener (`ServiceRegistration` carrying `mygo_node_id` and non-secret cert prefix), dynamically resolves paired peers by `4x4` `NodeID` across shared EasyTier and Tailscale networks, dials through the assistant's loopback SOCKS5 proxy when running in userspace / Android Mode B, injects forwarded inbound streams directly into TLS 1.3 mTLS, and acquires short-lived `bridge.Lease` references only during active remote streaming, file sync, or download outbox transfers. Enabling the assistant never suppresses direct/auto-synced Channel 3 endpoints: the node continues broadcasting LAN IPs, `.local` mDNS, Tailscale/EasyTier virtual IPs, `*.ts.net`, and `*.et.net` domains (prioritized ahead of `*.mygo.internal` in QR invites) and accepting authenticated mTLS connections from standalone Tailscale/EasyTier peers that do not install `EasyTier MyGo`.
+- **Standalone on-demand `no_tun` EasyTier (`node.UpsertEasyTierProfile`, `SetEasyTierProfileEnabled`, `DeleteEasyTierProfile`, `/api/v1/network/easytier/profiles`)**: On Windows, macOS, and Linux (including headless NAS), enabling a profile downloads and verifies `easytier-core v2.7.2` on demand via `MyGo-Network/etcores` and runs `--no-tun` with an ephemeral `127.0.0.1` SOCKS5 proxy, `--tcp-whitelist` forwarding, and `ET_NETWORK_SECRET` environment isolation (write-only secrets stay in the OS `SecretStore` or a `0600` private file outside `node.json` and SQLite). `MyGo-Network/arbitrator` automatically pauses (`delegatedToAssistant: true`) any standalone profile whose `PublicNetID` overlaps an active `EasyTier MyGo` network and resumes it after a 3-second disconnect debounce. On Android, standalone EasyTier reports `unsupported` (desktop-hosted) and routes overlay traffic via `EasyTier MyGo` or direct/LAN endpoints.
 
 ### Default Paired Grants vs. Symmetric Library Sync
 
@@ -211,6 +221,7 @@ Android applications integrate two `//mygo:native` Kotlin bridges:
   - Hardware AV1/HEVC/H.264 8-bit and 10-bit `MediaCodecList` detection (`Host.Decoders`) fed into `resolver.ClientCaps`.
   - Embedded AndroidX Media3 `ExoPlayerView` with track selection, buffering/position callbacks, fullscreen immersive display-cutout control (`Host.SetImmersive`), player-local gain (`ExoPlayerView.SetVolume` 0–100%), and activity-local brightness (`Host.SystemBrightness`, `Host.SetWindowBrightness` 1–100% or negative to follow system) requiring zero extra system-settings permissions.
   - Android 12+ Material You tonal palettes (`Host.DynamicPalette`), Jetpack Window foldable hinge posture (`Host.WatchPosture`), Keystore-wrapped 32-byte master keys (`Host.MasterKey`), biometric/device-credential prompts (`Host.AuthenticateDevice`), and ZXing camera QR scanning (`Host.ScanQRCode`).
+  - Cross-app MyGo network bridge (`androidhost.RegisterNetworkBridge(host, onNodeIDChanged)`): registers `MyGo-Network/nodeid`, `bridge`, and `netaddr` callbacks backed by `Host.ResolveNodeID`, `Host.WatchNodeID`, `Host.OpenBridgeFD`, and `Host.LinkSnapshotsJSON`. The bundled `AndroidManifest.xml` exports `${applicationId}.mygo.netid` (`MyGoIdentityProvider`, pinned to the four official signing SHA-256 fingerprints in `MyGoCertAllowlist.kt` with lock-free `Earliest-Timestamp Wins` convergence bound to local `ANDROID_ID`) and declares the required `<queries>` entries for `EasyTier MyGo` Binder IPC. Exclude `mygo_node_id.json` and `no_backup` identity files from Android Auto Backup (`android:fullBackupContent` / `android:dataExtractionRules`) so restored devices never clone another device's `NodeID`.
 - **`transferhost.NewHost()`**:
   - Wi-Fi transport state (`Host.WiFi`, `Host.Watch`), active-only foreground transfer notifications (`Host.Foreground`), and user-granted Storage Access Framework archiving (`Host.ChooseTree`, `Host.Archive`).
   - Build **full** packages with a 16 KB-aligned Bionic PIE `aria2c` (`bash tools/build_android_aria2.sh`), or pass `GOFLAGS=-tags=store` to both Go and Gradle for **store** packages that support direct HTTP downloads and mTLS peer delegation without bundling `aria2c`.
@@ -219,4 +230,4 @@ Android applications integrate two `//mygo:native` Kotlin bridges:
 
 - **Pre-upgrade snapshots**: Call `updater.PrepareSafeUpgrade(ctx, node.Store(), dataDir, currentVersion)` before applying an application update, and verify release manifests with `updater.VerifyManifest` and `updater.VerifyArtifactSHA256`. Up to 7 `upgrade-backup-*` snapshots are retained automatically.
 - **Restoring a snapshot**: Close all active `core.Node` / `storage.Store` handles first (or stage a pending restore processed by `core.ApplyPendingDBRestore` at the next startup), then call `storage.RestoreSnapshot(snapshotDir, dataDir)`.
-- **Redacted diagnostics (`GET /api/v1/diagnostics`)**: Call `node.ExportDiagnosticsBundle(ctx)` to collect protocol/database counts, local endpoint tier counts, path-redacted FFmpeg/FFprobe availability, probed AV1 encoder capabilities and scrubbed failure reasons, recent tasks, and recent optimizer jobs without exposing user file paths, titles, or credentials.
+- **Redacted diagnostics (`GET /api/v1/diagnostics`)**: Call `node.ExportDiagnosticsBundle(ctx)` to collect protocol/database counts, local endpoint tier counts, redacted overlay network status (`network`, omitting all EasyTier secrets), path-redacted FFmpeg/FFprobe availability, probed AV1 encoder capabilities and scrubbed failure reasons, recent tasks, and recent optimizer jobs without exposing user file paths, titles, or credentials.

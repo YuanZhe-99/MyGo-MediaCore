@@ -16,9 +16,9 @@ the user's message as the change request: plan, implement, verify, report.
 2. **Before any edit, run pre-flight checks — every time, not only for releases:**
    - `git fetch` every remote (`origin` and `github`) and check whether the local branch is behind
      or diverged. Resolve any divergence before starting.
-   - Check the latest stable Go release, the latest upstream `github.com/egoist/mygo` tag, and
-     `github.com/YuanZhe-99/MyGo-UI` (`GOWORK=off go list -m -u all`). Repeat both checks right
-     before a release commit.
+   - Check the latest stable Go release, the latest upstream `github.com/egoist/mygo` tag,
+     `github.com/YuanZhe-99/MyGo-UI`, and `github.com/YuanZhe-99/MyGo-Network`
+     (`GOWORK=off go list -m -u all`). Repeat both checks right before a release commit.
 3. **Read in order** per [Reading order](#reading-order). Plan non-trivial work in `PLAN.md` and
    delete finished items as soon as they land.
 4. **Keep changes scoped.** Preserve unrelated work in the tree.
@@ -227,11 +227,11 @@ Do not change any of these invariants without explicit confirmation from the use
   scheduler. Credentials live in `platform.SecretStore`; logs, diagnostics
   (`Node.ExportDiagnosticsBundle`), and notifications scrub filesystem paths and secrets.
 - **External tools and AGPL-3.0-only boundary.** This module is licensed under **AGPL-3.0-only**.
-  FFmpeg/FFprobe and aria2 execute strictly as separate child processes; desktop installers
-  (`ffmpegbin.Install`, `download.Install`) download pinned, SHA-256- and header-verified archives
-  into private `<dataDir>/bin` only upon explicit user request, and Android `-tags=store` builds
-  exclude `aria2c`. Record upstream notices and preserve license boundaries in
-  `THIRD_PARTY_NOTICES.md`.
+  FFmpeg/FFprobe, aria2, and optional standalone `easytier-core`/`easytier-cli` execute strictly as
+  separate child processes; desktop installers (`ffmpegbin.Install`, `download.Install`, and
+  `MyGo-Network/etcores`) download pinned, SHA-256-verified archives on demand only upon explicit
+  user request, and Android `-tags=store` builds exclude `aria2c`. Record upstream notices and
+  preserve license boundaries in `THIRD_PARTY_NOTICES.md`.
 
 ## Verification
 
@@ -248,6 +248,7 @@ go test -race -timeout=45m ./...
 CGO_ENABLED=0 go test ./...
 go run ./tools/checkdocs
 go tool mygo vet .
+go tool mygo native check ./androidhost
 ```
 
 - Use a CGO-supported target (such as Linux x64/ARM64, macOS, or Windows x64) for `-race`; allow 45
@@ -296,7 +297,8 @@ files.
   tracked files, commit messages, and reports. Never write the raw private hostname or port.
 - **Never commit:** private hosts or ports, credentials, signing keys, TLS identities, user media or
   databases, machine-specific paths, `.dev/`, `build/`, `dist/`, or fetched runtime binaries
-  (`ffmpeg`, `ffprobe`, `aria2c`).
+  (`ffmpeg`, `ffprobe`, `aria2c`, `easytier-core`, `easytier-cli`).
 - **Licensing:** MyGo-MediaCore is **AGPL-3.0-only** (`LICENSE`). Never copy code from incompatible
-  licenses. Keep MIT (`MyGo`, `MyGo-UI`), BSD-3-Clause, Apache-2.0, and separate external program
-  notices accurate in `THIRD_PARTY_NOTICES.md` and `doc/*/third-party.md`.
+  licenses. Keep MIT (`MyGo`, `MyGo-UI`, `MyGo-Network`, `MyGo-Helper`), BSD-3-Clause, Apache-2.0,
+  and separate external program notices accurate in `THIRD_PARTY_NOTICES.md` and
+  `doc/*/third-party.md`.

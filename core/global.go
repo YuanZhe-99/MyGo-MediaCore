@@ -33,11 +33,17 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 		return 0, err
 	}
 	localName := strings.TrimSpace(n.Config().DisplayName)
-	manifest, err := peer.FetchCatalogManifestWithName(ctx, n.peerID, localName, rec)
+	pid := n.PeerIdentity()
+	manifest, err := peer.FetchCatalogManifestWithName(ctx, pid, localName, rec)
 	if err != nil && len(rec.EffectiveAddresses()) > 1 {
-		if info, perr := peer.PingPeerInfoWithName(ctx, n.peerID, localName, rec); perr == nil {
+		if info, perr := peer.PingPeerInfoWithName(ctx, pid, localName, rec); perr == nil {
 			if n.applyPeerDisplayName(ctx, peerNodeID, rec.DisplayName, info.DisplayName) {
 				rec.DisplayName = strings.TrimSpace(info.DisplayName)
+			}
+			if info.MyGoNodeID != "" {
+				if changed, uerr := n.store.UpdatePeerMyGoNodeID(ctx, peerNodeID, info.MyGoNodeID); uerr == nil && changed {
+					n.onBridgePeersUpdated(nil, nil)
+				}
 			}
 			if localName != "" && info.NameHeaderSeen {
 				n.markDisplayNameAnnounced(peerNodeID, localName)
@@ -48,7 +54,7 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 			_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, info.MatchedAddr, info.ProbeResults, info.CertMismatchAddrs)
 			if info.MatchedAddr != "" && info.MatchedAddr != rec.Address {
 				rec.Address = info.MatchedAddr
-				manifest, err = peer.FetchCatalogManifestWithName(ctx, n.peerID, localName, rec)
+				manifest, err = peer.FetchCatalogManifestWithName(ctx, pid, localName, rec)
 			}
 		} else if len(info.CertMismatchAddrs) > 0 {
 			_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, "", info.ProbeResults, info.CertMismatchAddrs)
@@ -64,6 +70,11 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 		_ = n.store.SetPeerOnline(ctx, peerNodeID, false)
 		n.notify()
 		return 0, err
+	}
+	if manifest.MyGoNodeID != "" {
+		if changed, uerr := n.store.UpdatePeerMyGoNodeID(ctx, peerNodeID, manifest.MyGoNodeID); uerr == nil && changed {
+			n.onBridgePeersUpdated(nil, nil)
+		}
 	}
 	if len(manifest.AdvertisedEndpoints) > 0 {
 		n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, rec.Address, manifest.AdvertisedEndpoints)

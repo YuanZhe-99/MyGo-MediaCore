@@ -19,6 +19,23 @@ import (
 // listener when remote access is enabled without an explicit override.
 const DefaultPeerListenAddr = "0.0.0.0:42891"
 
+// DefaultEasyTierPeer is the default public bootstrap relay used when a
+// standalone EasyTier network profile specifies no custom peer servers.
+const DefaultEasyTierPeer = "tcp://public.easytier.top:11010"
+
+// EasyTierProfile stores non-secret metadata for one user-configured standalone
+// EasyTier mesh network in node.json.
+// Notes: network secrets are write-only and never stored in node.json; PublicNetID
+// holds the non-reversible netkey.PublicID() digest used for assistant arbitration.
+type EasyTierProfile struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	HasSecret   bool     `json:"hasSecret,omitempty"`
+	PublicNetID string   `json:"publicNetId,omitempty"`
+	Peers       []string `json:"peers,omitempty"`
+	Enabled     bool     `json:"enabled"`
+}
+
 // Default device-local AV1 optimizer and peer sync settings used when a field
 // is omitted or unset in node.json.
 const (
@@ -38,26 +55,29 @@ const (
 // enabled by the user). AV1 hardware/scheduling knobs and sync policy overrides
 // below are strictly device-local and never synced to peers.
 type NodeConfig struct {
-	NodeID                 identity.NodeID `json:"nodeId"`
-	DisplayName            string          `json:"displayName"`
-	RemoteAccessEnabled    bool            `json:"remoteAccessEnabled"`
-	ListenAddr             string          `json:"listenAddr"`
-	PeerListenAddr         string          `json:"peerListenAddr"`
-	PeerAdvertiseAddrs     []string        `json:"peerAdvertiseAddrs,omitempty"`
-	PrivacyBlur            bool            `json:"privacyBlur"`
-	HideTitles             bool            `json:"hideTitles"`
-	PlayerInWindow         bool            `json:"playerInWindow"`
-	AV1MaxThreads          int             `json:"av1MaxThreads,omitempty"`
-	AV1OnlyOnAC            bool            `json:"av1OnlyOnAc,omitempty"`
-	AV1OnlyWhenIdle        bool            `json:"av1OnlyWhenIdle,omitempty"`
-	AV1MinFreeGB           int             `json:"av1MinFreeGb,omitempty"`
-	AV1DeviceMigrated      bool            `json:"av1DeviceMigrated,omitempty"`
-	FFmpegPath             string          `json:"ffmpegPath,omitempty"`
-	SyncDeleteRecoveryDays *int            `json:"syncDeleteRecoveryDays,omitempty"`
-	SyncPauseWhilePlaying  *bool           `json:"syncPauseWhilePlaying,omitempty"`
-	SyncRateLimitBps       int64           `json:"syncRateLimitBps,omitempty"`
-	FetchSpeed             string          `json:"fetchSpeed,omitempty"`
-	FetchBackgroundEnabled *bool           `json:"fetchBackgroundEnabled,omitempty"`
+	NodeID                 identity.NodeID   `json:"nodeId"`
+	MyGoNodeID             string            `json:"mygoNodeId,omitempty"`
+	DisplayName            string            `json:"displayName"`
+	RemoteAccessEnabled    bool              `json:"remoteAccessEnabled"`
+	ListenAddr             string            `json:"listenAddr"`
+	PeerListenAddr         string            `json:"peerListenAddr"`
+	PeerAdvertiseAddrs     []string          `json:"peerAdvertiseAddrs,omitempty"`
+	UseAppAssistant        *bool             `json:"useAppAssistant,omitempty"`
+	EasyTierProfiles       []EasyTierProfile `json:"easytierProfiles,omitempty"`
+	PrivacyBlur            bool              `json:"privacyBlur"`
+	HideTitles             bool              `json:"hideTitles"`
+	PlayerInWindow         bool              `json:"playerInWindow"`
+	AV1MaxThreads          int               `json:"av1MaxThreads,omitempty"`
+	AV1OnlyOnAC            bool              `json:"av1OnlyOnAc,omitempty"`
+	AV1OnlyWhenIdle        bool              `json:"av1OnlyWhenIdle,omitempty"`
+	AV1MinFreeGB           int               `json:"av1MinFreeGb,omitempty"`
+	AV1DeviceMigrated      bool              `json:"av1DeviceMigrated,omitempty"`
+	FFmpegPath             string            `json:"ffmpegPath,omitempty"`
+	SyncDeleteRecoveryDays *int              `json:"syncDeleteRecoveryDays,omitempty"`
+	SyncPauseWhilePlaying  *bool             `json:"syncPauseWhilePlaying,omitempty"`
+	SyncRateLimitBps       int64             `json:"syncRateLimitBps,omitempty"`
+	FetchSpeed             string            `json:"fetchSpeed,omitempty"`
+	FetchBackgroundEnabled *bool             `json:"fetchBackgroundEnabled,omitempty"`
 }
 
 // NormalizeSyncDeleteRecoveryDays clamps a recovery retention window to the
@@ -150,6 +170,15 @@ func (c NodeConfig) EffectiveSyncRateLimitBps() int64 {
 		return 0
 	}
 	return c.SyncRateLimitBps
+}
+
+// EffectiveUseAppAssistant reports whether EasyTier MyGo App Network Assistant
+// integration is enabled on this device, defaulting to true when unset (nil).
+func (c NodeConfig) EffectiveUseAppAssistant() bool {
+	if c.UseAppAssistant == nil {
+		return true
+	}
+	return *c.UseAppAssistant
 }
 
 // DefaultDataDir returns the per-user configuration and database directory for
@@ -259,6 +288,9 @@ func Save(dir string, cfg NodeConfig) error {
 }
 
 func normalizeDeviceFields(cfg *NodeConfig) {
+	if cfg.MyGoNodeID != "" {
+		cfg.MyGoNodeID = identity.NormalizeMyGoNodeID(cfg.MyGoNodeID)
+	}
 	if cfg.AV1MaxThreads < 0 {
 		cfg.AV1MaxThreads = 0
 	}
@@ -274,6 +306,35 @@ func normalizeDeviceFields(cfg *NodeConfig) {
 	}
 	if strings.TrimSpace(cfg.FetchSpeed) != "" {
 		cfg.FetchSpeed = NormalizeFetchSpeed(cfg.FetchSpeed)
+	}
+	if len(cfg.EasyTierProfiles) > 0 {
+		clean := make([]EasyTierProfile, 0, len(cfg.EasyTierProfiles))
+		seen := map[string]bool{}
+		for _, p := range cfg.EasyTierProfiles {
+			p.ID = strings.TrimSpace(p.ID)
+			p.Name = strings.TrimSpace(p.Name)
+			p.PublicNetID = strings.ToLower(strings.TrimSpace(p.PublicNetID))
+			if p.ID == "" || p.Name == "" || seen[p.ID] {
+				continue
+			}
+			seen[p.ID] = true
+			var peers []string
+			seenPeer := map[string]bool{}
+			for _, rawPeer := range p.Peers {
+				u := strings.TrimSpace(rawPeer)
+				if u == "" {
+					continue
+				}
+				k := strings.ToLower(u)
+				if !seenPeer[k] {
+					seenPeer[k] = true
+					peers = append(peers, u)
+				}
+			}
+			p.Peers = peers
+			clean = append(clean, p)
+		}
+		cfg.EasyTierProfiles = clean
 	}
 }
 

@@ -22,10 +22,11 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 )
 
-// Identity holds one node's persistent Ed25519 TLS 1.3 certificate and its
-// public SHA-256 DER fingerprint.
+// Identity holds one node's persistent Ed25519 TLS 1.3 certificate, its
+// public SHA-256 DER fingerprint, and its optional unified 16-hex MyGo NodeID.
 type Identity struct {
 	NodeID      identity.NodeID
+	MyGoNodeID  string
 	Certificate tls.Certificate
 	CertDER     []byte
 	CertSHA256  string

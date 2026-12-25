@@ -1,5 +1,15 @@
 # 版本历史
 
+## v0.2.0
+
+在 `identity`、`config`、`storage`、`peer`、`streaming`、`core`、`server` 与 `androidhost` 中全面集成 `github.com/YuanZhe-99/MyGo-Network v0.1.4`，新增统一 `4x4` MyGo `NodeID` 身份、`EasyTier MyGo` 应用网络助手协同、桌面端按需独立 `no_tun` EasyTier 组网、共享组网仲裁以及 Android 跨应用 Binder/ContentProvider 网络桥接（完整保留既有 32 位十六进制 `identity.NodeID` 数据库主键与 Ed25519 TLS 1.3 `CertSHA256` 证书钉扎，无缝升级零重配对）。
+
+新增 `media.db` 第 22 步迁移：为 `paired_peers` 增加带部分索引的 `mygo_node_id` 字段，并在迁移与读取阶段自动清理历史残留的融合哨兵地址（`100.100.100.1`、`100.100.100.2`、`100.100.100.53`、`fd4d:7947:6f00::/48`）、RFC 2544 Fake-IP（`198.18.0.0/15`）、链路本地地址 `169.254.0.0/16` 及裸组网 DNS 后缀（`et.net`、`<tailnet>.ts.net`、`mygo.internal`）；同步新增 `EndpointSourceBridge`、`*.mygo.internal` 端点类型识别与 `NormalizePeerAddress` 对 `tcp://` URL 的前缀清理。新增 `identity` 辅助函数（`LocalMyGoNodeID`、`NormalizeMyGoNodeID`、`FormatMyGoNodeID`、`ValidMyGoNodeID`）、对等请求头 `X-MyGo-Node-ID` 交换与既有配对设备自动回填 `mygo_node_id`、`<= 340` 字节二维码预算内的可选 `mg=` 参数、`Node.PairWithPeer` 对 `4x4` `NodeID` 与 URL 的直连配对解析，以及运行时 `NodeID` 收敛热更新（`Node.UpdateMyGoNodeID`、`Node.RefreshMyGoNodeID`）。
+
+将 `peer/netaddr.go` 与双向 TLS 拨号迁移至 `MyGo-Network/netaddr` 与 `MyGo-Network/dialer`（统一过滤代理 TUN、本地化 Hyper-V/容器/虚拟机网桥、融合哨兵、Android 蜂窝 CGNAT `rmnet`/`ccmni`、Fake-IP 段与裸组网 DNS 后缀）。新增 `peer.NetworkManager`（由 `Node.StartNetwork` 与 `/api/v1/network/*` 接口接入），协同管理三层连通能力：（1）`EasyTier MyGo` 应用网络助手（`MyGo-Network/bridge`），支持 `ServiceRegistration` 服务注册、跨共享 EasyTier 与 Tailscale 网络按 `4x4` `NodeID` 实时解析对端、用户态 / Android Mode B 下经回环 SOCKS5 出站拨号、通过 `Server.InjectRawConn` 将 `bridge.ListenInbound` 入站流直接注入 TLS 1.3 mTLS 监听器，以及仅在活跃远端播放（`streaming.Manager.SetLeaseAcquireFunc`）、文件同步与下载待发投递期间持有短时 `bridge.Lease` 租约；（2）桌面端按需内置独立 `no_tun` EasyTier（`MyGo-Network/etcores` `v2.7.2`），使用只写 `SecretStore` / `0600` 私有回退存储、`ET_NETWORK_SECRET` 环境变量隔离、临时回环 SOCKS5 与 `--tcp-whitelist`、同时通告 `<hostname>.et.net` 与虚拟 IPv4，并由 `MyGo-Network/arbitrator` 按 `PublicNetID` 冲突自动委托暂停（含 3 秒断连防抖恢复），Android 上明确报告为仅桌面端托管（`unsupported`）；（3）保留既有三梯队直连 IP 与局域网端点。同步在 `DiagnosticsBundle.Network` 中输出脱敏组网状态。
+
+扩展 `androidhost`，新增 `MyGoCertAllowlist.kt`（预置四枚官方签名 SHA-256 指纹白名单）、导出 `${applicationId}.mygo.netid` 的 `MyGoIdentityProvider.kt`（双重发现、无锁 IPC、`Binder.clearCallingIdentity()`、绑定本机 `ANDROID_ID` 的双向 `最早时间戳胜出` 收敛、`onConverged` 与 `onActivityResumed` 刷新）、`MyGoBridgeClient.kt`（Binder `Os.socketpair` 文件描述符）、`MyGoNetworkSnapshot.kt`（`ConnectivityManager` 链路快照）、合并清单 `<queries>` 与 `<provider>`、重新生成的 `//mygo:native` 绑定（`ResolveNodeID`、`WatchNodeID`、`OpenBridgeFD`、`LinkSnapshotsJSON`）以及 `androidhost.RegisterNetworkBridge`。新增 `MyGo-Network v0.1.4` 依赖；已核对 Go `1.27.5`、MyGo `v1.0.0-beta.16` 与 `MyGo-UI v0.1.2`，版本未变。
+
 ## v0.1.12
 
 修复 `core` 中 `TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe` 在 `-race` 与 `CGO_ENABLED=0` 下的后台协程竞态：新增内部 `Node.pairSyncDone` 计数等待双端首次配对异步 `syncNewPeerAsync` 完成后再执行显式故障切换推送断言，为测试模拟时钟加上互斥锁，并使用已关闭的临时回环端口构造故障切换地址。已核对 Go `1.27.5`、MyGo `v1.0.0-beta.16` 与 `MyGo-UI v0.1.2`，版本未变。

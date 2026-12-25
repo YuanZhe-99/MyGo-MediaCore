@@ -21,6 +21,7 @@ const DefaultDiscoveryPort = 42890
 type DiscoveredPeer struct {
 	ProtocolVersion int             `json:"protocolVersion"`
 	NodeID          identity.NodeID `json:"nodeId"`
+	MyGoNodeID      string          `json:"mygoNodeId,omitempty"`
 	DisplayName     string          `json:"displayName"`
 	PeerAddr        string          `json:"peerAddr"`
 	CertSHA256      string          `json:"certSha256"`
@@ -31,14 +32,15 @@ type DiscoveredPeer struct {
 // Discovery runs lightweight UDP LAN announcements strictly while remote access
 // is enabled. It stops and closes its socket immediately when stopped.
 type Discovery struct {
-	mu      sync.Mutex
-	localID Identity
-	name    string
-	port    int
-	addrFn  func() string
-	cancel  context.CancelFunc
-	conn    *net.UDPConn
-	seen    map[identity.NodeID]DiscoveredPeer
+	mu         sync.Mutex
+	localID    Identity
+	mygoNodeID string
+	name       string
+	port       int
+	addrFn     func() string
+	cancel     context.CancelFunc
+	conn       *net.UDPConn
+	seen       map[identity.NodeID]DiscoveredPeer
 }
 
 // NewDiscovery constructs a LAN Discovery service for localID.
@@ -47,11 +49,12 @@ func NewDiscovery(localID Identity, displayName string, port int, addrFn func() 
 		port = DefaultDiscoveryPort
 	}
 	return &Discovery{
-		localID: localID,
-		name:    displayName,
-		port:    port,
-		addrFn:  addrFn,
-		seen:    map[identity.NodeID]DiscoveredPeer{},
+		localID:    localID,
+		mygoNodeID: identity.NormalizeMyGoNodeID(localID.MyGoNodeID),
+		name:       displayName,
+		port:       port,
+		addrFn:     addrFn,
+		seen:       map[identity.NodeID]DiscoveredPeer{},
 	}
 }
 
@@ -59,6 +62,14 @@ func NewDiscovery(localID Identity, displayName string, port int, addrFn func() 
 func (d *Discovery) SetDisplayName(name string) {
 	d.mu.Lock()
 	d.name = strings.TrimSpace(name)
+	d.mu.Unlock()
+}
+
+// SetMyGoNodeID updates the unified 16-hex MyGo NodeID broadcast in LAN discovery beacons.
+func (d *Discovery) SetMyGoNodeID(id string) {
+	norm := identity.NormalizeMyGoNodeID(id)
+	d.mu.Lock()
+	d.mygoNodeID = norm
 	d.mu.Unlock()
 }
 
@@ -136,6 +147,7 @@ func (d *Discovery) readLoop(ctx context.Context, conn *net.UDPConn) {
 		if host, port, err := net.SplitHostPort(msg.PeerAddr); err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
 			msg.PeerAddr = net.JoinHostPort(raddr.IP.String(), port)
 		}
+		msg.MyGoNodeID = identity.NormalizeMyGoNodeID(msg.MyGoNodeID)
 		msg.LastSeen = time.Now().UTC()
 		d.mu.Lock()
 		d.seen[msg.NodeID] = msg
@@ -155,10 +167,12 @@ func (d *Discovery) announceLoop(ctx context.Context, conn *net.UDPConn) {
 		}
 		d.mu.Lock()
 		name := d.name
+		mygoID := d.mygoNodeID
 		d.mu.Unlock()
 		b, _ := json.Marshal(DiscoveredPeer{
 			ProtocolVersion: PeerProtocolVersion,
 			NodeID:          d.localID.NodeID,
+			MyGoNodeID:      mygoID,
 			DisplayName:     name,
 			PeerAddr:        addr,
 			CertSHA256:      d.localID.CertSHA256,

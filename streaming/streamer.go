@@ -59,6 +59,7 @@ type Manager struct {
 	bodyIdleTimeout       time.Duration
 	peerLookup            func(context.Context, identity.NodeID) (storage.PairedPeer, bool)
 	onPeerAddrMatched     func(context.Context, identity.NodeID, string)
+	leaseAcquire          func(reason string) func()
 }
 
 type peerHTTPClient struct {
@@ -89,6 +90,14 @@ func (m *Manager) SetPeerLookup(fn func(context.Context, identity.NodeID) (stora
 func (m *Manager) SetOnPeerAddrMatched(fn func(context.Context, identity.NodeID, string)) {
 	m.mu.Lock()
 	m.onPeerAddrMatched = fn
+	m.mu.Unlock()
+}
+
+// SetLeaseAcquireFunc registers an optional transfer-lease callback invoked
+// when remote playback streams start and released immediately when they end.
+func (m *Manager) SetLeaseAcquireFunc(fn func(reason string) func()) {
+	m.mu.Lock()
+	m.leaseAcquire = fn
 	m.mu.Unlock()
 }
 
@@ -243,9 +252,17 @@ func (m *Manager) beginStream(parent context.Context, ticketID string) (Ticket, 
 		m.activeStreams[peerKey] = byID
 	}
 	byID[sid] = cancel
+	leaseFn := m.leaseAcquire
 	m.mu.Unlock()
+	var releaseLease func()
+	if !t.IsLocal && leaseFn != nil {
+		releaseLease = leaseFn("remote-stream")
+	}
 	cleanup := func() {
 		cancel()
+		if releaseLease != nil {
+			releaseLease()
+		}
 		m.mu.Lock()
 		if cur := m.activeStreams[peerKey]; cur != nil {
 			delete(cur, sid)

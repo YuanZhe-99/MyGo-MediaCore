@@ -18,6 +18,7 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/safefs"
+	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 )
 
 // Peer device kinds and per-library sync modes.
@@ -42,9 +43,10 @@ const (
 	EndpointKindWAN       = "wan"
 
 	// Endpoint provenance sources distinguishing Tier 1 (local_manual),
-	// Tier 2 (peer_manual), and Tier 3 (peer_auto / lan_discovery / local_ptr).
+	// Tier 2 (peer_manual), and Tier 3 (bridge / lan_discovery / local_ptr / peer_auto).
 	EndpointSourceLocalManual  = "local_manual"
 	EndpointSourcePeerManual   = "peer_manual"
+	EndpointSourceBridge       = "bridge"
 	EndpointSourcePeerAuto     = "peer_auto"
 	EndpointSourceLANDiscovery = "lan_discovery"
 	EndpointSourceLocalPTR     = "local_ptr"
@@ -69,76 +71,38 @@ type PeerEndpoint struct {
 // (198.18.0.0/15), commonly allocated to local proxy TUN adapters and Fake-IP
 // DNS pools (Clash, Mihomo, Surge, Sing-box).
 func IsFakeIP(ip net.IP) bool {
-	v4 := ip.To4()
-	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+	return netaddr.IsFakeIP(ip)
 }
 
 // IsCGNATIP reports whether ip falls within RFC 6598 shared address space
 // (100.64.0.0/10), used by Tailscale and other overlay mesh networks.
 func IsCGNATIP(ip net.IP) bool {
-	v4 := ip.To4()
-	return v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+	return netaddr.IsCGNATIP(ip)
 }
 
 // IsMagicDNSServiceIP reports whether ip is a device-local overlay DNS service
 // address (Tailscale 100.100.100.100 or EasyTier 100.100.100.101).
 func IsMagicDNSServiceIP(ip net.IP) bool {
-	v4 := ip.To4()
-	return v4 != nil && v4[0] == 100 && v4[1] == 100 && v4[2] == 100 && (v4[3] == 100 || v4[3] == 101)
+	return netaddr.IsMagicDNSServiceIP(ip)
 }
 
 // IsInvalidProxyOrReservedIP reports whether ip is non-routable, proxy
-// Fake-IP/TUN, overlay service-local, link-local, documentation, or reserved
-// space that must never be auto-advertised or stored as an automatic peer IP.
-// Notes: Loopback (127.0.0.0/8, ::1) is checked separately via ip.IsLoopback()
-// so explicit localhost test bindings continue to work.
+// Fake-IP/TUN, an EasyTier MyGo Fusion/DNS sentinel (100.100.100.1,
+// 100.100.100.2, 100.100.100.53, 100.100.100.100, 100.100.100.101,
+// fd4d:7947:6f00::/48, 169.254.53.53, 127.0.0.153), link-local, documentation,
+// or reserved space that must never be auto-advertised or stored as an
+// automatic peer IP.
+// Notes: Loopback (127.0.0.1, ::1) is checked separately via ip.IsLoopback()
+// (while 127.0.0.153 is rejected as an internal DNS sentinel).
 func IsInvalidProxyOrReservedIP(ip net.IP) bool {
-	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		if IsFakeIP(v4) || IsMagicDNSServiceIP(v4) {
-			return true
-		}
-		if v4[0] == 0 || v4[0] >= 240 {
-			return true
-		}
-		if v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2) {
-			return true
-		}
-		if v4[0] == 198 && v4[1] == 51 && v4[2] == 100 {
-			return true
-		}
-		if v4[0] == 203 && v4[1] == 0 && v4[2] == 113 {
-			return true
-		}
-		return false
-	}
-	v6 := ip.To16()
-	if v6 == nil {
-		return true
-	}
-	// 2001:db8::/32 (documentation)
-	if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x0d && v6[3] == 0xb8 {
-		return true
-	}
-	// 100::/64 (discard-only)
-	if v6[0] == 0x01 && v6[1] == 0x00 && v6[2] == 0 && v6[3] == 0 && v6[4] == 0 && v6[5] == 0 && v6[6] == 0 && v6[7] == 0 {
-		return true
-	}
-	// 64:ff9b::/96 (NAT64 well-known prefix)
-	if v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xff && v6[3] == 0x9b &&
-		v6[4] == 0 && v6[5] == 0 && v6[6] == 0 && v6[7] == 0 && v6[8] == 0 && v6[9] == 0 && v6[10] == 0 && v6[11] == 0 {
-		return true
-	}
-	// 2001::/32 (Teredo) and 2002::/16 (6to4)
-	if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x00 && v6[3] == 0x00 {
-		return true
-	}
-	if v6[0] == 0x20 && v6[1] == 0x02 {
-		return true
-	}
-	return false
+	return netaddr.IsInvalidProxyOrReservedIP(ip)
+}
+
+// IsBareOverlayZone reports whether host is a bare DNS zone suffix (such as
+// "et.net", "ts.net", "mygo.internal", "local", or a 3-label "<tailnet>.ts.net"
+// suffix) rather than a connectable host FQDN.
+func IsBareOverlayZone(host string) bool {
+	return netaddr.IsBareOverlayZone(host)
 }
 
 // IsPeerHostname reports whether addr's host portion is a DNS/mDNS hostname
@@ -176,7 +140,8 @@ func IsLoopbackPeerAddress(addr string) bool {
 }
 
 // IsInvalidProxyOrReservedAddress reports whether addr is a literal IP in a
-// proxy Fake-IP, overlay service, link-local, or reserved range.
+// proxy Fake-IP, EasyTier MyGo Fusion sentinel, link-local, or reserved range,
+// or a bare overlay DNS zone suffix rather than a connectable host FQDN.
 func IsInvalidProxyOrReservedAddress(addr string) bool {
 	norm := NormalizePeerAddress(addr)
 	if norm == "" {
@@ -189,7 +154,7 @@ func IsInvalidProxyOrReservedAddress(addr string) bool {
 	if ip := net.ParseIP(host); ip != nil {
 		return IsInvalidProxyOrReservedIP(ip)
 	}
-	return false
+	return IsBareOverlayZone(host)
 }
 
 // InferEndpointKind classifies a normalized peer address into one of the
@@ -209,7 +174,7 @@ func InferEndpointKind(addr string) string {
 		return EndpointKindMDNS
 	case strings.HasSuffix(lh, ".ts.net"):
 		return EndpointKindTailscale
-	case strings.HasSuffix(lh, ".et.net"):
+	case strings.HasSuffix(lh, ".et.net"), strings.HasSuffix(lh, ".mygo.internal"):
 		return EndpointKindEasyTier
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -254,6 +219,8 @@ func NormalizeEndpointSource(source string) string {
 		return EndpointSourceLocalManual
 	case EndpointSourcePeerManual:
 		return EndpointSourcePeerManual
+	case EndpointSourceBridge:
+		return EndpointSourceBridge
 	case EndpointSourcePeerAuto:
 		return EndpointSourcePeerAuto
 	case EndpointSourceLANDiscovery:
@@ -292,14 +259,16 @@ func endpointSourceRank(source string) int {
 		return 0
 	case EndpointSourcePeerManual:
 		return 1
-	case EndpointSourceLANDiscovery:
+	case EndpointSourceBridge:
 		return 2
-	case EndpointSourceLocalPTR:
+	case EndpointSourceLANDiscovery:
 		return 3
-	case EndpointSourcePeerAuto:
+	case EndpointSourceLocalPTR:
 		return 4
-	default:
+	case EndpointSourcePeerAuto:
 		return 5
+	default:
+		return 6
 	}
 }
 
@@ -391,6 +360,8 @@ func NormalizePeerAddress(raw string) string {
 		s = s[8:]
 	} else if strings.HasPrefix(ls, "http://") {
 		s = s[7:]
+	} else if strings.HasPrefix(ls, "tcp://") {
+		s = s[6:]
 	}
 	if slash := strings.IndexByte(s, '/'); slash >= 0 {
 		s = s[:slash]
@@ -489,6 +460,7 @@ func encodePeerAddressesJSON(addrs []string) string {
 // Tier 3 (auto-discovered/synced) endpoints.
 type PairedPeer struct {
 	NodeID             identity.NodeID `json:"nodeId"`
+	MyGoNodeID         string          `json:"mygoNodeId,omitempty"`
 	DisplayName        string          `json:"displayName"`
 	Address            string          `json:"address"`
 	Addresses          []string        `json:"addresses,omitempty"`
@@ -506,6 +478,12 @@ type PairedPeer struct {
 	Online             bool            `json:"online"`
 	LastSeq            int64           `json:"lastSeq"`
 	SyncedWorks        int             `json:"syncedWorks"`
+}
+
+// MyGoNodeIDFormatted returns the peer's unified 64-bit MyGo NodeID formatted
+// as four space-separated 4-hex blocks ("xxxx xxxx xxxx xxxx"), or "" if unknown.
+func (p PairedPeer) MyGoNodeIDFormatted() string {
+	return identity.FormatMyGoNodeID(p.MyGoNodeID)
 }
 
 // EndpointTier returns the priority tier for addr on this peer:
@@ -684,7 +662,7 @@ func inferDeviceKind(deviceKind, platform string) string {
 	return DeviceKindDesktop
 }
 
-const pairedPeerCols = `node_id, display_name, address, addresses_json, manual_addresses_json, remote_endpoints_json, cert_sha256, platform, device_kind, can_sync_userdata, user_id, granted_perm_version, last_rtt_ms, paired_at, last_seen_at`
+const pairedPeerCols = `node_id, mygo_node_id, display_name, address, addresses_json, manual_addresses_json, remote_endpoints_json, cert_sha256, platform, device_kind, can_sync_userdata, user_id, granted_perm_version, last_rtt_ms, paired_at, last_seen_at`
 
 func scanPairedPeer(scan func(dest ...any) error) (PairedPeer, error) {
 	var p PairedPeer
@@ -692,16 +670,24 @@ func scanPairedPeer(scan func(dest ...any) error) (PairedPeer, error) {
 	var canUD int
 	var pairedAt, lastSeen int64
 	if err := scan(
-		&p.NodeID, &p.DisplayName, &p.Address, &addrsJSON, &manualJSON, &remoteJSON, &p.CertSHA256, &p.Platform, &p.DeviceKind, &canUD, &p.UserID, &p.GrantedPermVersion, &p.LastRTTMs, &pairedAt, &lastSeen,
+		&p.NodeID, &p.MyGoNodeID, &p.DisplayName, &p.Address, &addrsJSON, &manualJSON, &remoteJSON, &p.CertSHA256, &p.Platform, &p.DeviceKind, &canUD, &p.UserID, &p.GrantedPermVersion, &p.LastRTTMs, &pairedAt, &lastSeen,
 	); err != nil {
 		return PairedPeer{}, err
 	}
-	p.ManualAddresses = decodePeerAddressesJSON(manualJSON)
+	p.MyGoNodeID = identity.NormalizeMyGoNodeID(p.MyGoNodeID)
+	p.ManualAddresses = sanitizeSavedManualAddresses(decodePeerAddressesJSON(manualJSON))
 	p.RemoteEndpoints = decodePeerEndpointsJSON(remoteJSON)
 	if len(p.ManualAddresses) > 0 || len(p.RemoteEndpoints) > 0 {
 		p.Addresses = p.RankedEffectiveAddresses()
 	} else {
-		p.Addresses = MergePeerAddresses(decodePeerAddressesJSON(addrsJSON), []string{p.Address})
+		raw := MergePeerAddresses(decodePeerAddressesJSON(addrsJSON), []string{p.Address})
+		p.Addresses = sanitizeSavedManualAddresses(raw)
+	}
+	if p.Address != "" && IsInvalidProxyOrReservedAddress(p.Address) {
+		p.Address = ""
+		if len(p.Addresses) > 0 {
+			p.Address = p.Addresses[0]
+		}
 	}
 	p.CanSyncUserdata = canUD != 0
 	p.PairedAt = time.Unix(pairedAt, 0).UTC()
@@ -709,6 +695,77 @@ func scanPairedPeer(scan func(dest ...any) error) (PairedPeer, error) {
 		p.LastSeenAt = time.Unix(lastSeen, 0).UTC()
 	}
 	return p, nil
+}
+
+func sanitizeSavedManualAddresses(addrs []string) []string {
+	if len(addrs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		norm := NormalizePeerAddress(a)
+		if norm == "" || IsInvalidProxyOrReservedAddress(norm) {
+			continue
+		}
+		out = append(out, norm)
+	}
+	return MergePeerAddresses(out)
+}
+
+// migratePairedPeerEndpointsV22Tx purges any legacy cached invalid endpoints
+// (EasyTier MyGo Fusion sentinels 100.100.100.1/2/53 & fd4d:7947:6f00::/48,
+// proxy Fake-IPs 198.18.0.0/15, link-local 169.254.x.x, and bare overlay DNS
+// zone suffixes) from existing paired_peers rows on upgrade to schema v22.
+func migratePairedPeerEndpointsV22Tx(ctx context.Context, tx *sql.Tx) error {
+	type rowData struct {
+		nodeID     string
+		address    string
+		addrsJSON  string
+		manualJSON string
+		remoteJSON string
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT node_id, address, addresses_json, manual_addresses_json, remote_endpoints_json FROM paired_peers`)
+	if err != nil {
+		return err
+	}
+	var items []rowData
+	for rows.Next() {
+		var r rowData
+		if err := rows.Scan(&r.nodeID, &r.address, &r.addrsJSON, &r.manualJSON, &r.remoteJSON); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		items = append(items, r)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, it := range items {
+		manual := sanitizeSavedManualAddresses(decodePeerAddressesJSON(it.manualJSON))
+		remote := decodePeerEndpointsJSON(it.remoteJSON)
+		primary := NormalizePeerAddress(it.address)
+		if IsInvalidProxyOrReservedAddress(primary) {
+			primary = ""
+		}
+		tmp := PairedPeer{
+			Address:         primary,
+			ManualAddresses: manual,
+			RemoteEndpoints: remote,
+		}
+		ranked := tmp.RankedEffectiveAddresses()
+		if primary == "" && len(ranked) > 0 {
+			primary = ranked[0]
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE paired_peers
+			SET address = ?, addresses_json = ?, manual_addresses_json = ?, remote_endpoints_json = ?
+			WHERE node_id = ?`,
+			primary, encodePeerAddressesJSON(ranked), encodePeerAddressesJSON(manual), encodePeerEndpointsJSON(remote), it.nodeID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // migratePairedPeerEndpointsTx splits legacy flat paired_peers.addresses_json
@@ -932,6 +989,8 @@ func (s *Store) UpsertPairedPeer(ctx context.Context, p PairedPeer) error {
 
 	offlineLibs := s.offlineCacheLibraryIDs(ctx)
 
+	mygoID := identity.NormalizeMyGoNodeID(p.MyGoNodeID)
+
 	tx, err := s.mediaDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -939,9 +998,10 @@ func (s *Store) UpsertPairedPeer(ctx context.Context, p PairedPeer) error {
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO paired_peers (node_id, display_name, address, addresses_json, manual_addresses_json, remote_endpoints_json, cert_sha256, platform, device_kind, can_sync_userdata, paired_at, last_seen_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		INSERT INTO paired_peers (node_id, mygo_node_id, display_name, address, addresses_json, manual_addresses_json, remote_endpoints_json, cert_sha256, platform, device_kind, can_sync_userdata, paired_at, last_seen_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 		ON CONFLICT (node_id) DO UPDATE SET
+			mygo_node_id          = CASE WHEN excluded.mygo_node_id != '' THEN excluded.mygo_node_id ELSE paired_peers.mygo_node_id END,
 			display_name          = excluded.display_name,
 			address               = CASE WHEN excluded.address != '' THEN excluded.address ELSE paired_peers.address END,
 			addresses_json        = excluded.addresses_json,
@@ -952,7 +1012,7 @@ func (s *Store) UpsertPairedPeer(ctx context.Context, p PairedPeer) error {
 			device_kind           = CASE WHEN ? = 1 OR excluded.platform != '' THEN excluded.device_kind ELSE paired_peers.device_kind END,
 			can_sync_userdata     = 1,
 			last_seen_at          = excluded.last_seen_at`,
-		string(p.NodeID), p.DisplayName, primary, addrsJSON, manualJSON, remoteJSON, strings.ToLower(p.CertSHA256), p.Platform, kind, now, now, boolInt(explicitKind),
+		string(p.NodeID), mygoID, p.DisplayName, primary, addrsJSON, manualJSON, remoteJSON, strings.ToLower(p.CertSHA256), p.Platform, kind, now, now, boolInt(explicitKind),
 	); err != nil {
 		return err
 	}
@@ -1087,7 +1147,7 @@ func mergeRemoteEndpoints(existing, incoming []PeerEndpoint, replaceAdvertised b
 	}
 	kept := make([]PeerEndpoint, 0, len(existingNorm))
 	for _, ep := range existingNorm {
-		if ep.Source == EndpointSourceLANDiscovery {
+		if ep.Source == EndpointSourceLANDiscovery || ep.Source == EndpointSourceBridge {
 			kept = append(kept, ep)
 		}
 	}
@@ -1351,6 +1411,114 @@ func (s *Store) UpdatePeerDisplayName(ctx context.Context, nodeID identity.NodeI
 		UPDATE paired_peers SET display_name = ? WHERE node_id = ? AND display_name != ?`,
 		clean, string(nodeID), clean)
 	return err
+}
+
+// UpdatePeerMyGoNodeID persists a paired peer's verified unified 16-hex MyGo
+// NodeID without modifying its primary identity.NodeID or Ed25519 certificate pin.
+// Inputs: ctx, paired peer nodeID, and candidate mygoNodeID (16-hex or 4x4).
+// Returns: true when the stored mygo_node_id changed, plus any database error.
+func (s *Store) UpdatePeerMyGoNodeID(ctx context.Context, nodeID identity.NodeID, mygoNodeID string) (bool, error) {
+	norm := identity.NormalizeMyGoNodeID(mygoNodeID)
+	if !identity.ValidID(string(nodeID)) || norm == "" {
+		return false, nil
+	}
+	res, err := s.mediaDB.ExecContext(ctx, `
+		UPDATE paired_peers SET mygo_node_id = ? WHERE node_id = ? AND mygo_node_id != ?`,
+		norm, string(nodeID), norm)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ListPairedPeersByMyGoNodeID returns all paired peers whose persisted unified
+// MyGo NodeID matches mygoNodeID (accepting bare 16-hex or 4x4 formatted text).
+func (s *Store) ListPairedPeersByMyGoNodeID(ctx context.Context, mygoNodeID string) ([]PairedPeer, error) {
+	norm := identity.NormalizeMyGoNodeID(mygoNodeID)
+	if norm == "" {
+		return nil, nil
+	}
+	rows, err := s.mediaDB.QueryContext(ctx, `
+		SELECT `+pairedPeerCols+`
+		FROM paired_peers WHERE mygo_node_id = ? ORDER BY paired_at DESC`, norm)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PairedPeer
+	for rows.Next() {
+		p, err := scanPairedPeer(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		s.hydratePeerCatalogStats(ctx, &p)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// SyncPeerBridgeEndpoints replaces only EndpointSourceBridge entries in nodeID's
+// remote_endpoints_json while leaving Tier 1 manual overrides, Tier 2 peer-shared
+// manual addresses, LAN discovery, local PTR, and peer-advertised auto endpoints intact.
+func (s *Store) SyncPeerBridgeEndpoints(ctx context.Context, nodeID identity.NodeID, bridgeEndpoints []PeerEndpoint) (PairedPeer, bool, error) {
+	if !identity.ValidID(string(nodeID)) {
+		return PairedPeer{}, false, fmt.Errorf("storage: invalid nodeID %q", nodeID)
+	}
+	cur, err := s.GetPairedPeer(ctx, nodeID)
+	if err != nil {
+		return PairedPeer{}, false, err
+	}
+	prevByKey := make(map[string]PeerEndpoint, len(cur.RemoteEndpoints))
+	kept := make([]PeerEndpoint, 0, len(cur.RemoteEndpoints))
+	for _, ep := range cur.RemoteEndpoints {
+		prevByKey[strings.ToLower(ep.Addr)] = ep
+		if ep.Source != EndpointSourceBridge {
+			kept = append(kept, ep)
+		}
+	}
+	incoming := make([]PeerEndpoint, 0, len(bridgeEndpoints))
+	for _, ep := range bridgeEndpoints {
+		ep.Source = EndpointSourceBridge
+		if prev, ok := prevByKey[strings.ToLower(NormalizePeerAddress(ep.Addr))]; ok && ep.LastVerifiedAt == 0 && prev.LastVerifiedAt > 0 {
+			ep.Reachable = prev.Reachable
+			ep.RTTMs = prev.RTTMs
+			ep.LastVerifiedAt = prev.LastVerifiedAt
+		}
+		incoming = append(incoming, ep)
+	}
+	nextRemote := NormalizePeerEndpoints(append(incoming, kept...))
+	if encodePeerEndpointsJSON(cur.RemoteEndpoints) == encodePeerEndpointsJSON(nextRemote) {
+		return cur, false, nil
+	}
+	tmp := PairedPeer{
+		Address:         cur.Address,
+		ManualAddresses: cur.ManualAddresses,
+		RemoteEndpoints: nextRemote,
+	}
+	ranked := tmp.RankedEffectiveAddresses()
+	primary := NormalizePeerAddress(cur.Address)
+	keepPrimary := false
+	for _, a := range ranked {
+		if strings.EqualFold(a, primary) {
+			keepPrimary = true
+			primary = a
+			break
+		}
+	}
+	if !keepPrimary {
+		primary = ""
+		if len(ranked) > 0 {
+			primary = ranked[0]
+		}
+	}
+	if _, err := s.mediaDB.ExecContext(ctx, `
+		UPDATE paired_peers SET address = ?, addresses_json = ?, remote_endpoints_json = ? WHERE node_id = ?`,
+		primary, encodePeerAddressesJSON(ranked), encodePeerEndpointsJSON(nextRemote), string(nodeID)); err != nil {
+		return PairedPeer{}, false, err
+	}
+	updated, err := s.GetPairedPeer(ctx, nodeID)
+	return updated, true, err
 }
 
 // RemovePairedPeer deletes a peer's trust record, its per-library permissions,

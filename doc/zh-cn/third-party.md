@@ -9,6 +9,8 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）采用 **AGPL-3.0-only
 | `github.com/YuanZhe-99/MyGo-MediaCore` | AGPL-3.0-only | 三库存储、扫描整理、串流播放、mTLS 对等网络、双向同步、多节点备份、AV1 优化、下载服务、可复用 UI 面板与移动端桥接 |
 | `github.com/egoist/mygo` | MIT | 原生跨平台 UI 运行时、系统凭据存储抽象及构建与原生绑定工具链 |
 | `github.com/YuanZhe-99/MyGo-UI` | MIT | 窗口级响应式辅助工具与滚动位置注册表（`mediagui`） |
+| `github.com/YuanZhe-99/MyGo-Network` | MIT | 统一 `4x4` `NodeID`、`mygo-netbridge/v1` 应用网络助手客户端、去重仲裁、按需 EasyTier 核心缓存、端点净化、覆盖网 SOCKS5 拨号与 Android 桥接辅助 |
+| `github.com/YuanZhe-99/MyGo-Helper` | MIT | 由 `MyGo-Network` 传递使用的原子文件系统与认证本机 IPC 工具 |
 | `modernc.org/sqlite` | BSD-3-Clause | 支撑 `catalog.db`、`media.db` 与 `userdata.db` 的纯 Go SQLite 驱动 |
 | `github.com/ulikunitz/xz` | BSD-3-Clause | 用于 Linux 桌面端按需解压托管 FFmpeg `.tar.xz` 归档的纯 Go 解压库 |
 | `golang.org/x/sys`、`golang.org/x/text`、Go 标准库 | BSD-3-Clause | 底层系统调用（原子防覆盖重命名、内核文件锁）与 Unicode 规范化处理 |
@@ -35,3 +37,4 @@ Android Kotlin 桥接模块（`androidhost` 与 `download/transferhost`）链接
 - **aria2（[下载引擎](downloads.md)）**：作为独立子进程（`aria2c`）运行。
   - **桌面端**：本仓库不内置引擎二进制或 Tracker 归档。仅在用户显式请求时，由 `download.Install` 下载独立的 [Motrix aria2 构建版本](https://github.com/motrixapp/aria2/releases/tag/v1.37.0-motrix.28)（`1.37.0-motrix.28`）至私有 `<dataDir>/bin`，或由 `download.RefreshTrackers` 通过 HTTPS 读取 `ngosang/trackerslist`。
   - **Android `full` 与 `store` 双渠道**：`tools/build_android_aria2.sh` 为 `full` 渠道编译 `aria2 1.37.0`（**GPL-2.0-or-later**，各源文件含 OpenSSL 链接例外条款），并链接 `OpenSSL 3.5.10`（**Apache-2.0**）与 `zlib 1.3.1`（**zlib**）；分发 `full` 渠道二进制包时须完整保留各上游声明、例外文本、构建脚本并提供对应的完整源代码。传入 `GOFLAGS=-tags=store` 构建的 `store` 商店渠道则完全排除 `aria2c`。详见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
+- **EasyTier（`MyGo-Network/etcores`）**：桌面端可选的独立 `no_tun` 组网模式严格以独立子进程形式运行官方 [EasyTier v2.7.2](https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2)（`easytier-core` 与 `easytier-cli`，**LGPL-3.0-or-later**）。本仓库不提交或随包内置二进制，仅在桌面用户启用未被 `EasyTier MyGo` 托管的独立组网配置时按需下载并校验 SHA-256 至用户级共享 MyGo 核心缓存目录。

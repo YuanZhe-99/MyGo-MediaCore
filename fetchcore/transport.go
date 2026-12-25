@@ -393,7 +393,7 @@ func DownloadImageAsset(ctx context.Context, cli *http.Client, lim *HostRateLimi
 	if st, err := os.Stat(dst); err == nil && !st.IsDir() {
 		return name, nil
 	}
-	tmp, err := os.CreateTemp(assetsDir, ".momo-img-*.tmp")
+	tmp, err := os.CreateTemp(assetsDir, ".media-img-*.tmp")
 	if err != nil {
 		return "", err
 	}

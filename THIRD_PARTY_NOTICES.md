@@ -12,6 +12,8 @@ Desktop installation downloads a separate [Motrix aria2 build](https://github.co
 
 Optional desktop FFmpeg installation (`ffmpegbin.Install`) downloads separate checksum-verified GPL-3.0 FFmpeg 9.1 executables at the user's explicit request from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (Windows/Linux) and [Martin Riedl FFmpeg Builds](https://ffmpeg.martin-riedl.de/) (macOS) into the user's private `<dataDir>/bin`. No FFmpeg binary is bundled or redistributed in desktop releases. Archive decompression for `.tar.xz` uses `github.com/ulikunitz/xz` (BSD-3-Clause).
 
+Optional desktop standalone overlay networking (`MyGo-Network/etcores`) downloads separate checksum-verified [EasyTier v2.7.2](https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2) (`easytier-core` and `easytier-cli`, licensed under LGPL-3.0-or-later) executables on demand into the shared per-user MyGo core cache only when a desktop user enables a standalone EasyTier profile that is not already handled by `EasyTier MyGo`. No EasyTier binary is committed or bundled in source or releases.
+
 ## MyGo
 
 MIT License
@@ -36,7 +38,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## MyGo-UI
+## MyGo-UI, MyGo-Network & MyGo-Helper
 
 MIT License
 

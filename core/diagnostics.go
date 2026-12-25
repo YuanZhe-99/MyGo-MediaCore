@@ -59,6 +59,18 @@ type DiagnosticsOptimizerJob struct {
 	UpdatedAt        time.Time `json:"updatedAt"`
 }
 
+// DiagnosticsNetwork summarizes redacted App Network Assistant and standalone
+// EasyTier state without exposing network secrets, hostnames, or local paths.
+type DiagnosticsNetwork struct {
+	AssistantEnabled   bool   `json:"assistantEnabled"`
+	AssistantConnected bool   `json:"assistantConnected"`
+	Dataplane          string `json:"dataplane,omitempty"`
+	SharedNetworks     int    `json:"sharedNetworks"`
+	StandaloneProfiles int    `json:"standaloneProfiles"`
+	DelegatedProfiles  int    `json:"delegatedProfiles"`
+	EasyTierCoreReady  bool   `json:"easytierCoreReady"`
+}
+
 // DiagnosticsBundle is a strictly redacted technical health report safe to
 // inspect or export. It never contains tokens, private disk paths, or media titles.
 type DiagnosticsBundle struct {
@@ -72,6 +84,7 @@ type DiagnosticsBundle struct {
 	GlobalWorks         int                       `json:"globalWorks"`
 	PairedPeers         int                       `json:"pairedPeers"`
 	LocalEndpointCounts map[string]int            `json:"localEndpointCounts,omitempty"`
+	Network             DiagnosticsNetwork        `json:"network"`
 	FFmpeg              DiagnosticsFFmpeg         `json:"ffmpeg"`
 	RecentTasks         []DiagnosticsTask         `json:"recentTasks,omitempty"`
 	RecentOptimizerJobs []DiagnosticsOptimizerJob `json:"recentOptimizerJobs,omitempty"`
@@ -169,6 +182,23 @@ func (n *Node) ExportDiagnosticsBundle(ctx context.Context) (DiagnosticsBundle, 
 		epCounts = nil
 	}
 
+	netSt := n.NetworkStatus()
+	delegated := 0
+	for _, p := range netSt.EasyTierProfiles {
+		if p.DelegatedToAssistant {
+			delegated++
+		}
+	}
+	netDiag := DiagnosticsNetwork{
+		AssistantEnabled:   netSt.Assistant.Enabled,
+		AssistantConnected: netSt.Assistant.Connected,
+		Dataplane:          netSt.Assistant.Dataplane,
+		SharedNetworks:     netSt.Assistant.SharedNetworkCount,
+		StandaloneProfiles: len(netSt.EasyTierProfiles),
+		DelegatedProfiles:  delegated,
+		EasyTierCoreReady:  netSt.EasyTierCore.Installed,
+	}
+
 	return DiagnosticsBundle{
 		GeneratedAt:         n.clock().UTC(),
 		ProductVersion:      domain.Current().Version,
@@ -180,6 +210,7 @@ func (n *Node) ExportDiagnosticsBundle(ctx context.Context) (DiagnosticsBundle, 
 		GlobalWorks:         st.GlobalWorks,
 		PairedPeers:         st.TotalPeers,
 		LocalEndpointCounts: epCounts,
+		Network:             netDiag,
 		FFmpeg:              ffDiag,
 		RecentTasks:         recentTasks,
 		RecentOptimizerJobs: recentJobs,

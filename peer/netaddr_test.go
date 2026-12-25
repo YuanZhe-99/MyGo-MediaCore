@@ -44,12 +44,35 @@ func TestClassifyInterfacesFiltersProxyTUNAndVMsPreservesMeshAndLAN(t *testing.T
 		{Name: "veth9a1b2c", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.21.0.2/16")}},
 		{Name: "vEthernet (WSL (Hyper-V firewall))", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.28.16.1/20")}},
 		{Name: "vEthernet (Default Switch)", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.29.0.1/20")}},
+		{Name: "vEthernet (默认交换机)", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.30.0.1/20")}},
+		{Name: "vSwitch (WSL)", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "172.31.0.1/20")}},
+		{Name: "isatap.localdomain", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.250.1/24")}},
+		{Name: "Teredo Tunneling Pseudo-Interface", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.251.1/24")}},
+		{Name: "WAN Miniport (IP)", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.252.1/24")}},
 		{Name: "VMware Network Adapter VMnet8", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.220.1/24")}},
 		{Name: "bridge100", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.64.1/24")}},
 		{Name: "vmenet0", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.65.1/24")}},
-		// Overlay service IPs & reserved ranges (must be dropped).
-		{Name: "utun1", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "100.100.100.100/32"), mustIPNet(t, "100.100.100.101/32")}},
+		// Overlay service IPs, EasyTier MyGo Fusion sentinels & reserved ranges (must be dropped).
+		{Name: "utun1", Flags: upP2P, Addrs: []net.IPNet{
+			mustIPNet(t, "100.100.100.100/32"),
+			mustIPNet(t, "100.100.100.101/32"),
+			mustIPNet(t, "100.100.100.1/32"),
+			mustIPNet(t, "100.100.100.2/32"),
+			mustIPNet(t, "100.100.100.53/32"),
+			mustIPNet(t, "169.254.53.53/32"),
+			mustIPNet(t, "127.0.0.153/32"),
+			mustIPNet(t, "fd4d:7947:6f00::1/128"),
+			mustIPNet(t, "fd4d:7947:6f00::2/128"),
+		}},
 		{Name: "eth9", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.0.2.5/24"), mustIPNet(t, "169.254.1.2/16")}},
+		// Android / mobile cellular carrier CGNAT interfaces (must be dropped).
+		{Name: "rmnet_data0", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "100.77.88.99/32")}},
+		{Name: "v4-rmnet_data1", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "10.12.34.56/32")}},
+		{Name: "ccmni0", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "100.65.43.21/32")}},
+		{Name: "pdp_ip0", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "100.66.1.2/32")}},
+		{Name: "clat4", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "192.0.0.4/32")}},
+		{Name: "wwan0", Flags: upBroadcast, Cellular: true, Addrs: []net.IPNet{mustIPNet(t, "100.70.1.2/24")}},
+		{Name: "cell-custom0", Flags: upBroadcast, Cellular: true, Addrs: []net.IPNet{mustIPNet(t, "10.99.99.9/24")}},
 		// Valid overlay mesh interfaces (must be kept and accurately classified!).
 		{Name: "utun3", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "100.88.12.34/32")}},   // macOS Tailscale
 		{Name: "utun6", Flags: upP2P, Addrs: []net.IPNet{mustIPNet(t, "192.168.156.62/24")}}, // macOS EasyTier custom /24
@@ -70,13 +93,19 @@ func TestClassifyInterfacesFiltersProxyTUNAndVMsPreservesMeshAndLAN(t *testing.T
 		byAddr[ep.Addr] = ep.Kind
 	}
 
-	// Must NOT contain any proxy TUN, Fake-IP, VM bridge, or service IP.
+	// Must NOT contain any proxy TUN, Fake-IP, Fusion sentinel, cellular CGNAT, VM bridge, or service IP.
 	for _, banned := range []string{
 		"198.18.0.1:42891", "198.19.0.1:42891", "198.18.0.2:42891",
 		"172.19.0.1:42891", "172.17.0.1:42891", "172.20.0.1:42891",
 		"172.21.0.2:42891", "172.28.16.1:42891", "172.29.0.1:42891",
+		"172.30.0.1:42891", "172.31.0.1:42891",
+		"192.168.250.1:42891", "192.168.251.1:42891", "192.168.252.1:42891",
 		"192.168.220.1:42891", "192.168.64.1:42891", "192.168.65.1:42891",
 		"100.100.100.100:42891", "100.100.100.101:42891",
+		"100.100.100.1:42891", "100.100.100.2:42891", "100.100.100.53:42891",
+		"169.254.53.53:42891", "127.0.0.153:42891", "[fd4d:7947:6f00::1]:42891", "[fd4d:7947:6f00::2]:42891",
+		"100.77.88.99:42891", "10.12.34.56:42891", "100.65.43.21:42891",
+		"100.66.1.2:42891", "192.0.0.4:42891", "100.70.1.2:42891", "10.99.99.9:42891",
 		"192.0.2.5:42891", "169.254.1.2:42891",
 	} {
 		if _, ok := byAddr[banned]; ok {
@@ -334,11 +363,19 @@ func TestMagicDNSDomainDiscoveryPTRAndFakeIPBypassDialer(t *testing.T) {
 func TestFilterRemoteEndpointsDropsSelfCollisionFakeIPAndRemoteLoopback(t *testing.T) {
 	in := []AdvertisedEndpoint{
 		{Addr: "home.ddns.example.com:42891", Kind: storage.EndpointKindManual, Manual: true},
-		{Addr: "198.18.0.1:42891", Kind: storage.EndpointKindWAN},       // proxy Fake-IP -> dropped
-		{Addr: "100.100.100.100:42891", Kind: storage.EndpointKindMesh}, // service IP -> dropped
-		{Addr: "127.0.0.1:42891", Kind: storage.EndpointKindLAN},        // loopback -> dropped when remote
-		{Addr: "192.168.1.99:42891", Kind: storage.EndpointKindLAN},     // self collision -> dropped
-		{Addr: "192.168.1.50:42891", Kind: storage.EndpointKindLAN},     // valid remote LAN -> kept
+		{Addr: "198.18.0.1:42891", Kind: storage.EndpointKindWAN},         // proxy Fake-IP -> dropped
+		{Addr: "100.100.100.100:42891", Kind: storage.EndpointKindMesh},   // service IP -> dropped
+		{Addr: "100.100.100.1:42891", Kind: storage.EndpointKindEasyTier}, // Fusion gateway sentinel -> dropped
+		{Addr: "100.100.100.2:42891", Kind: storage.EndpointKindEasyTier}, // Fusion TUN sentinel -> dropped
+		{Addr: "100.100.100.53:42891", Kind: storage.EndpointKindMesh},    // Fusion DNS sentinel -> dropped
+		{Addr: "[fd4d:7947:6f00::1]:42891", Kind: storage.EndpointKindMesh},
+		{Addr: "[fd4d:7947:6f00::2]:42891", Kind: storage.EndpointKindMesh},
+		{Addr: "et.net:42891", Kind: storage.EndpointKindEasyTier},           // bare overlay zone -> dropped
+		{Addr: "tail1234.ts.net:42891", Kind: storage.EndpointKindTailscale}, // bare tailnet zone -> dropped
+		{Addr: "mygo.internal:42891", Kind: storage.EndpointKindEasyTier},    // bare mygo zone -> dropped
+		{Addr: "127.0.0.1:42891", Kind: storage.EndpointKindLAN},             // loopback -> dropped when remote
+		{Addr: "192.168.1.99:42891", Kind: storage.EndpointKindLAN},          // self collision -> dropped
+		{Addr: "192.168.1.50:42891", Kind: storage.EndpointKindLAN},          // valid remote LAN -> kept
 		{Addr: "mac-mini.et.net:42891", Kind: storage.EndpointKindEasyTier},
 	}
 	localIPs := map[string]bool{"192.168.1.99": true}
@@ -367,9 +404,12 @@ func TestPairingURIBudgetCapKeepsQRBelow367Bytes(t *testing.T) {
 		{Addr: "mac-mini-living-room.tailnet-abcde12345.ts.net:42891", Kind: storage.EndpointKindTailscale},
 		{Addr: "mac-mini-living-room.et.net:42891", Kind: storage.EndpointKindEasyTier},
 	}
-	inv, err := pm.issue(nid, eps, fp, 5*time.Minute)
+	inv, err := pm.issue(nid, "e4a91c087b3d2f10", eps, fp, 5*time.Minute)
 	if err != nil {
 		t.Fatalf("issue: %v", err)
+	}
+	if inv.MyGoNodeID != "e4a91c087b3d2f10" || inv.MyGoNodeIDFormatted != "e4a9 1c08 7b3d 2f10" {
+		t.Fatalf("unexpected pairing MyGoNodeID: %+v", inv)
 	}
 	if len(inv.URI) > maxPairingURIBytes {
 		t.Fatalf("pairing URI length %d exceeded cap %d: %s", len(inv.URI), maxPairingURIBytes, inv.URI)

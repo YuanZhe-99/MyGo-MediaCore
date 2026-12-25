@@ -207,6 +207,8 @@ func (d *DownloadService) replay(id identity.NodeID) {
 		if e != nil || len(pending) == 0 {
 			return
 		}
+		releaseLease := d.node.AcquireNetworkLease("download-delegation")
+		defer releaseLease()
 		_ = d.Queue.Replay(ctx, string(id))
 		d.node.notify()
 	})

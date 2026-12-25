@@ -1,10 +1,31 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <queries>
+        <package android:name="com.yuanzhe.easytiermygo" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="com.yuanzhe.mygo.action.IDENTITY_PROVIDER" />
+        </intent>
+        <intent>
+            <action android:name="com.yuanzhe.easytiermygo.action.MYGO_NETBRIDGE" />
+        </intent>
+    </queries>
     <application>
         <activity
             android:name="com.github.yuanzhe_99.mygo_mediacore.androidhost.QrScanActivity"
             android:exported="false"
             android:screenOrientation="fullSensor"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+        <provider
+            android:name="com.github.yuanzhe_99.mygo_mediacore.androidhost.MyGoIdentityProvider"
+            android:authorities="${applicationId}.mygo.netid"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.yuanzhe.mygo.action.IDENTITY_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>

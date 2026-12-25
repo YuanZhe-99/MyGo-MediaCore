@@ -146,7 +146,47 @@ func TestDeviceLocalAV1AndSyncFieldsPersistence(t *testing.T) {
 
 	// Zero-value NodeConfig getters return safe defaults.
 	var zero NodeConfig
-	if zero.EffectiveAV1MinFreeGB() != 2 || zero.EffectiveSyncDeleteRecoveryDays() != 14 || !zero.EffectiveSyncPauseWhilePlaying() {
+	if zero.EffectiveAV1MinFreeGB() != 2 || zero.EffectiveSyncDeleteRecoveryDays() != 14 || !zero.EffectiveSyncPauseWhilePlaying() || !zero.EffectiveUseAppAssistant() {
 		t.Fatalf("zero-value getters wrong: %+v", zero)
+	}
+}
+
+func TestMyGoNodeIDAndNetworkFieldsPersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if !cfg.EffectiveUseAppAssistant() {
+		t.Fatal("UseAppAssistant must default to true")
+	}
+	off := false
+	cfg.MyGoNodeID = "E4A9 1C08 7B3D 2F10"
+	cfg.UseAppAssistant = &off
+	cfg.EasyTierProfiles = []EasyTierProfile{
+		{
+			ID:          "prof-1",
+			Name:        "home-mesh",
+			HasSecret:   true,
+			PublicNetID: "AABBCCDD00112233445566778899AABB",
+			Peers:       []string{"tcp://public.easytier.top:11010", "tcp://public.easytier.top:11010"},
+			Enabled:     true,
+		},
+	}
+	if err := Save(dir, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := LoadOrCreate(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreate reload: %v", err)
+	}
+	if got.MyGoNodeID != "e4a91c087b3d2f10" {
+		t.Fatalf("MyGoNodeID = %q, want canonical 16-hex", got.MyGoNodeID)
+	}
+	if got.EffectiveUseAppAssistant() {
+		t.Fatal("explicit false UseAppAssistant lost on reload")
+	}
+	if len(got.EasyTierProfiles) != 1 || got.EasyTierProfiles[0].PublicNetID != "aabbccdd00112233445566778899aabb" || len(got.EasyTierProfiles[0].Peers) != 1 {
+		t.Fatalf("EasyTierProfiles normalization mismatch: %+v", got.EasyTierProfiles)
 	}
 }

@@ -58,6 +58,7 @@ func TestNoDomainLeak(t *testing.T) {
 		{9, "6762a95147f6493a22525a6867671edb50826e7429b5f2235ef8fb960443bff9"},
 		{12, "6fa789da8a3fcb6286f3085fda5d6ade728d7f660def09de7bdfbbc2fe7b4f59"},
 		{5, "19bd35503fc3939c86269f5adc062a1c77c19434d99b919ccbe4ce95e725fed4"},
+		{4, "3100486406b39efc3f3d3565bc97cc3b9e2d7b6e3427b194f4442ef4beb05b41"},
 	} {
 		b, err := hex.DecodeString(entry.sum)
 		if err != nil || len(b) != 32 {

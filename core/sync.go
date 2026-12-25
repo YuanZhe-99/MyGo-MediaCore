@@ -764,7 +764,23 @@ func (n *Node) onPeerSyncProgress(transfers []peersync.TransferProgress) {
 		cp := append([]peersync.TransferProgress(nil), transfers...)
 		fn(cp)
 	}
+	n.updateSyncTransferLease(len(transfers) > 0)
 	n.reconcileSyncTasks(transfers)
+}
+
+func (n *Node) updateSyncTransferLease(active bool) {
+	var toRelease func()
+	n.syncLeaseMu.Lock()
+	if active && n.syncLeaseRelease == nil {
+		n.syncLeaseRelease = n.AcquireNetworkLease("peer-sync-transfer")
+	} else if !active && n.syncLeaseRelease != nil {
+		toRelease = n.syncLeaseRelease
+		n.syncLeaseRelease = nil
+	}
+	n.syncLeaseMu.Unlock()
+	if toRelease != nil {
+		toRelease()
+	}
 }
 
 func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {

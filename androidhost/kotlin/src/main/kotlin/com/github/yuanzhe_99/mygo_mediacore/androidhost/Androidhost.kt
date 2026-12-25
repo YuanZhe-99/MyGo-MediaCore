@@ -58,6 +58,7 @@ fun makeHost(): Host = AndroidHost()
 private class AndroidHost : Host {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val bridgeClient by lazy { MyGoBridgeClient(Native.context.applicationContext) }
     private var savedCutoutMode: Int? = null
     private var savedSystemUiVisibility: Int? = null
 
@@ -320,6 +321,29 @@ private class AndroidHost : Host {
             }
             window.attributes = params
         }
+    }
+
+    override fun resolveNodeID(): String {
+        return MyGoIdentityConsensus.resolve(Native.context.applicationContext).nodeId
+    }
+
+    override fun watchNodeID(onConverged: (String) -> Unit): AutoCloseable {
+        val ctx = Native.context.applicationContext
+        val listenerHandle = MyGoIdentityConsensus.addConvergenceListener(onConverged)
+        val resumeHandle = MyGoIdentityConsensus.watchActivityResumed(ctx)
+        return NativeCloser {
+            runCatching { resumeHandle.close() }
+            runCatching { listenerHandle.close() }
+        }
+    }
+
+    override fun openBridgeFD(timeoutMs: Long): Long {
+        val bounded = if (timeoutMs <= 0L) 3000L else timeoutMs.coerceIn(500L, 15000L)
+        return bridgeClient.openBridgeFd(bounded).toLong()
+    }
+
+    override fun linkSnapshotsJSON(): String {
+        return MyGoNetworkSnapshot.snapshotJson(Native.context.applicationContext)
     }
 
     override fun setImmersive(enabled: Boolean) {

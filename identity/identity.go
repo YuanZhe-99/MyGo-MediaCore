@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"strings"
 	"time"
+
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	"github.com/YuanZhe-99/MyGo-Network/nodeid"
 )
 
 // MediaID is the stable 32-character lowercase hex identifier of a work.
@@ -186,6 +188,37 @@ func NewNodeID() NodeID { return NodeID(newRandomID()) }
 
 // NewLibraryID returns a fresh random LibraryID.
 func NewLibraryID() LibraryID { return LibraryID(newRandomID()) }
+
+// LocalMyGoNodeID returns this device's unified 64-bit MyGo NodeID derived via
+// MyGo-Network/nodeid (stable across reinstalls and shared with sibling MyGo
+// apps, while keeping the existing 32-hex identity.NodeID primary key intact).
+// Returns: the non-zero nodeid.NodeID or an error if platform identity is unavailable.
+func LocalMyGoNodeID() (nodeid.NodeID, error) {
+	return nodeid.LocalNodeID()
+}
+
+// NormalizeMyGoNodeID parses raw (bare 16-hex, 4x4 space- or hyphen-grouped,
+// or "mg:" prefixed) and returns its canonical 16-character lowercase hex
+// encoding, or "" when raw is empty or invalid.
+func NormalizeMyGoNodeID(raw string) string {
+	id, err := nodeid.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return id.Hex()
+}
+
+// FormatMyGoNodeID formats raw as four space-separated 4-hex groups
+// ("xxxx xxxx xxxx xxxx"), or "" when raw is empty or invalid.
+func FormatMyGoNodeID(raw string) string {
+	return nodeid.FormatHex(raw)
+}
+
+// ValidMyGoNodeID reports whether raw parses as a non-zero unified 64-bit MyGo NodeID.
+func ValidMyGoNodeID(raw string) bool {
+	_, err := nodeid.Parse(raw)
+	return err == nil
+}
 
 // MediaIDForCode derives the deterministic MediaID for a canonical namespace
 // and normalized catalog code.

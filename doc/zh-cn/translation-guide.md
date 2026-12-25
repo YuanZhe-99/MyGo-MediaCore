@@ -42,3 +42,10 @@
 | Sort key | 排序字段 |
 | Facet | 筛选项 |
 | Diagnostics bundle | 诊断包 |
+| Unified NodeID | 统一 NodeID（4×4 设备号） |
+| App Network Assistant | 应用网络助手 |
+| Delegated to assistant | 已托管给应用网络助手 |
+| Userspace coexistence mode | 用户态共存模式（免系统 VPN） |
+| Standby wake lease | 待机唤醒租约 |
+| Fusion sentinel | 融合模式内部哨兵地址 |
+| Bare overlay zone | 裸覆盖网域名后缀 |

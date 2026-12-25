@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"errors"
-	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,19 +11,25 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/backup"
 	"github.com/YuanZhe-99/MyGo-MediaCore/config"
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
+	"github.com/YuanZhe-99/MyGo-Network/nodeid"
 )
 
 // PeerOverview combines paired peers, per-library permissions, discovered LAN
-// nodes, and this node's active peer listener and advertised endpoints.
+// nodes, and this node's active peer listener, advertised endpoints, unified
+// 4x4 MyGo NodeID, and coordinated network assistant / EasyTier state.
 type PeerOverview struct {
 	RemoteAccessEnabled bool                                                `json:"remoteAccessEnabled"`
 	PeerListenAddr      string                                              `json:"peerListenAddr"`
 	PeerAdvertiseAddrs  []string                                            `json:"peerAdvertiseAddrs,omitempty"`
 	LocalEndpoints      []peer.AdvertisedEndpoint                           `json:"localEndpoints,omitempty"`
 	CertSHA256          string                                              `json:"certSha256"`
+	MyGoNodeID          string                                              `json:"mygoNodeId,omitempty"`
+	MyGoNodeIDFormatted string                                              `json:"mygoNodeIdFormatted,omitempty"`
+	Network             peer.NetworkStatus                                  `json:"network"`
 	Paired              []storage.PairedPeer                                `json:"paired"`
 	Permissions         map[identity.NodeID][]storage.PeerLibraryPermission `json:"permissions"`
 	Discovered          []peer.DiscoveredPeer                               `json:"discovered"`
@@ -117,7 +122,7 @@ func (n *Node) syncPeerDisplayName(ctx context.Context, rec storage.PairedPeer) 
 	if n.displayNameAnnounced(rec.NodeID) == curName {
 		return false
 	}
-	remoteName, matchedAddr, err := peer.AnnounceDisplayName(ctx, n.peerID, rec, curName)
+	remoteName, matchedAddr, err := peer.AnnounceDisplayName(ctx, n.PeerIdentity(), rec, curName)
 	if err == nil || errors.Is(err, peer.ErrEndpointUnsupported) {
 		n.markDisplayNameAnnounced(rec.NodeID, curName)
 		if matchedAddr != "" && matchedAddr != rec.Address {
@@ -183,8 +188,15 @@ func (n *Node) announceDisplayNameAsync() {
 	})
 }
 
-// PeerIdentity returns this node's Ed25519 TLS identity.
-func (n *Node) PeerIdentity() peer.Identity { return n.peerID }
+// PeerIdentity returns this node's Ed25519 TLS identity with its current
+// unified 16-hex MyGo NodeID.
+func (n *Node) PeerIdentity() peer.Identity {
+	n.mu.RLock()
+	id := n.peerID
+	id.MyGoNodeID = n.cfg.MyGoNodeID
+	n.mu.RUnlock()
+	return id
+}
 
 // SetRemoteAccess enables or disables incoming mTLS peer connections and LAN
 // discovery, persisting RemoteAccessEnabled and PeerListenAddr to node.json.
@@ -216,6 +228,7 @@ func (n *Node) SetRemoteAccess(ctx context.Context, enabled bool, listenAddr str
 			return err
 		}
 		_ = n.discovery.Start(ctx)
+		n.notifyNetworkListenerChanged()
 		n.epSyncMu.Lock()
 		n.epAnnouncedDig = ""
 		n.epSyncMu.Unlock()
@@ -225,6 +238,7 @@ func (n *Node) SetRemoteAccess(ctx context.Context, enabled bool, listenAddr str
 		shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		_ = n.peerSrv.Stop(shutCtx)
 		cancel()
+		n.notifyNetworkListenerChanged()
 	}
 	n.notify()
 	return nil
@@ -324,7 +338,7 @@ func (n *Node) announceEndpointsAsync() {
 				defer wg.Done()
 				pctx, cancel := context.WithTimeout(bg, 4*time.Second)
 				defer cancel()
-				remoteEps, matchedAddr, err := peer.AnnounceEndpoints(pctx, n.peerID, rec, eps)
+				remoteEps, matchedAddr, err := peer.AnnounceEndpoints(pctx, n.PeerIdentity(), rec, eps)
 				if err == nil && len(remoteEps) > 0 {
 					if n.applyRemoteAdvertisedEndpoints(pctx, rec.NodeID, matchedAddr, remoteEps) {
 						mu.Lock()
@@ -389,9 +403,10 @@ func (n *Node) CreatePairingInvite(_ context.Context) (peer.PairingInvite, error
 
 // PairWithPeer connects to a remote Media Core node over TLS 1.3 using a single
 // address, a comma/semicolon/newline-separated list of addresses (e.g. LAN,
-// Tailscale, EasyTier), or a media://pair?... URI (optionally followed by extra
-// whitespace/newline-separated fallback addresses), plus a 6-digit single-use
-// code and optional pinned SHA-256 fingerprint.
+// Tailscale, EasyTier), a unified 4x4 MyGo NodeID (resolved via EasyTier MyGo
+// App Network Assistant or standalone EasyTier), or a <scheme>://pair?... URI
+// (optionally followed by extra whitespace/newline-separated fallback addresses),
+// plus a 6-digit single-use code and optional pinned SHA-256 fingerprint.
 func (n *Node) PairWithPeer(ctx context.Context, addr, code, expectedCertSHA256 string) (storage.PairedPeer, error) {
 	trimmed := strings.TrimSpace(addr)
 	var addrs []string
@@ -411,6 +426,11 @@ func (n *Node) PairWithPeer(ctx context.Context, addr, code, expectedCertSHA256 
 				}
 			}
 		}
+	} else if target, err := nodeid.ParseTarget(trimmed); err == nil && target.Kind == nodeid.KindNodeID {
+		addrs = n.resolveNodeIDAddrs(ctx, target.NodeID)
+		if len(addrs) == 0 {
+			return storage.PairedPeer{}, errors.New("core: unable to resolve overlay endpoints for that MyGo NodeID")
+		}
 	}
 	if len(addrs) == 0 {
 		addrs = storage.ParsePeerAddresses(trimmed)
@@ -428,7 +448,7 @@ func (n *Node) PairWithPeerAddrs(ctx context.Context, addrs []string, code, expe
 	if n.peerSrv != nil && n.peerSrv.Running() {
 		localEndpoints = n.peerSrv.AdvertisedEndpoints()
 	}
-	rec, err := peer.PairWithPeerEndpoints(ctx, n.peerID, cfg.DisplayName, localEndpoints, addrs, code, expectedCertSHA256)
+	rec, err := peer.PairWithPeerEndpoints(ctx, n.PeerIdentity(), cfg.DisplayName, localEndpoints, addrs, code, expectedCertSHA256)
 	if err != nil {
 		return storage.PairedPeer{}, err
 	}
@@ -545,12 +565,16 @@ func (n *Node) ListPeers(ctx context.Context) (PeerOverview, error) {
 	if n.discovery != nil && n.Config().RemoteAccessEnabled {
 		disc = n.discovery.List()
 	}
+	cfg := n.Config()
 	return PeerOverview{
-		RemoteAccessEnabled: n.Config().RemoteAccessEnabled,
+		RemoteAccessEnabled: cfg.RemoteAccessEnabled,
 		PeerListenAddr:      n.PeerListenAddr(),
-		PeerAdvertiseAddrs:  append([]string(nil), n.Config().PeerAdvertiseAddrs...),
+		PeerAdvertiseAddrs:  append([]string(nil), cfg.PeerAdvertiseAddrs...),
 		LocalEndpoints:      n.LocalAdvertisedEndpoints(),
-		CertSHA256:          n.peerID.CertSHA256,
+		CertSHA256:          n.PeerIdentity().CertSHA256,
+		MyGoNodeID:          cfg.MyGoNodeID,
+		MyGoNodeIDFormatted: identity.FormatMyGoNodeID(cfg.MyGoNodeID),
+		Network:             n.NetworkStatus(),
 		Paired:              paired,
 		Permissions:         perms,
 		Discovered:          disc,
@@ -585,7 +609,7 @@ func (n *Node) ProbePeer(ctx context.Context, peerNodeID identity.NodeID) (int, 
 		return 0, err
 	}
 	localName := strings.TrimSpace(n.Config().DisplayName)
-	info, err := peer.PingPeerInfoWithName(ctx, n.peerID, localName, rec)
+	info, err := peer.PingPeerInfoWithName(ctx, n.PeerIdentity(), localName, rec)
 	if err != nil {
 		if errors.Is(err, peer.ErrPeerRevoked) {
 			n.handleRemotePeerRevoked(ctx, peerNodeID, rec.DisplayName)
@@ -600,6 +624,11 @@ func (n *Node) ProbePeer(ctx context.Context, peerNodeID identity.NodeID) (int, 
 	}
 	if len(info.AdvertisedEndpoints) > 0 {
 		n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, info.MatchedAddr, info.AdvertisedEndpoints)
+	}
+	if info.MyGoNodeID != "" {
+		if changed, uerr := n.store.UpdatePeerMyGoNodeID(ctx, peerNodeID, info.MyGoNodeID); uerr == nil && changed {
+			n.onBridgePeersUpdated(nil, nil)
+		}
 	}
 	_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, info.MatchedAddr, info.ProbeResults, info.CertMismatchAddrs)
 	n.applyPeerDisplayName(ctx, peerNodeID, rec.DisplayName, info.DisplayName)
@@ -801,6 +830,11 @@ func (n *Node) RefreshPeerAddresses(ctx context.Context) int {
 		}
 		if !strings.EqualFold(strings.TrimSpace(d.CertSHA256), strings.TrimSpace(p.CertSHA256)) {
 			continue
+		}
+		if d.MyGoNodeID != "" && d.MyGoNodeID != p.MyGoNodeID {
+			if changed, uerr := n.store.UpdatePeerMyGoNodeID(ctx, d.NodeID, d.MyGoNodeID); uerr == nil && changed {
+				n.onBridgePeersUpdated(nil, nil)
+			}
 		}
 		if norm := storage.NormalizePeerAddress(d.PeerAddr); norm != "" && !storage.IsInvalidProxyOrReservedAddress(norm) {
 			known := false

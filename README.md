@@ -12,10 +12,10 @@ It provides host applications with triple-isolated SQLite WAL storage, zero-over
 
 | Platform | Architectures | Host Targets | Platform Mechanisms & Notes |
 |---|---|---|---|
-| **Windows** | x64 (`amd64`), ARM64 (`arm64`) | Native MyGo GUI, headless node | `MoveFileExW` zero-overwrite renames, `LockFileEx` data-dir lock, Windows Credential Manager, `HKCU\...\Run` login autostart, hidden-console subprocesses, managed FFmpeg 9.1 & aria2, NVENC / QSV / AMF / SVT-AV1 probing |
-| **macOS** | Apple silicon (`arm64`), Intel (`amd64`) | Native MyGo GUI, headless node | `renameatx_np(RENAME_EXCL)` zero-overwrite renames, `flock` data-dir lock, macOS Keychain, `~/Library/LaunchAgents` autostart, managed FFmpeg 9.1 & aria2 plus Homebrew binary discovery, `utun` overlay subnet awareness |
-| **Linux** | x64 (`amd64`), ARM64 (`arm64`) | Native MyGo GUI, headless / container daemon | `renameat2(RENAME_NOREPLACE)` zero-overwrite renames, `flock` data-dir lock, D-Bus Secret Service (`libsecret`) with headless availability probing, XDG `~/.config/autostart`, managed FFmpeg 9.1 & aria2, container bridge filtering |
-| **Android** | ARM64 (`arm64`, Android 10+ / API 29+) | Native MyGo mobile app (`full` & `store` channels) | AndroidX Media3 / ExoPlayer view, activity-scoped brightness & player volume, MediaCodec hardware AV1/HEVC/H.264 detection, Material You dynamic palette, Jetpack Window foldable posture, Keystore + biometrics, SAF archiving, foreground transfer scheduler |
+| **Windows** | x64 (`amd64`), ARM64 (`arm64`) | Native MyGo GUI, headless node | `MoveFileExW` zero-overwrite renames, `LockFileEx` data-dir lock, Windows Credential Manager, `HKCU\...\Run` login autostart, hidden-console subprocesses, managed FFmpeg 9.1 & aria2, NVENC / QSV / AMF / SVT-AV1 probing, `EasyTier MyGo` Assistant & on-demand `no_tun` EasyTier `v2.7.2` |
+| **macOS** | Apple silicon (`arm64`), Intel (`amd64`) | Native MyGo GUI, headless node | `renameatx_np(RENAME_EXCL)` zero-overwrite renames, `flock` data-dir lock, macOS Keychain, `~/Library/LaunchAgents` autostart, managed FFmpeg 9.1 & aria2 plus Homebrew binary discovery, `utun` overlay subnet awareness, `EasyTier MyGo` Assistant & on-demand `no_tun` EasyTier `v2.7.2` |
+| **Linux** | x64 (`amd64`), ARM64 (`arm64`) | Native MyGo GUI, headless / container daemon | `renameat2(RENAME_NOREPLACE)` zero-overwrite renames, `flock` data-dir lock, D-Bus Secret Service (`libsecret`) with headless availability probing, XDG `~/.config/autostart`, managed FFmpeg 9.1 & aria2, container bridge filtering, `EasyTier MyGo` Assistant & on-demand `no_tun` EasyTier `v2.7.2` |
+| **Android** | ARM64 (`arm64`, Android 10+ / API 29+) | Native MyGo mobile app (`full` & `store` channels) | AndroidX Media3 / ExoPlayer view, activity-scoped brightness & player volume, MediaCodec hardware AV1/HEVC/H.264 detection, Material You dynamic palette, Jetpack Window foldable posture, Keystore + biometrics, SAF archiving, foreground transfer scheduler, `MyGoIdentityProvider` consensus, Binder `Os.socketpair` App Network Assistant (including non-VPN userspace coexistence) & `ConnectivityManager` link snapshots |
 
 ## Key Features
 
@@ -29,8 +29,9 @@ It provides host applications with triple-isolated SQLite WAL storage, zero-over
 - **Unified FFmpeg discovery & managed runtime (`ffmpegbin`)**: Resolves FFmpeg and FFprobe across custom paths, private `<dataDir>/bin` managed installs, application bundles, `PATH`, fresh Windows registry paths and package managers (WinGet, Scoop, Chocolatey), and macOS/Linux Homebrew prefixes, plus optional user-initiated SHA-256-verified installation of FFmpeg 9.1 archives.
 - **Verified permanent AV1 pipeline (`optimizer`)**: Concurrently probes hardware and CPU encoders (`av1_nvenc`, `av1_qsv`, `av1_amf`, `libsvtav1`, `libaom-av1`) using synthetic `256x256` frames, verifies encoded output via VMAF/SSIM and duration/stream integrity checks, preserves originals in a bounded recovery area for one-click rollback, and supports distributed encoding across paired desktop peers.
 
-### Mutual-TLS 1.3 Peer Mesh, Symmetric Sync & Multi-Node Backups
-- **Pinned mutual TLS & tiered endpoint routing (`peer`)**: Authenticates every peer connection over TLS 1.3 with Ed25519 certificate pinning and single-use pairing invites (`<= 340`-byte QR URIs). Automatically filters out proxy TUN adapters, container bridges, and RFC 2544 Fake-IP ranges (`198.18.0.0/15`), discovers verified mDNS (`*.local`), Tailscale (`*.ts.net`), and EasyTier (`*.et.net`) hostnames, and fails over strictly across `Tier 1` (local manual) > `Tier 2` (peer-shared manual) > `Tier 3` (auto-discovered) endpoints.
+### Mutual-TLS 1.3 Peer Mesh, Coordinated Overlay Networking, Sync & Backups
+- **Unified `4x4` MyGo `NodeID` & pinned mutual TLS (`identity`, `peer`)**: Preserves existing 32-hex `identity.NodeID` database primary keys and Ed25519 TLS 1.3 certificate pinning across upgrades while exchanging and persisting each device's unified 64-bit `4x4` MyGo `NodeID` (`xxxx xxxx xxxx xxxx` via `MyGo-Network/nodeid`, including live runtime Android consensus updates). Single-use pairing invites (`<= 340`-byte QR URIs) and `PairWithPeer` accept direct IPs, hostnames, `http(s)://`/`tcp://` URLs, or `4x4` `NodeID`s.
+- **Three coordinated connectivity layers (`peer`, `core`, `MyGo-Network`)**: Combines (1) optional **`EasyTier MyGo` App Network Assistant** (`mygo-netbridge/v1` service registration, `4x4` `NodeID` resolution across shared EasyTier & Tailscale networks, userspace/Android Mode B SOCKS5 outbound + `ListenInbound` inbound forwarding, and transfer-scoped wake leases), (2) desktop on-demand zero-privilege **`no_tun` EasyTier** (`v2.7.2` via `MyGo-Network/etcores` with ephemeral loopback SOCKS5, `--tcp-whitelist` forwarding, write-only secrets, and `arbitrator` duplicate-mesh deduplication with 3-second disconnect debounce), and (3) direct IP/URL/mDNS LAN endpoints strictly ordered `Tier 1` > `Tier 2` > `Tier 3` with automatic proxy-TUN, Fake-IP (`198.18.0.0/15`), Fusion sentinel, cellular CGNAT, and bare DNS zone exclusion.
 - **Default peer grants & explicit bilateral file sync (`peersync`)**: Pairing automatically grants streaming (`stream`), delegated downloads, personal-data oplog sync, and desktop AV1 worker assistance across regular local libraries (excluding internal `<dataDir>/cache/offline` caches). Full symmetric file synchronization (`sync`) requires a durable `sync_requests` invitation and explicit target-library selection by the recipient, supports resumable `.part`/`.meta` range transfers, live inbound/outbound `TransferProgress`, bilateral unlink notifications, and symmetric unpair/re-pair convergence.
 - **Selective multi-node backup & user-data sync (`backup`)**: Supports `index_only`, `metadata_only`, `full`, `favorites`, and `rule` backup modes over mTLS, passphrase-encrypted portable metadata bundles, non-destructive restore drills, and paginated `userdata_oplog` replay ordered by rewatch epoch, revision, and device.
 
@@ -43,7 +44,7 @@ It provides host applications with triple-isolated SQLite WAL storage, zero-over
 Add the module to a Go `1.27.5+` project at the current release tag:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.1.12
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.0
 ```
 
 ### Minimal Host Bootstrap
@@ -94,6 +95,9 @@ func main() {
 
 	secrets := platform.NewSecretStore("")
 	node.SetSecretStore(&secrets)
+	if err := node.StartNetwork(core.NetworkOptions{}); err != nil {
+		log.Fatal(err)
+	}
 	if err := node.Downloads.Start(ctx, "Downloads", func() (string, string) {
 		return "Transfers active", "Downloading requested files"
 	}); err != nil {
@@ -123,9 +127,9 @@ For full walkthroughs covering library scanning, template organization, mTLS dev
 | **Node Engine & Storage** | `core`, `storage`, `safefs`, `updater` | `core.Open`, `Node.CreateLibrary`, `Node.QueryLibrary`, `storage.Open`, `safefs.CheckRootHealth`, `updater.PrepareSafeUpgrade` |
 | **Ingest & Metadata** | `scanner`, `watcher`, `nfo`, `probe`, `organize`, `fetchcore` | `scanner.ScanLibraryWithOptions`, `watcher.New`, `nfo.ReadFile`, `probe.Analyze`, `organize.PlanLibrary`, `fetchcore.InstallCatalog` |
 | **Playback & AV1** | `resolver`, `streaming`, `ffmpegbin`, `optimizer` | `resolver.ResolveCandidatesWithCaps`, `streaming.NewManager`, `ffmpegbin.FindFFmpeg`, `ffmpegbin.Install`, `optimizer.ProbeEncoders` |
-| **Peers, Sync & Backup** | `peer`, `peersync`, `backup` | `peer.NewServer` (`/peer/v1/*`), `peersync.NewEngine`, `Engine.RequestLibrarySync`, `backup.ExportMetadataBundle`, `backup.RunRule` |
+| **Peers, Sync & Backup** | `peer`, `peersync`, `backup` | `peer.NewServer` (`/peer/v1/*`), `peer.NewNetworkManager`, `peersync.NewEngine`, `Engine.RequestLibrarySync`, `backup.ExportMetadataBundle`, `backup.RunRule` |
 | **Downloads** | `download`, `download/transferhost` | `download.NewQueue`, `download.NewCenter`, `download.Install`, `transferhost.NewHost` |
-| **Local API, UI & OS** | `server`, `mediagui`, `androidhost`, `platform`, `privacy` | `server.NewWithToken` (`/api/v1/*`), `mediagui.DownloadPanel`, `mediagui.GroupTasks`, `androidhost.NewHost`, `androidhost.NewExoPlayerView`, `platform.LockDataDir`, `privacy.LockState` |
+| **Local API, UI & OS** | `server`, `mediagui`, `androidhost`, `platform`, `privacy` | `server.NewWithToken` (`/api/v1/*`), `mediagui.DownloadPanel`, `mediagui.GroupTasks`, `androidhost.NewHost`, `androidhost.RegisterNetworkBridge`, `androidhost.NewExoPlayerView`, `platform.LockDataDir`, `privacy.LockState` |
 
 ## Build & Verification from Source
 
@@ -160,10 +164,11 @@ See [doc/en-us/development.md](doc/en-us/development.md) for SQLite 50,000-row s
 MyGo-MediaCore operates strictly local-first and initiates external network requests only when explicitly triggered by the user or host application:
 
 - **Local API isolation**: `server.Server` binds loopback interfaces only unless remote access is explicitly enabled, and requires a 256-bit in-memory bearer token on every `/api/v1/*` request. Tokens are never written to disk or logs.
-- **Authenticated peer mesh**: Peer-to-peer routes (`/peer/v1/*`) require mutual TLS 1.3 with Ed25519 certificate pinning and per-library operation grants. Proxy TUN interfaces, container bridges, and RFC 2544 Fake-IP addresses (`198.18.0.0/15`) are rejected automatically.
+- **Authenticated peer mesh**: Peer-to-peer routes (`/peer/v1/*`) require mutual TLS 1.3 with Ed25519 certificate pinning and per-library operation grants. Proxy TUN interfaces, localized Hyper-V/container bridges, cellular CGNAT radios, EasyTier MyGo Fusion sentinels, bare overlay DNS zones, and RFC 2544 Fake-IP addresses (`198.18.0.0/15`) are rejected automatically.
 - **Explicit on-demand binary & tracker downloads**:
   - `ffmpegbin.Install` downloads pinned GPL-3.0 FFmpeg 9.1 archives from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (Windows/Linux) or [Martin Riedl FFmpeg Builds](https://ffmpeg.martin-riedl.de/) (macOS) only on explicit user action, verifying SHA-256 digests and PE/ELF/Mach-O headers before placing executables in `<dataDir>/bin`.
   - `download.Install` downloads pinned Motrix `aria2` (`1.37.0-motrix.28`) archives from [motrixapp/aria2](https://github.com/motrixapp/aria2) only on explicit user action, and `download.RefreshTrackers` fetches [ngosang/trackerslist](https://github.com/ngosang/trackerslist) over HTTPS only when requested.
+  - Standalone desktop EasyTier networking (`MyGo-Network/etcores`) downloads pinned official EasyTier `v2.7.2` archives from [EasyTier/EasyTier](https://github.com/EasyTier/EasyTier) into the shared per-user MyGo cache only when a user joins an enabled desktop profile that is not already covered by `EasyTier MyGo`, verifying exact SHA-256 checksums before unpacking; secrets are write-only and passed solely via `ET_NETWORK_SECRET`.
   - Managed BitTorrent tasks disable DHT, peer exchange (PEX), and local peer discovery (LPD), routing tracker announces through a local bridge.
 - **Data separation & redaction**: `catalog.db` never stores titles, covers, synopses, or file paths. Provider and external-RPC credentials live in the OS native credential store (`platform.SecretStore`). Task logs (`storage.RedactLog`), diagnostic bundles (`Node.ExportDiagnosticsBundle`), and OS notifications (`privacy.FormatRedactedNotification`) scrub local filesystem paths and secrets.
 
@@ -177,10 +182,11 @@ MyGo-MediaCore operates strictly local-first and initiates external network requ
 
 - **[MyGo](https://github.com/egoist/mygo)** — Native cross-platform Go UI framework and build toolchain (MIT).
 - **[MyGo-UI](https://github.com/YuanZhe-99/MyGo-UI)** — Shared reactive UI helpers and scroll state utilities (MIT).
+- **[MyGo-Network](https://github.com/YuanZhe-99/MyGo-Network)** & **[MyGo-Helper](https://github.com/YuanZhe-99/MyGo-Helper)** — Unified `4x4` `NodeID`, `mygo-netbridge/v1` App Network Assistant client, duplicate-mesh arbitration, overlay-aware dialing, and atomic filesystem/IPC utilities (MIT).
 - **[modernc.org/sqlite](https://gitlab.com/cznic/sqlite)** — Pure-Go SQLite driver powering the triple-database store (BSD-3-Clause).
 - **[AndroidX Media3](https://developer.android.com/media/media3), Jetpack Window & [ZXing](https://github.com/zxing/zxing)** — Native Android playback, foldable posture detection, and QR pairing scanner libraries (Apache-2.0).
-- **[FFmpeg](https://ffmpeg.org/)** & **[aria2](https://aria2.github.io/)** — Independent external runtime programs invoked as separate child processes for media probing/encoding and managed transfers.
+- **[FFmpeg](https://ffmpeg.org/)**, **[aria2](https://aria2.github.io/)** & **[EasyTier](https://github.com/EasyTier/EasyTier)** — Independent external runtime programs invoked as separate child processes for media probing/encoding, managed transfers, and optional zero-privilege `no_tun` desktop overlay meshes.
 
 ## License
 
-MyGo-MediaCore is licensed under **[AGPL-3.0-only](LICENSE)**. Shared UI foundations (`MyGo` and `MyGo-UI`) are licensed under MIT; Go standard and extended libraries, `modernc.org/sqlite`, and `github.com/ulikunitz/xz` are licensed under BSD-3-Clause; AndroidX Media3, AndroidX Window, and ZXing libraries are licensed under Apache-2.0. Optional external executables (`FFmpeg` under GPL-3.0 and `aria2` under GPL-2.0-or-later with OpenSSL linking exceptions) run as separate processes and are not committed or bundled in source or desktop releases; Android `full` redistributors must provide corresponding source and notices, while `-tags=store` builds omit `aria2c`. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [doc/en-us/third-party.md](doc/en-us/third-party.md) for full attribution and redistribution terms.
+MyGo-MediaCore is licensed under **[AGPL-3.0-only](LICENSE)**. Shared UI and networking foundations (`MyGo`, `MyGo-UI`, `MyGo-Network`, and `MyGo-Helper`) are licensed under MIT; Go standard and extended libraries, `modernc.org/sqlite`, and `github.com/ulikunitz/xz` are licensed under BSD-3-Clause; AndroidX Media3, AndroidX Window, and ZXing libraries are licensed under Apache-2.0. Optional external executables (`FFmpeg` under GPL-3.0, `aria2` under GPL-2.0-or-later with OpenSSL linking exceptions, and `EasyTier` under LGPL-3.0-or-later) run as separate processes and are not committed or bundled in source or desktop releases; Android `full` redistributors must provide corresponding source and notices, while `-tags=store` builds omit `aria2c`. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [doc/en-us/third-party.md](doc/en-us/third-party.md) for full attribution and redistribution terms.

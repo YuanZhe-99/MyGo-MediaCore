@@ -123,6 +123,19 @@ type Host interface {
 	SystemBrightness() int
 	// SetWindowBrightness sets the activity brightness in percent or follows the system for negative values.
 	SetWindowBrightness(percent int)
+	// ResolveNodeID runs bidirectional Earliest-Timestamp-Wins NodeID consensus
+	// across installed certificate-verified sibling MyGo APKs and returns this
+	// device's canonical 16-hex unified MyGo NodeID.
+	ResolveNodeID() (string, error)
+	// WatchNodeID observes live runtime NodeID convergence updates (including
+	// foreground Activity resume refreshes) and pushes each converged 16-hex ID to Go.
+	WatchNodeID(onConverged func(string)) io.Closer
+	// OpenBridgeFD binds EasyTier MyGo's exported BridgeService via Binder and
+	// returns a detached AF_UNIX Os.socketpair file descriptor (>= 0).
+	OpenBridgeFD(timeoutMs int) (int, error)
+	// LinkSnapshotsJSON returns active Android ConnectivityManager network links
+	// serialized as a JSON array matching []androidbridge.LinkSnapshot.
+	LinkSnapshotsJSON() string
 }
 
 // ExoPlayerView embeds an AndroidX Media3 PlayerView backed by ExoPlayer

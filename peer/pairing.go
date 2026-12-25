@@ -20,13 +20,15 @@ import (
 
 // PairingInvite is a single-use, time-bounded pairing code + QR URI.
 type PairingInvite struct {
-	Code          string               `json:"code"`
-	URI           string               `json:"uri"`
-	PeerAddr      string               `json:"peerAddr"`
-	PeerAddrs     []string             `json:"peerAddrs,omitempty"`
-	PeerEndpoints []AdvertisedEndpoint `json:"peerEndpoints,omitempty"`
-	CertSHA256    string               `json:"certSha256"`
-	ExpiresAt     time.Time            `json:"expiresAt"`
+	Code                string               `json:"code"`
+	URI                 string               `json:"uri"`
+	PeerAddr            string               `json:"peerAddr"`
+	PeerAddrs           []string             `json:"peerAddrs,omitempty"`
+	PeerEndpoints       []AdvertisedEndpoint `json:"peerEndpoints,omitempty"`
+	CertSHA256          string               `json:"certSha256"`
+	MyGoNodeID          string               `json:"mygoNodeId,omitempty"`
+	MyGoNodeIDFormatted string               `json:"mygoNodeIdFormatted,omitempty"`
+	ExpiresAt           time.Time            `json:"expiresAt"`
 }
 
 type pairingManager struct {
@@ -57,6 +59,8 @@ func qrEndpointOrder(eps []AdvertisedEndpoint) []string {
 			continue
 		}
 		isDomain := storage.IsPeerHostname(norm)
+		lowerAddr := strings.ToLower(norm)
+		isMyGoInternal := strings.Contains(lowerAddr, ".mygo.internal:")
 		var r int
 		switch {
 		case ep.Manual:
@@ -67,10 +71,12 @@ func qrEndpointOrder(eps []AdvertisedEndpoint) []string {
 			r = 2
 		case ep.Kind == storage.EndpointKindMDNS:
 			r = 3
-		case ep.Kind == storage.EndpointKindTailscale || ep.Kind == storage.EndpointKindEasyTier:
+		case (ep.Kind == storage.EndpointKindTailscale || ep.Kind == storage.EndpointKindEasyTier) && !isMyGoInternal:
 			r = 4
-		default:
+		case isMyGoInternal:
 			r = 5
+		default:
+			r = 6
 		}
 		items = append(items, item{addr: norm, rank: r})
 	}
@@ -87,10 +93,11 @@ func qrEndpointOrder(eps []AdvertisedEndpoint) []string {
 	return storage.MergePeerAddresses(out)
 }
 
-func (pm *pairingManager) issue(nodeID identity.NodeID, endpoints []AdvertisedEndpoint, certSHA256 string, ttl time.Duration) (PairingInvite, error) {
+func (pm *pairingManager) issue(nodeID identity.NodeID, mygoNodeID string, endpoints []AdvertisedEndpoint, certSHA256 string, ttl time.Duration) (PairingInvite, error) {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
+	normMyGo := identity.NormalizeMyGoNodeID(mygoNodeID)
 	rawAddrs := make([]string, 0, len(endpoints))
 	for _, ep := range endpoints {
 		rawAddrs = append(rawAddrs, ep.Addr)
@@ -124,6 +131,12 @@ func (pm *pairingManager) issue(nodeID identity.NodeID, endpoints []AdvertisedEn
 	q.Set("node", string(nodeID))
 	q.Set("fp", certSHA256)
 	q.Set("code", code)
+	if normMyGo != "" {
+		q.Set("mg", normMyGo)
+		if len(prefix+q.Encode()) > maxPairingURIBytes {
+			q.Del("mg")
+		}
+	}
 	if len(qrCandidates) > 1 {
 		uriAddrs := []string{primary}
 		for _, cand := range qrCandidates[1:] {
@@ -144,13 +157,15 @@ func (pm *pairingManager) issue(nodeID identity.NodeID, endpoints []AdvertisedEn
 		}
 	}
 	return PairingInvite{
-		Code:          code,
-		URI:           prefix + q.Encode(),
-		PeerAddr:      primary,
-		PeerAddrs:     normAddrs,
-		PeerEndpoints: append([]AdvertisedEndpoint(nil), endpoints...),
-		CertSHA256:    certSHA256,
-		ExpiresAt:     exp,
+		Code:                code,
+		URI:                 prefix + q.Encode(),
+		PeerAddr:            primary,
+		PeerAddrs:           normAddrs,
+		PeerEndpoints:       append([]AdvertisedEndpoint(nil), endpoints...),
+		CertSHA256:          certSHA256,
+		MyGoNodeID:          normMyGo,
+		MyGoNodeIDFormatted: identity.FormatMyGoNodeID(normMyGo),
+		ExpiresAt:           exp,
 	}, nil
 }
 

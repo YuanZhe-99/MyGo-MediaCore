@@ -10,12 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +23,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/config"
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
+	"github.com/YuanZhe-99/MyGo-Network/bridge"
+	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 )
 
 // PeerProtocolVersion is the version of the mTLS /peer/v1 protocol.
@@ -37,6 +40,22 @@ const PeerProtocolVersion = 2
 // name on authenticated mTLS /peer/v1 requests and responses so paired devices
 // (including thin mobile clients without a listener) stay renamed in sync.
 func HeaderDisplayName() string { return domain.Header("Display-Name") }
+
+// HeaderMyGoNodeID carries the sender's canonical 16-hex unified MyGo NodeID on
+// authenticated mTLS /peer/v1 requests and responses so paired devices learn
+// and hot-update each other's 4x4 MyGo NodeID automatically on connect.
+func HeaderMyGoNodeID() string { return domain.Header("MyGo-Node-ID") }
+
+// DecodeMyGoNodeIDHeader validates and normalizes a HeaderMyGoNodeID header value.
+func DecodeMyGoNodeIDHeader(raw string) string {
+	return identity.NormalizeMyGoNodeID(raw)
+}
+
+func setMyGoNodeIDHeader(h http.Header, mygoNodeID string) {
+	if norm := identity.NormalizeMyGoNodeID(mygoNodeID); norm != "" {
+		h.Set(HeaderMyGoNodeID(), norm)
+	}
+}
 
 // ValidateDisplayName trims raw and verifies that it is non-empty, contains at
 // most 64 Unicode runes, and contains no control characters.
@@ -121,22 +140,107 @@ func CallerFromContext(ctx context.Context) (storage.PairedPeer, bool) {
 	return p, ok
 }
 
+// muxListener multiplexes a TCP listener with injected inbound streams (such as
+// EasyTier MyGo userspace bridge.ListenInbound connections) so both pass
+// through the same TLS 1.3 mTLS listener while preserving real peer RemoteAddr.
+type muxListener struct {
+	base  net.Listener
+	conns chan net.Conn
+	errs  chan error
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newMuxListener(base net.Listener) *muxListener {
+	ml := &muxListener{
+		base:  base,
+		conns: make(chan net.Conn, 32),
+		errs:  make(chan error, 1),
+		done:  make(chan struct{}),
+	}
+	go func() {
+		for {
+			c, err := base.Accept()
+			if err != nil {
+				select {
+				case <-ml.done:
+					return
+				default:
+				}
+				select {
+				case ml.errs <- err:
+				default:
+				}
+				return
+			}
+			select {
+			case ml.conns <- c:
+			case <-ml.done:
+				_ = c.Close()
+				return
+			}
+		}
+	}()
+	return ml
+}
+
+func (ml *muxListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-ml.conns:
+		return c, nil
+	case err := <-ml.errs:
+		return nil, err
+	case <-ml.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (ml *muxListener) Close() error {
+	var err error
+	ml.once.Do(func() {
+		close(ml.done)
+		err = ml.base.Close()
+	})
+	return err
+}
+
+func (ml *muxListener) Addr() net.Addr {
+	return ml.base.Addr()
+}
+
+func (ml *muxListener) Inject(c net.Conn) error {
+	if c == nil {
+		return errors.New("peer: nil injected conn")
+	}
+	select {
+	case <-ml.done:
+		_ = c.Close()
+		return net.ErrClosed
+	case ml.conns <- c:
+		return nil
+	}
+}
+
 // Server hosts the mutual-TLS 1.3 /peer/v1 HTTPS listener for one Media Core
 // node. It is started only when RemoteAccessEnabled is true.
 type Server struct {
 	mu                  sync.Mutex
 	id                  Identity
+	mygoNodeID          string
 	displayName         string
 	store               *storage.Store
 	pairing             *pairingManager
 	mux                 *http.ServeMux
 	srv                 *http.Server
 	ln                  net.Listener
+	muxLn               *muxListener
 	onPaired            func(storage.PairedPeer)
 	onPeerUpdated       func()
 	onUnpaired          func(identity.NodeID, string)
 	canTranscode        func() bool
 	preferredAV1Encoder func() string
+	bridgeStatusFn      func() *bridge.Status
+	extraEndpointsFn    func(port string) []AdvertisedEndpoint
 	deviceKind          string
 	advertiseAddrs      []string
 }
@@ -194,10 +298,48 @@ func (s *Server) DisplayName() string {
 	return s.displayName
 }
 
+// SetMyGoNodeID updates this node's unified 16-hex MyGo NodeID advertised in
+// pairing invites, headers, pings, and manifests (supporting live runtime
+// convergence on Android).
+func (s *Server) SetMyGoNodeID(id string) {
+	norm := identity.NormalizeMyGoNodeID(id)
+	s.mu.Lock()
+	s.mygoNodeID = norm
+	s.id.MyGoNodeID = norm
+	s.mu.Unlock()
+}
+
+// MyGoNodeID returns this server's current canonical 16-hex MyGo NodeID.
+func (s *Server) MyGoNodeID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mygoNodeID
+}
+
+// SetBridgeStatusFunc registers an optional provider returning the live
+// EasyTier MyGo bridge.Status so AdvertisedEndpoints merges authoritative
+// overlay domains and virtual IPs automatically.
+func (s *Server) SetBridgeStatusFunc(fn func() *bridge.Status) {
+	s.mu.Lock()
+	s.bridgeStatusFn = fn
+	s.mu.Unlock()
+	InvalidateLocalEndpointCache()
+}
+
+// SetExtraEndpointsFunc registers an optional provider returning additional
+// auto-discovered endpoints (such as standalone no_tun EasyTier virtual IPs)
+// for the active peer listener port.
+func (s *Server) SetExtraEndpointsFunc(fn func(port string) []AdvertisedEndpoint) {
+	s.mu.Lock()
+	s.extraEndpointsFn = fn
+	s.mu.Unlock()
+}
+
 // NewServer constructs a peer Server backed by id and store.
 func NewServer(id Identity, displayName string, store *storage.Store, onPaired func(storage.PairedPeer)) *Server {
 	s := &Server{
 		id:          id,
+		mygoNodeID:  identity.NormalizeMyGoNodeID(id.MyGoNodeID),
 		displayName: displayName,
 		store:       store,
 		pairing:     &pairingManager{},
@@ -233,22 +375,41 @@ func (s *Server) Start(addr string) error {
 	if err != nil {
 		return err
 	}
+	ml := newMuxListener(rawLn)
 	tlsCfg := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{s.id.Certificate},
 		ClientAuth:   tls.RequestClientCert,
 	}
-	tlsLn := tls.NewListener(rawLn, tlsCfg)
+	tlsLn := tls.NewListener(ml, tlsCfg)
 	srv := &http.Server{
 		Handler:           s.mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	s.muxLn = ml
 	s.ln = tlsLn
 	s.srv = srv
 	go func() {
 		_ = srv.Serve(tlsLn)
 	}()
 	return nil
+}
+
+// InjectRawConn feeds an inbound virtual TCP stream (such as a connection
+// accepted via bridge.Client.ListenInbound in Android userspace mode) directly
+// into the server's TLS 1.3 mTLS listener while preserving the connection's
+// authentic virtual RemoteAddr.
+func (s *Server) InjectRawConn(rawConn net.Conn) error {
+	s.mu.Lock()
+	ml := s.muxLn
+	s.mu.Unlock()
+	if ml == nil {
+		if rawConn != nil {
+			_ = rawConn.Close()
+		}
+		return net.ErrClosed
+	}
+	return ml.Inject(rawConn)
 }
 
 // Stop shuts down the peer TLS listener immediately.
@@ -258,6 +419,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	ln := s.ln
 	s.srv = nil
 	s.ln = nil
+	s.muxLn = nil
 	s.mu.Unlock()
 	if srv != nil {
 		return srv.Shutdown(ctx)
@@ -266,6 +428,23 @@ func (s *Server) Stop(ctx context.Context) error {
 		return ln.Close()
 	}
 	return nil
+}
+
+// Port returns the active TCP listener port, or 0 when stopped.
+func (s *Server) Port() uint16 {
+	addr := s.Addr()
+	if addr == "" {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return 0
+	}
+	return uint16(n)
 }
 
 // Addr returns the bound listener address, or empty string when stopped.
@@ -355,12 +534,15 @@ func (s *Server) SetAdvertiseAddrs(addrs []string) {
 // AdvertisedEndpoints returns all client-connectable endpoints for this server:
 // host-configured manual advertise addresses first (Manual == true, Tier 2 on
 // peers), followed by filtered auto-detected LAN, verified mDNS (.local),
-// Tailscale, EasyTier, mesh, and WAN endpoints when bound to 0.0.0.0 or ::, or
-// the explicit bind address (such as 127.0.0.1 in tests) when bound specifically.
+// Tailscale, EasyTier, bridge overlay, standalone no_tun EasyTier, mesh, and
+// WAN endpoints when bound to 0.0.0.0 or ::, or the explicit bind address (such
+// as 127.0.0.1 in tests) when bound specifically.
 func (s *Server) AdvertisedEndpoints() []AdvertisedEndpoint {
 	s.mu.Lock()
 	custom := append([]string(nil), s.advertiseAddrs...)
 	ln := s.ln
+	bridgeFn := s.bridgeStatusFn
+	extraFn := s.extraEndpointsFn
 	s.mu.Unlock()
 	if ln == nil {
 		return nil
@@ -394,9 +576,18 @@ func (s *Server) AdvertisedEndpoints() []AdvertisedEndpoint {
 		add(AdvertisedEndpoint{Addr: addr, Kind: storage.InferEndpointKind(addr)})
 		return out
 	}
+	var hubStatus *bridge.Status
+	if bridgeFn != nil {
+		hubStatus = bridgeFn()
+	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
-		for _, ep := range detectAdvertiseEndpoints(port) {
+		for _, ep := range detectAdvertiseEndpointsWithBridge(port, hubStatus) {
 			add(ep)
+		}
+		if extraFn != nil {
+			for _, ep := range extraFn(port) {
+				add(ep)
+			}
 		}
 		if len(out) == 0 {
 			add(AdvertisedEndpoint{
@@ -407,6 +598,16 @@ func (s *Server) AdvertisedEndpoints() []AdvertisedEndpoint {
 		return out
 	}
 	add(AdvertisedEndpoint{Addr: addr, Kind: storage.InferEndpointKind(addr)})
+	if hubStatus != nil {
+		for _, ep := range fromNetAddrAdvertised(netaddr.MergeBridgeStatus(nil, port, hubStatus)) {
+			add(ep)
+		}
+	}
+	if extraFn != nil {
+		for _, ep := range extraFn(port) {
+			add(ep)
+		}
+	}
 	return out
 }
 
@@ -435,13 +636,13 @@ func (s *Server) AdvertisedAddr() string {
 
 // IssuePairingInvite generates a single-use 6-digit code and QR URI embedding
 // prioritized advertised addresses within the QR byte budget alongside the full
-// AdvertisedEndpoints list.
+// AdvertisedEndpoints list and this node's unified 4x4 MyGo NodeID.
 func (s *Server) IssuePairingInvite(ttl time.Duration) (PairingInvite, error) {
 	eps := s.AdvertisedEndpoints()
 	if len(eps) == 0 {
 		return PairingInvite{}, errors.New("peer: remote access must be enabled before creating a pairing code")
 	}
-	return s.pairing.issue(s.id.NodeID, eps, s.id.CertSHA256, ttl)
+	return s.pairing.issue(s.id.NodeID, s.MyGoNodeID(), eps, s.id.CertSHA256, ttl)
 }
 
 func isLoopbackRemoteAddr(remoteAddr string) bool {
@@ -476,9 +677,32 @@ func (s *Server) requirePeer(next http.HandlerFunc) http.HandlerFunc {
 				s.applyCallerDisplayName(r.Context(), &peerRec, clean)
 			}
 		}
+		if mgHdr := r.Header.Get(HeaderMyGoNodeID()); mgHdr != "" {
+			if norm := DecodeMyGoNodeIDHeader(mgHdr); norm != "" {
+				s.applyCallerMyGoNodeID(r.Context(), &peerRec, norm)
+			}
+		}
 		setDisplayNameHeader(w.Header(), s.DisplayName())
+		setMyGoNodeIDHeader(w.Header(), s.MyGoNodeID())
 		ctx := context.WithValue(r.Context(), peerCtxKey{}, peerRec)
 		next(w, r.WithContext(ctx))
+	}
+}
+
+func (s *Server) applyCallerMyGoNodeID(ctx context.Context, peerRec *storage.PairedPeer, norm string) {
+	if peerRec == nil || norm == "" || norm == peerRec.MyGoNodeID {
+		return
+	}
+	changed, err := s.store.UpdatePeerMyGoNodeID(ctx, peerRec.NodeID, norm)
+	if err != nil || !changed {
+		return
+	}
+	peerRec.MyGoNodeID = norm
+	s.mu.Lock()
+	cb := s.onPeerUpdated
+	s.mu.Unlock()
+	if cb != nil {
+		cb()
 	}
 }
 
@@ -500,6 +724,7 @@ func (s *Server) applyCallerDisplayName(ctx context.Context, peerRec *storage.Pa
 
 type pairRequest struct {
 	NodeID              identity.NodeID      `json:"nodeId"`
+	MyGoNodeID          string               `json:"mygoNodeId,omitempty"`
 	DisplayName         string               `json:"displayName"`
 	Platform            string               `json:"platform"`
 	DeviceKind          string               `json:"deviceKind,omitempty"`
@@ -513,6 +738,7 @@ type pairRequest struct {
 type pairResponse struct {
 	ProtocolVersion     int                  `json:"protocolVersion"`
 	NodeID              identity.NodeID      `json:"nodeId"`
+	MyGoNodeID          string               `json:"mygoNodeId,omitempty"`
 	DisplayName         string               `json:"displayName"`
 	Platform            string               `json:"platform"`
 	DeviceKind          string               `json:"deviceKind,omitempty"`
@@ -565,6 +791,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	peerRec := storage.PairedPeer{
 		NodeID:          req.NodeID,
+		MyGoNodeID:      identity.NormalizeMyGoNodeID(req.MyGoNodeID),
 		DisplayName:     strings.TrimSpace(req.DisplayName),
 		Address:         callerPrimary,
 		Addresses:       callerAddrs,
@@ -592,6 +819,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(pairResponse{
 		ProtocolVersion:     PeerProtocolVersion,
 		NodeID:              s.id.NodeID,
+		MyGoNodeID:          s.MyGoNodeID(),
 		DisplayName:         s.DisplayName(),
 		Platform:            runtime.GOOS + "/" + runtime.GOARCH,
 		DeviceKind:          s.DeviceKind(),
@@ -616,6 +844,7 @@ type PingInfo struct {
 	OK                  bool                   `json:"ok"`
 	ProtocolVersion     int                    `json:"protocolVersion"`
 	NodeID              identity.NodeID        `json:"nodeId"`
+	MyGoNodeID          string                 `json:"mygoNodeId,omitempty"`
 	DisplayName         string                 `json:"displayName"`
 	Platform            string                 `json:"platform"`
 	DeviceKind          string                 `json:"deviceKind,omitempty"`
@@ -663,11 +892,15 @@ func (s *Server) handleSetPeerEndpoints(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var body struct {
-		Endpoints []AdvertisedEndpoint `json:"endpoints"`
+		MyGoNodeID string               `json:"mygoNodeId,omitempty"`
+		Endpoints  []AdvertisedEndpoint `json:"endpoints"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
 		http.Error(w, "invalid endpoints payload", http.StatusBadRequest)
 		return
+	}
+	if norm := identity.NormalizeMyGoNodeID(body.MyGoNodeID); norm != "" {
+		s.applyCallerMyGoNodeID(r.Context(), &caller, norm)
 	}
 	if len(body.Endpoints) > 0 {
 		filtered := FilterRemoteEndpoints(body.Endpoints, isLoopbackRemoteAddr(r.RemoteAddr))
@@ -684,6 +917,7 @@ func (s *Server) handleSetPeerEndpoints(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":                  true,
+		"mygoNodeId":          s.MyGoNodeID(),
 		"advertisedEndpoints": s.AdvertisedEndpoints(),
 	})
 }
@@ -717,6 +951,7 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		OK:                  true,
 		ProtocolVersion:     PeerProtocolVersion,
 		NodeID:              s.id.NodeID,
+		MyGoNodeID:          s.MyGoNodeID(),
 		DisplayName:         s.DisplayName(),
 		Platform:            runtime.GOOS + "/" + runtime.GOARCH,
 		DeviceKind:          s.DeviceKind(),
@@ -779,6 +1014,7 @@ func PairWithPeerEndpoints(ctx context.Context, localID Identity, localName stri
 	}
 	payload, _ := json.Marshal(pairRequest{
 		NodeID:              localID.NodeID,
+		MyGoNodeID:          identity.NormalizeMyGoNodeID(localID.MyGoNodeID),
 		DisplayName:         localName,
 		Platform:            runtime.GOOS + "/" + runtime.GOARCH,
 		DeviceKind:          DefaultDeviceKind(),
@@ -848,6 +1084,7 @@ func PairWithPeerEndpoints(ctx context.Context, localID Identity, localName stri
 
 	rec := storage.PairedPeer{
 		NodeID:          pr.NodeID,
+		MyGoNodeID:      identity.NormalizeMyGoNodeID(pr.MyGoNodeID),
 		DisplayName:     pr.DisplayName,
 		Address:         addr,
 		Addresses:       storage.MergePeerAddresses([]string{addr}, cands, pr.PeerAddrs),
@@ -1171,6 +1408,7 @@ func pingPeerInfoAt(ctx context.Context, localID Identity, localName, addr, cert
 		return PingInfo{}, err
 	}
 	setDisplayNameHeader(req.Header, localName)
+	setMyGoNodeIDHeader(req.Header, localID.MyGoNodeID)
 	start := time.Now()
 	resp, err := cli.Do(req)
 	if err != nil {
@@ -1189,6 +1427,10 @@ func pingPeerInfoAt(ctx context.Context, localID Identity, localName, addr, cert
 	}
 	if info.ProtocolVersion <= 0 {
 		info.ProtocolVersion = 1
+	}
+	info.MyGoNodeID = identity.NormalizeMyGoNodeID(info.MyGoNodeID)
+	if info.MyGoNodeID == "" {
+		info.MyGoNodeID = DecodeMyGoNodeIDHeader(resp.Header.Get(HeaderMyGoNodeID()))
 	}
 	info.DeviceKind = NormalizeDeviceKind(info.DeviceKind, info.Platform)
 	info.MatchedAddr = addr
@@ -1263,6 +1505,7 @@ func announceDisplayNameAt(ctx context.Context, localID Identity, cleanName, add
 	}
 	req.Header.Set("Content-Type", "application/json")
 	setDisplayNameHeader(req.Header, cleanName)
+	setMyGoNodeIDHeader(req.Header, localID.MyGoNodeID)
 	resp, err := cli.Do(req)
 	if err != nil {
 		return "", err
@@ -1333,7 +1576,10 @@ func AnnounceEndpoints(ctx context.Context, localID Identity, peerRec storage.Pa
 }
 
 func announceEndpointsAt(ctx context.Context, localID Identity, endpoints []AdvertisedEndpoint, addr, certSHA256 string) ([]AdvertisedEndpoint, error) {
-	payload, err := json.Marshal(map[string]any{"endpoints": endpoints})
+	payload, err := json.Marshal(map[string]any{
+		"mygoNodeId": identity.NormalizeMyGoNodeID(localID.MyGoNodeID),
+		"endpoints":  endpoints,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1344,6 +1590,7 @@ func announceEndpointsAt(ctx context.Context, localID Identity, endpoints []Adve
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	setMyGoNodeIDHeader(req.Header, localID.MyGoNodeID)
 	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, err

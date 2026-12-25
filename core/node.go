@@ -66,10 +66,14 @@ type Node struct {
 	fetchEng            *fetch.Engine
 	peerID              peer.Identity
 	peerSrv             *peer.Server
+	network             *peer.NetworkManager
 	peersync            *peersync.Engine
 	discovery           *peer.Discovery
 	streams             *streaming.Manager
 	secrets             *platform.SecretStore
+	easyTierSecretMu    sync.Mutex
+	syncLeaseMu         sync.Mutex
+	syncLeaseRelease    func()
 	taskNotifier        TaskNotifier
 	peerRevokedNotifier func(nodeID identity.NodeID, displayName string)
 	resourceProbe       func() ResourceSnapshot
@@ -131,6 +135,8 @@ type NodeStatus struct {
 	ProtocolVersion     int             `json:"protocolVersion"`
 	ProductVersion      string          `json:"productVersion"`
 	NodeID              identity.NodeID `json:"nodeId"`
+	MyGoNodeID          string          `json:"mygoNodeId,omitempty"`
+	MyGoNodeIDFormatted string          `json:"mygoNodeIdFormatted,omitempty"`
 	DisplayName         string          `json:"displayName"`
 	RemoteAccessEnabled bool            `json:"remoteAccessEnabled"`
 	PrivacyBlur         bool            `json:"privacyBlur"`
@@ -273,6 +279,14 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		_ = st.Close()
 		return nil, err
 	}
+	if localMyGoID, lerr := identity.LocalMyGoNodeID(); lerr == nil && !localMyGoID.IsZero() {
+		hexID := localMyGoID.Hex()
+		if cfg.MyGoNodeID != hexID {
+			cfg.MyGoNodeID = hexID
+			_ = config.Save(dir, cfg)
+		}
+	}
+	pid.MyGoNodeID = identity.NormalizeMyGoNodeID(cfg.MyGoNodeID)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	n := &Node{
 		dir:                dir,
@@ -310,6 +324,7 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 	n.streams.SetOnPeerAddrMatched(func(mctx context.Context, peerID identity.NodeID, addr string) {
 		_ = st.TouchPeerSeen(mctx, peerID, addr)
 	})
+	n.streams.SetLeaseAcquireFunc(n.AcquireNetworkLease)
 	cfg = n.Config()
 	ffmpegbin.Configure(cfg.FFmpegPath, dir)
 	n.watcher = watcher.New(st, 15*time.Second, 2, func(wctx context.Context, libID identity.LibraryID) {
@@ -354,6 +369,9 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		n.handleRemotePeerRevoked(context.Background(), peerID, displayName)
 	})
 	n.peerSrv.SetAdvertiseAddrs(cfg.PeerAdvertiseAddrs)
+	n.peerSrv.SetMyGoNodeID(cfg.MyGoNodeID)
+	n.peerSrv.SetBridgeStatusFunc(n.bridgeStatus)
+	n.peerSrv.SetExtraEndpointsFunc(n.standaloneEndpoints)
 	n.peerSrv.SetDeviceKind(peer.DefaultDeviceKind())
 	n.peerSrv.SetPreferredAV1EncoderFunc(n.preferredAV1Encoder)
 	n.peerSrv.SetCanTranscodeFunc(func() bool {
@@ -439,6 +457,20 @@ func (n *Node) Close() error {
 	}
 	if n.streams != nil {
 		n.streams.Close()
+	}
+	n.syncLeaseMu.Lock()
+	syncRel := n.syncLeaseRelease
+	n.syncLeaseRelease = nil
+	n.syncLeaseMu.Unlock()
+	if syncRel != nil {
+		syncRel()
+	}
+	n.mu.Lock()
+	nm := n.network
+	n.network = nil
+	n.mu.Unlock()
+	if nm != nil {
+		nm.Close()
 	}
 	if n.discovery != nil {
 		n.discovery.Stop()
@@ -583,6 +615,8 @@ func (n *Node) Status(ctx context.Context) (NodeStatus, error) {
 		ProtocolVersion:     ProtocolVersion,
 		ProductVersion:      domain.Current().Version,
 		NodeID:              cfg.NodeID,
+		MyGoNodeID:          cfg.MyGoNodeID,
+		MyGoNodeIDFormatted: identity.FormatMyGoNodeID(cfg.MyGoNodeID),
 		DisplayName:         cfg.DisplayName,
 		RemoteAccessEnabled: cfg.RemoteAccessEnabled,
 		PrivacyBlur:         cfg.PrivacyBlur,

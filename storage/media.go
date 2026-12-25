@@ -1028,6 +1028,14 @@ ALTER TABLE paired_peers ADD COLUMN remote_endpoints_json TEXT NOT NULL DEFAULT 
 `,
 		post: migratePairedPeerEndpointsTx,
 	},
+	{
+		version: 22,
+		sql: `
+ALTER TABLE paired_peers ADD COLUMN mygo_node_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_paired_peers_mygo_node_id ON paired_peers (mygo_node_id) WHERE mygo_node_id != '';
+`,
+		post: migratePairedPeerEndpointsV22Tx,
+	},
 }
 
 const libraryCols = `library_id, name, mode, organize_confirmed, organize_confirm_changes, path_template, unknown_year_label, missing_code_folder, part_format, auto_fetch, backup_mode, av1_enabled, sync_group_id, organize_template_rev, organize_template_node, move_sidecars, sanitize_filenames, fetch_source_scope, fetch_mode, policy_rev, policy_node, created_at, updated_at`

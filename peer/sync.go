@@ -82,6 +82,7 @@ type CatalogChangesResponse struct {
 // or after incremental sync without transferring titles or paths.
 type CatalogManifestResponse struct {
 	NodeID              identity.NodeID      `json:"nodeId"`
+	MyGoNodeID          string               `json:"mygoNodeId,omitempty"`
 	DisplayName         string               `json:"displayName,omitempty"`
 	ProtocolVersion     int                  `json:"protocolVersion"`
 	PermVersion         int64                `json:"permVersion"`
@@ -150,6 +151,7 @@ func (s *Server) handleCatalogManifest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(CatalogManifestResponse{
 		NodeID:              s.id.NodeID,
+		MyGoNodeID:          s.MyGoNodeID(),
 		DisplayName:         s.DisplayName(),
 		ProtocolVersion:     PeerProtocolVersion,
 		PermVersion:         caller.GrantedPermVersion,
@@ -565,6 +567,7 @@ func FetchCatalogManifestWithName(ctx context.Context, localID Identity, localNa
 		return CatalogManifestResponse{}, err
 	}
 	setDisplayNameHeader(req.Header, localName)
+	setMyGoNodeIDHeader(req.Header, localID.MyGoNodeID)
 	resp, err := cli.Do(req)
 	if err != nil {
 		return CatalogManifestResponse{}, err
@@ -579,6 +582,10 @@ func FetchCatalogManifestWithName(ctx context.Context, localID Identity, localNa
 	var out CatalogManifestResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
 		return CatalogManifestResponse{}, err
+	}
+	out.MyGoNodeID = identity.NormalizeMyGoNodeID(out.MyGoNodeID)
+	if out.MyGoNodeID == "" {
+		out.MyGoNodeID = DecodeMyGoNodeIDHeader(resp.Header.Get(HeaderMyGoNodeID()))
 	}
 	if rawHdr := resp.Header.Get(HeaderDisplayName()); rawHdr != "" {
 		out.NameHeaderSeen = true
