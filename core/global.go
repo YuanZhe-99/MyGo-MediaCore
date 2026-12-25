@@ -386,7 +386,7 @@ func (n *Node) fetchRemoteWorkDetail(ctx context.Context, mediaID identity.Media
 		}
 		eds := make([]EditionDetail, 0, len(remote.Editions))
 		for _, ed := range remote.Editions {
-			prog, _ := n.store.GetEditionProgress(ctx, ed.EditionID)
+			prog, _ := n.ResolveEditionProgress(ctx, mediaID, ed, ed.EditionID)
 			eds = append(eds, EditionDetail{Edition: ed, Progress: prog})
 		}
 		files := make([]identity.MediaFile, 0, len(remote.Files))

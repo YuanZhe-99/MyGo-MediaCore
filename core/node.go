@@ -299,6 +299,13 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		subs:               map[uint64]func(){},
 	}
 	n.backfillAV1DeviceConfig(ctx)
+	n.streams.SetPeerLookup(func(lctx context.Context, peerID identity.NodeID) (storage.PairedPeer, bool) {
+		p, perr := st.GetPairedPeer(lctx, peerID)
+		return p, perr == nil
+	})
+	n.streams.SetOnPeerAddrMatched(func(mctx context.Context, peerID identity.NodeID, addr string) {
+		_ = st.TouchPeerSeen(mctx, peerID, addr)
+	})
 	cfg = n.Config()
 	ffmpegbin.Configure(cfg.FFmpegPath, dir)
 	n.watcher = watcher.New(st, 15*time.Second, 2, func(wctx context.Context, libID identity.LibraryID) {
@@ -389,9 +396,9 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 			_ = n.discovery.Start(ctx)
 		}
 	}
-	go n.watcher.Run(bgCtx)
-	go n.runBackgroundSyncLoop(bgCtx)
-	go n.runBackgroundFetchLoop(bgCtx)
+	n.runTrackedBg(func(bg context.Context) { n.watcher.Run(bg) })
+	n.runTrackedBg(func(bg context.Context) { n.runBackgroundSyncLoop(bg) })
+	n.runTrackedBg(func(bg context.Context) { n.runBackgroundFetchLoop(bg) })
 	n.announceDisplayNameAsync()
 	return n, nil
 }
@@ -839,7 +846,7 @@ func (n *Node) GetWorkDetail(ctx context.Context, mediaID identity.MediaID) (Wor
 	}
 	edDetails := make([]EditionDetail, 0, len(eds))
 	for _, ed := range eds {
-		prog, err := n.store.GetEditionProgress(ctx, ed.EditionID)
+		prog, err := n.ResolveEditionProgress(ctx, mediaID, ed, ed.EditionID)
 		if err != nil {
 			return WorkDetail{}, err
 		}

@@ -593,6 +593,36 @@ func (s *Store) GetEditionProgress(ctx context.Context, editionID identity.Editi
 	return p, nil
 }
 
+// ListMediaProgress returns all saved edition playback progress rows for
+// mediaID ordered by most recently played first.
+func (s *Store) ListMediaProgress(ctx context.Context, mediaID identity.MediaID) ([]EditionProgress, error) {
+	if mediaID == "" {
+		return nil, nil
+	}
+	rows, err := s.userdataDB.QueryContext(ctx, `
+		SELECT edition_id, media_id, position_ms, duration_ms, completed, play_count, rewatch_epoch, logical_rev, device_id, last_played_at
+		FROM edition_progress
+		WHERE media_id = ?
+		ORDER BY last_played_at DESC, logical_rev DESC`, string(mediaID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EditionProgress
+	for rows.Next() {
+		var p EditionProgress
+		var comp int
+		var last int64
+		if err := rows.Scan(&p.EditionID, &p.MediaID, &p.PositionMs, &p.DurationMs, &comp, &p.PlayCount, &p.RewatchEpoch, &p.LogicalRev, &p.DeviceID, &last); err != nil {
+			return nil, err
+		}
+		p.Completed = comp != 0
+		p.LastPlayedAt = time.Unix(last, 0).UTC()
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // ListContinueWatching returns the most recently played incomplete editions.
 func (s *Store) ListContinueWatching(ctx context.Context, limit int) ([]EditionProgress, error) {
 	if limit <= 0 || limit > 50 {

@@ -1,5 +1,11 @@
 # Version history
 
+## v0.1.10
+
+Hardened remote playback recovery, live-transcode start-offset seeking, cross-device timeline-safe progress resolution, Android ExoPlayer idle recovery, and clean background-loop shutdown on `Node.Close` (no database schema migration required).
+
+`streaming.Manager` now refreshes peer endpoint lists dynamically via `SetPeerLookup`, fails over across ranked `Tier 1 > Tier 2 > Tier 3` addresses and evicts stale half-open pooled connections when an upstream address drops, enforces a per-read body idle watchdog so stalled TCP sockets abort promptly instead of wedging playback, and forwards `?startMs=` (`Ticket.StartMs`) to `peer.ServeLiveStreamAt` / `peer.BuildFFmpegLiveArgsAt` (fast `-ss` input seek before `-i`). Added `Store.ListMediaProgress` and `Node.ResolveEditionProgress` (wired into `GetWorkDetail`, remote work detail hydration, and `ResolvePlaybackSourcesWithCaps`) so playback progress synced via `userdata_oplog` across Stream-mode devices with distinct random `EditionID`s resolves automatically onto verified `SameTimeline` editions without ever leaking across different cuts. Updated `androidhost` `AndroidExoPlayerView` (`play` and `seekTo`) to automatically re-`prepare()` when recovering from `Player.STATE_IDLE` after transient stream errors and clear `lastError` upon reaching `Player.STATE_READY`. Tracked `watcher`, background sync, and background fetch loops under `Node`'s background wait group so `Node.Close` drains all SQLite readers before closing database handles on Windows. Checked Go `1.27.5`, MyGo `v1.0.0-beta.16`, and `MyGo-UI v0.1.1`, unchanged.
+
 ## v0.1.9
 
 Made offline unilateral-unpair lifecycle tests in `core` close and reopen the simulated offline node (`Node.Close` / `Open`) before unilateral revocation so background outbound sync goroutines cannot race ahead of the post-wake assertions under `-race`. Checked Go `1.27.5`, MyGo `v1.0.0-beta.16`, and `MyGo-UI v0.1.1`, unchanged.

@@ -52,6 +52,103 @@ func (n *Node) ResolvePlaybackSources(ctx context.Context, mediaID identity.Medi
 	return n.ResolvePlaybackSourcesWithCaps(ctx, mediaID, editionID, policy, resolver.DefaultClientCaps())
 }
 
+// ResolveEditionProgress finds the best saved playback progress for target on
+// mediaID, checking exact EditionID matches (target.EditionID and any
+// preferredEditionIDs) first and falling back to cross-device synced progress
+// rows on mediaID only when their timeline duration matches target within
+// identity.TimelineToleranceMs (never inheriting blindly across different cuts
+// or multi-part splits).
+func (n *Node) ResolveEditionProgress(ctx context.Context, mediaID identity.MediaID, target identity.Edition, preferredEditionIDs ...identity.EditionID) (storage.EditionProgress, error) {
+	hasActivity := func(p storage.EditionProgress) bool {
+		return p.PositionMs > 0 || p.Completed || p.PlayCount > 0
+	}
+	var bestExact storage.EditionProgress
+	var foundExact bool
+	checkID := func(id identity.EditionID) error {
+		if id == "" {
+			return nil
+		}
+		p, err := n.store.GetEditionProgress(ctx, id)
+		if err != nil {
+			return err
+		}
+		if hasActivity(p) && (!foundExact || p.LastPlayedAt.After(bestExact.LastPlayedAt)) {
+			bestExact = p
+			foundExact = true
+		}
+		return nil
+	}
+	if err := checkID(target.EditionID); err != nil {
+		return storage.EditionProgress{}, err
+	}
+	for _, pref := range preferredEditionIDs {
+		if pref == target.EditionID {
+			continue
+		}
+		if err := checkID(pref); err != nil {
+			return storage.EditionProgress{}, err
+		}
+	}
+	if foundExact {
+		bestExact.EditionID = target.EditionID
+		return bestExact, nil
+	}
+	if mediaID == "" || target.DurationMs <= 0 || target.PartCount > 1 {
+		return storage.EditionProgress{EditionID: target.EditionID, MediaID: mediaID}, nil
+	}
+
+	allProg, err := n.store.ListMediaProgress(ctx, mediaID)
+	if err != nil || len(allProg) == 0 {
+		return storage.EditionProgress{EditionID: target.EditionID, MediaID: mediaID}, err
+	}
+	localEds, _ := n.store.ListEditions(ctx, mediaID)
+	localByID := make(map[identity.EditionID]identity.Edition, len(localEds))
+	for _, le := range localEds {
+		localByID[le.EditionID] = le
+	}
+	for _, p := range allProg {
+		if !hasActivity(p) {
+			continue
+		}
+		if other, ok := localByID[p.EditionID]; ok {
+			if target.CutKind != "" && other.CutKind != "" && !identity.SameTimeline(target, other) {
+				continue
+			}
+			if other.PartCount > 1 {
+				continue
+			}
+			dur := other.DurationMs
+			if dur <= 0 {
+				dur = p.DurationMs
+			}
+			if dur <= 0 {
+				continue
+			}
+			diff := target.DurationMs - dur
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= identity.TimelineToleranceMs(target.DurationMs, dur) {
+				p.EditionID = target.EditionID
+				return p, nil
+			}
+			continue
+		}
+		if p.DurationMs <= 0 {
+			continue
+		}
+		diff := target.DurationMs - p.DurationMs
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= identity.TimelineToleranceMs(target.DurationMs, p.DurationMs) {
+			p.EditionID = target.EditionID
+			return p, nil
+		}
+	}
+	return storage.EditionProgress{EditionID: target.EditionID, MediaID: mediaID}, nil
+}
+
 // ResolvePlaybackSourcesWithCaps aggregates available local and authorized
 // remote candidates for mediaID, filtering strictly to editionID (or a
 // timeline-compatible edition) when editionID is specified, honoring per-file
@@ -64,48 +161,26 @@ func (n *Node) ResolvePlaybackSourcesWithCaps(ctx context.Context, mediaID ident
 	var targetEd identity.Edition
 	var hasTargetEd bool
 
-	// 1. Local candidates.
-	if files, err := n.store.ListMediaFiles(ctx, mediaID); err == nil {
-		eds, _ := n.store.ListEditions(ctx, mediaID)
-		edByID := map[identity.EditionID]identity.Edition{}
-		for _, ed := range eds {
-			edByID[ed.EditionID] = ed
-			if editionID != "" && ed.EditionID == editionID {
-				targetEd = ed
-				hasTargetEd = true
-			}
+	localFiles, localFilesErr := n.store.ListMediaFiles(ctx, mediaID)
+	localEds, _ := n.store.ListEditions(ctx, mediaID)
+	localEdByID := make(map[identity.EditionID]identity.Edition, len(localEds))
+	for _, ed := range localEds {
+		localEdByID[ed.EditionID] = ed
+		if editionID != "" && ed.EditionID == editionID {
+			targetEd = ed
+			hasTargetEd = true
 		}
-		for _, f := range files {
-			if !f.Available {
-				continue
+	}
+	if editionID != "" && !hasTargetEd {
+		if prog, perr := n.store.GetEditionProgress(ctx, editionID); perr == nil && prog.DurationMs > 0 {
+			targetEd = identity.Edition{
+				EditionID:  editionID,
+				MediaID:    mediaID,
+				CutKind:    identity.CutStandard,
+				DurationMs: prog.DurationMs,
+				PartCount:  1,
 			}
-			if editionID != "" && f.EditionID != editionID {
-				continue
-			}
-			ed := edByID[f.EditionID]
-			raw = append(raw, resolver.Candidate{
-				MediaID:            mediaID,
-				EditionID:          f.EditionID,
-				EditionLabel:       ed.Label,
-				CutKind:            ed.CutKind,
-				FileID:             f.FileID,
-				FileRole:           f.FileRole,
-				PartNumber:         f.PartNumber,
-				NodeID:             cfg.NodeID,
-				NodeName:           cfg.DisplayName,
-				IsLocal:            true,
-				Online:             true,
-				AuthorizedPlay:     true,
-				SourceCanTranscode: localCanTranscode,
-				VideoCodec:         f.VideoCodec,
-				AudioCodec:         f.AudioCodec,
-				Container:          f.Container,
-				Width:              f.Width,
-				Height:             f.Height,
-				DurationMs:         f.DurationMs,
-				SizeBytes:          f.SizeBytes,
-				RTTMs:              0,
-			})
+			hasTargetEd = true
 		}
 	}
 
@@ -166,7 +241,7 @@ func (n *Node) ResolvePlaybackSourcesWithCaps(ctx context.Context, mediaID ident
 				_ = n.store.SetPeerRTT(ctx, p.NodeID, rtt)
 				n.setPeerRTTTime(p.NodeID, now)
 			}
-			if editionID != "" && !hasTargetEd {
+			if editionID != "" {
 				for _, ed := range remote.Editions {
 					if ed.EditionID == editionID {
 						targetEd = ed
@@ -176,6 +251,52 @@ func (n *Node) ResolvePlaybackSourcesWithCaps(ctx context.Context, mediaID ident
 				}
 			}
 			fetched = append(fetched, fetchedPeer{peer: p, detail: remote, rttMs: rtt})
+		}
+	}
+
+	// 1. Local candidates (evaluated after remote edition metadata so a
+	// cross-device watch_history EditionID can match timeline-compatible local cuts).
+	if localFilesErr == nil {
+		for _, f := range localFiles {
+			if !f.Available {
+				continue
+			}
+			ed := localEdByID[f.EditionID]
+			if editionID != "" && f.EditionID != editionID {
+				candEd := ed
+				if candEd.MediaID == "" {
+					candEd.MediaID = mediaID
+				}
+				if candEd.DurationMs <= 0 {
+					candEd.DurationMs = f.DurationMs
+				}
+				if !hasTargetEd || !identity.SameTimeline(targetEd, candEd) {
+					continue
+				}
+			}
+			raw = append(raw, resolver.Candidate{
+				MediaID:            mediaID,
+				EditionID:          f.EditionID,
+				EditionLabel:       ed.Label,
+				CutKind:            ed.CutKind,
+				FileID:             f.FileID,
+				FileRole:           f.FileRole,
+				PartNumber:         f.PartNumber,
+				NodeID:             cfg.NodeID,
+				NodeName:           cfg.DisplayName,
+				IsLocal:            true,
+				Online:             true,
+				AuthorizedPlay:     true,
+				SourceCanTranscode: localCanTranscode,
+				VideoCodec:         f.VideoCodec,
+				AudioCodec:         f.AudioCodec,
+				Container:          f.Container,
+				Width:              f.Width,
+				Height:             f.Height,
+				DurationMs:         f.DurationMs,
+				SizeBytes:          f.SizeBytes,
+				RTTMs:              0,
+			})
 		}
 	}
 

@@ -406,7 +406,12 @@ private class AndroidExoPlayerView(context: Context) : FrameLayout(context), Exo
         addView(playerView)
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) = emitState()
-            override fun onPlaybackStateChanged(playbackState: Int) = emitState()
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    lastError = ""
+                }
+                emitState()
+            }
             override fun onVideoSizeChanged(videoSize: VideoSize) = emitState()
             override fun onPlayerError(error: PlaybackException) {
                 lastError = error.localizedMessage ?: error.errorCodeName
@@ -471,6 +476,10 @@ private class AndroidExoPlayerView(context: Context) : FrameLayout(context), Exo
     override fun play() {
         runOnMain {
             if (closed) return@runOnMain
+            if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+                lastError = ""
+                player.prepare()
+            }
             player.play()
             emitState()
         }
@@ -488,6 +497,10 @@ private class AndroidExoPlayerView(context: Context) : FrameLayout(context), Exo
         runOnMain {
             if (closed) return@runOnMain
             player.seekTo(posMs.coerceAtLeast(0L))
+            if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+                lastError = ""
+                player.prepare()
+            }
             emitState()
         }
     }

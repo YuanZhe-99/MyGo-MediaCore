@@ -52,21 +52,34 @@ func NormalizeTranscodeProfile(maxHeight, maxBitrateKbps int) (height, videoKbps
 }
 
 // BuildFFmpegLiveArgs returns the FFmpeg CLI arguments for streaming inputPath
-// as a temporary fragmented MP4 pipe without ever modifying inputPath.
+// from the beginning as a temporary fragmented MP4 pipe without ever modifying
+// inputPath.
 func BuildFFmpegLiveArgs(inputPath, mode string, maxHeight, maxBitrateKbps int) []string {
+	return BuildFFmpegLiveArgsAt(inputPath, mode, maxHeight, maxBitrateKbps, 0)
+}
+
+// BuildFFmpegLiveArgsAt returns the FFmpeg CLI arguments for streaming
+// inputPath starting at startMs (fast input keyframe seek when startMs > 0) as
+// a temporary fragmented MP4 pipe without ever modifying inputPath.
+// Inputs: inputPath local media path, delivery mode, maxHeight, maxBitrateKbps,
+// and startMs initial offset in milliseconds (clamped to >= 0).
+// Returns: complete FFmpeg argument slice writing fragmented MP4 to stdout.
+func BuildFFmpegLiveArgsAt(inputPath, mode string, maxHeight, maxBitrateKbps int, startMs int64) []string {
+	args := []string{"-hide_banner", "-loglevel", "error"}
+	if startMs > 0 {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", float64(startMs)/1000.0))
+	}
 	if mode == resolver.ModeDirectStream {
-		return []string{
-			"-hide_banner", "-loglevel", "error",
+		return append(args,
 			"-i", inputPath,
 			"-map", "0:v:0", "-map", "0:a?", "-sn",
 			"-c", "copy",
 			"-f", "mp4", "-movflags", "frag_keyframe+empty_moov",
 			"pipe:1",
-		}
+		)
 	}
 	h, vbps, abps := NormalizeTranscodeProfile(maxHeight, maxBitrateKbps)
-	return []string{
-		"-hide_banner", "-loglevel", "error",
+	return append(args,
 		"-i", inputPath,
 		"-map", "0:v:0", "-map", "0:a:0?", "-sn",
 		"-vf", fmt.Sprintf("scale=-2:min(ih\\,%d)", h),
@@ -77,7 +90,7 @@ func BuildFFmpegLiveArgs(inputPath, mode string, maxHeight, maxBitrateKbps int) 
 		"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", abps),
 		"-f", "mp4", "-movflags", "frag_keyframe+empty_moov",
 		"pipe:1",
-	}
+	)
 }
 
 // RegisterStreamRoute mounts GET /peer/v1/files/{fileID}/stream on s, strictly
@@ -120,7 +133,8 @@ func (s *Server) handlePeerFileStream(resolveFileFn func(context.Context, identi
 		if mode == resolver.ModeDirectStream || mode == resolver.ModeLiveTranscode {
 			height, _ := strconv.Atoi(r.URL.Query().Get("height"))
 			bitrate, _ := strconv.Atoi(r.URL.Query().Get("bitrate"))
-			ServeLiveStream(r.Context(), w, absPath, mode, height, bitrate)
+			startMs, _ := strconv.ParseInt(r.URL.Query().Get("startMs"), 10, 64)
+			ServeLiveStreamAt(r.Context(), w, absPath, mode, height, bitrate, startMs)
 			return
 		}
 
@@ -146,15 +160,26 @@ func (s *Server) handlePeerFileStream(resolveFileFn func(context.Context, identi
 	}
 }
 
-// ServeLiveStream streams a previously authorized local file through the requested FFmpeg profile.
+// ServeLiveStream streams a previously authorized local file from the start
+// through the requested FFmpeg profile.
 // Side effects: starts a child process and waits for its exit on completion, disconnection or cancellation.
 func ServeLiveStream(ctx context.Context, w http.ResponseWriter, absPath, mode string, height, bitrate int) {
+	ServeLiveStreamAt(ctx, w, absPath, mode, height, bitrate, 0)
+}
+
+// ServeLiveStreamAt streams a previously authorized local file starting at
+// startMs through the requested FFmpeg profile.
+// Side effects: starts a child process and waits for its exit on completion, disconnection or cancellation.
+func ServeLiveStreamAt(ctx context.Context, w http.ResponseWriter, absPath, mode string, height, bitrate int, startMs int64) {
+	if startMs < 0 {
+		startMs = 0
+	}
 	ffmpegPath, _, ok := ffmpegbin.ResolveFFmpeg()
 	if !ok {
 		http.Error(w, "ffmpeg not installed on source node for live transcoding", http.StatusServiceUnavailable)
 		return
 	}
-	args := BuildFFmpegLiveArgs(absPath, mode, height, bitrate)
+	args := BuildFFmpegLiveArgsAt(absPath, mode, height, bitrate, startMs)
 	child, stop := context.WithCancel(ctx)
 	defer stop()
 	cmd := exec.CommandContext(child, ffmpegPath, args...)

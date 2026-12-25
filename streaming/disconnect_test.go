@@ -71,7 +71,7 @@ func TestTranscodeStopsOnWriteFailure(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		new(Manager).serveFFmpegPipe(ctx, w, Ticket{IsLocal: true, LocalPath: "synthetic.mp4", Mode: resolver.ModeLiveTranscode})
+		new(Manager).serveFFmpegPipe(ctx, w, nil, Ticket{IsLocal: true, LocalPath: "synthetic.mp4", Mode: resolver.ModeLiveTranscode})
 	}()
 	select {
 	case <-w.failed:

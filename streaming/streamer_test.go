@@ -309,3 +309,138 @@ func TestRevokePeerDuringHeaderWaitCancelsImmediately(t *testing.T) {
 	}
 	waitForZeroStreams(t, mgr)
 }
+
+func TestProxyRemoteRangeMultiAddressFailoverDynamicLookupAndStartMs(t *testing.T) {
+	cliID, err := peer.LoadOrCreateIdentity(t.TempDir(), identity.NewNodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cliID)
+	mgr.responseHeaderTimeout = 400 * time.Millisecond
+	defer mgr.Close()
+	ts := newLocalStreamServer(t, mgr)
+
+	var gotStartMs string
+	var gotRange string
+	_, healthyPeer, healthySrv := newMockMTLSPeer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotStartMs = r.URL.Query().Get("startMs")
+		gotRange = r.Header.Get("Range")
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("recovered-stream-bytes"))
+	})
+	healthyAddr := healthySrv.Listener.Addr().String()
+
+	// Create a closed listener address to simulate a stale/dead primary IP.
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	deadAddr := deadSrv.Listener.Addr().String()
+	deadSrv.Close()
+
+	stalePeer := healthyPeer
+	stalePeer.Address = deadAddr
+
+	var matched string
+	mgr.SetPeerLookup(func(_ context.Context, id identity.NodeID) (storage.PairedPeer, bool) {
+		if id != stalePeer.NodeID {
+			return storage.PairedPeer{}, false
+		}
+		fresh := stalePeer
+		fresh.ManualAddresses = []string{healthyAddr}
+		return fresh, true
+	})
+	mgr.SetOnPeerAddrMatched(func(_ context.Context, _ identity.NodeID, addr string) {
+		matched = addr
+	})
+
+	fid := identity.NewFileID()
+	tid := mgr.Issue(Ticket{
+		Mode:    resolver.ModeDirectPlay,
+		IsLocal: false,
+		Peer:    stalePeer,
+		FileID:  fid,
+	}, 0)
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/stream/"+tid, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=1024-2047")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET failover stream: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read failover body: %v", err)
+	}
+	if resp.StatusCode != http.StatusPartialContent || string(body) != "recovered-stream-bytes" {
+		t.Fatalf("got status=%d body=%q, want 206 recovered-stream-bytes", resp.StatusCode, string(body))
+	}
+	if gotRange != "bytes=1024-2047" {
+		t.Fatalf("forwarded Range = %q, want bytes=1024-2047", gotRange)
+	}
+	if matched != healthyAddr {
+		t.Fatalf("matched callback addr = %q, want %q", matched, healthyAddr)
+	}
+
+	// Verify live transcode forwards ?startMs= override cleanly.
+	ltTid := mgr.Issue(Ticket{
+		Mode:      resolver.ModeLiveTranscode,
+		MaxHeight: 720,
+		StartMs:   15000,
+		IsLocal:   false,
+		Peer:      healthyPeer,
+		FileID:    fid,
+	}, 0)
+	resp2, err := http.Get(ts.URL + "/stream/" + ltTid + "?startMs=48500")
+	if err != nil {
+		t.Fatalf("GET live transcode with startMs: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if gotStartMs != "48500" {
+		t.Fatalf("upstream startMs = %q, want 48500", gotStartMs)
+	}
+	waitForZeroStreams(t, mgr)
+}
+
+func TestProxyRemoteRangeIdleBodyTimeoutAbortsStalledStream(t *testing.T) {
+	cliID, err := peer.LoadOrCreateIdentity(t.TempDir(), identity.NewNodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(cliID)
+	mgr.bodyIdleTimeout = 150 * time.Millisecond
+	defer mgr.Close()
+	ts := newLocalStreamServer(t, mgr)
+
+	_, peerRec, _ := newMockMTLSPeer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", strconv.Itoa(1<<20))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("head-bytes"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	})
+	tid := mgr.Issue(Ticket{
+		Mode:    resolver.ModeDirectPlay,
+		IsLocal: false,
+		Peer:    peerRec,
+		FileID:  identity.NewFileID(),
+	}, 0)
+
+	start := time.Now()
+	resp, err := http.Get(ts.URL + "/stream/" + tid)
+	if err != nil {
+		t.Fatalf("GET stalled stream: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("stalled body hung for %v, expected prompt abort via bodyIdleTimeout", elapsed)
+	}
+	waitForZeroStreams(t, mgr)
+}

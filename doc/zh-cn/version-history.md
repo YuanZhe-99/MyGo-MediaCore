@@ -1,5 +1,11 @@
 # 版本历史
 
+## v0.1.10
+
+强化远程播放断流自愈、实时转码起始时间偏移定位、跨设备同时间轴进度解析、Android ExoPlayer 错误态恢复以及 `Node.Close` 后台循环等待（无需数据库架构迁移）。
+
+`streaming.Manager` 现通过 `SetPeerLookup` 动态刷新对端最新端点列表，在上游地址断连时跨 `第一梯队 > 第二梯队 > 第三梯队` 多地址自动故障切换并驱逐半开失效连接池，新增响应体单次读取空闲看门狗以便在 TCP 静默挂死时及时中断连接而非永久卡住播放器，并将 `?startMs=`（`Ticket.StartMs`）转发至 `peer.ServeLiveStreamAt` / `peer.BuildFFmpegLiveArgsAt`（在 `-i` 前注入 `-ss` 快速关键帧定位）。新增 `Store.ListMediaProgress` 与 `Node.ResolveEditionProgress`（接入 `GetWorkDetail`、远端作品详情水合与 `ResolvePlaybackSourcesWithCaps`），使未开启双向 `Sync` 的设备经 `userdata_oplog` 同步、持有不同随机 `EditionID` 的播放进度能够自动匹配到经核验的同时间轴（`SameTimeline`）版本，同时绝不跨不同剪辑版本串用进度。更新 `androidhost` `AndroidExoPlayerView`（`play` 与 `seekTo`），在流异常落入 `Player.STATE_IDLE` 后自动重新 `prepare()` 并在恢复 `Player.STATE_READY` 时清空 `lastError`。将 `watcher`、后台同步与后台刮削循环统一纳入 `Node` 后台等待组，确保 Windows 下 `Node.Close` 在关闭数据库句柄前排空所有 SQLite 读取协程。已核对 Go `1.27.5`、MyGo `v1.0.0-beta.16` 与 `MyGo-UI v0.1.1`，版本未变。
+
 ## v0.1.9
 
 修复 `core` 中离线单边解绑生命周期测试在 `-race` 下的后台协程竞态：在模拟对端离线期间完整关闭并重新打开节点（`Node.Close` / `Open`），避免后台主动同步协程在唤醒断言前先行触发自动清理。已核对 Go `1.27.5`、MyGo `v1.0.0-beta.16` 与 `MyGo-UI v0.1.1`，版本未变。
