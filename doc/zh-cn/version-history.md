@@ -1,5 +1,11 @@
 # 版本历史
 
+## v0.2.1
+
+修复在调用 `Node.StartNetwork()` 之前读取 `Node.NetworkStatus()` 或 `Node.ListPeers()` 时，若已注册会刷新对端状态的 `Node.Subscribe` 回调所触发的无限递归通知风暴（无需数据库架构迁移）。
+
+更新 `Node.NetworkStatus()`（`core/network.go`），在尚未启动 `StartNetwork` 时以严格只读模式构建快照（不挂载任何通知或桥接回调），并更新 `peer.NetworkManager` 在 `Start` 之前的设置方法（`SetProfiles`、`SetUseAppAssistant`、`SetLocalMyGoNodeID`）不再提前触发 `OnStatusChanged`。新增回归测试 `TestNetworkStatusAndListPeersBeforeStartNetworkNeverNotify`（`core`）与 `TestNetworkManagerSettersBeforeStartNeverNotify`（`peer`）。已核对 Go `1.27.5`、MyGo `v1.0.0-beta.16`、`MyGo-UI v0.1.2`、`MyGo-Network v0.1.4` 与 `MyGo-Helper v0.1.1`，版本未变。
+
 ## v0.2.0
 
 在 `identity`、`config`、`storage`、`peer`、`streaming`、`core`、`server` 与 `androidhost` 中全面集成 `github.com/YuanZhe-99/MyGo-Network v0.1.4`，新增统一 `4x4` MyGo `NodeID` 身份、`EasyTier MyGo` 应用网络助手协同、桌面端按需独立 `no_tun` EasyTier 组网、共享组网仲裁以及 Android 跨应用 Binder/ContentProvider 网络桥接（完整保留既有 32 位十六进制 `identity.NodeID` 数据库主键与 Ed25519 TLS 1.3 `CertSHA256` 证书钉扎，无缝升级零重配对）。

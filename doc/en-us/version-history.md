@@ -1,5 +1,11 @@
 # Version history
 
+## v0.2.1
+
+Fixed a recursive notification storm when read-only `Node.NetworkStatus()` or `Node.ListPeers()` was called before `Node.StartNetwork()` while a `Node.Subscribe` callback refreshed peer state (no database schema migration required).
+
+Updated `Node.NetworkStatus()` (`core/network.go`) to construct its pre-`StartNetwork` fallback snapshot in strictly read-only mode with nil notification/bridge callbacks, and updated `peer.NetworkManager` pre-`Start` setters (`SetProfiles`, `SetUseAppAssistant`, `SetLocalMyGoNodeID`) to skip `OnStatusChanged` until `Start` has run. Added regression tests `TestNetworkStatusAndListPeersBeforeStartNetworkNeverNotify` (`core`) and `TestNetworkManagerSettersBeforeStartNeverNotify` (`peer`). Checked Go `1.27.5`, MyGo `v1.0.0-beta.16`, `MyGo-UI v0.1.2`, `MyGo-Network v0.1.4`, and `MyGo-Helper v0.1.1`, unchanged.
+
 ## v0.2.0
 
 Integrated `github.com/YuanZhe-99/MyGo-Network v0.1.4` across `identity`, `config`, `storage`, `peer`, `streaming`, `core`, `server`, and `androidhost` to add unified `4x4` MyGo `NodeID` identity, `EasyTier MyGo` App Network Assistant integration, standalone on-demand desktop `no_tun` EasyTier networking, shared overlay arbitration, and Android cross-app Binder/ContentProvider networking bridges (preserving all existing 32-hex `identity.NodeID` database primary keys and Ed25519 TLS 1.3 `CertSHA256` pins with zero re-pairing).

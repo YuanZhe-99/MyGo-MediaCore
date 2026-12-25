@@ -784,3 +784,21 @@ func TestDataplaneInboundForwardVPNExclusionAndIPv6OverlayMatching(t *testing.T)
 		}
 	}
 }
+
+func TestNetworkManagerSettersBeforeStartNeverNotify(t *testing.T) {
+	var notified atomic.Int32
+	nm := NewNetworkManager(NetworkConfig{
+		UseAppAssistant: true,
+		OnStatusChanged: func() { notified.Add(1) },
+	})
+	nm.SetProfiles([]config.EasyTierProfile{{ID: "p1", Name: "mesh", Enabled: true}})
+	nm.SetUseAppAssistant(false)
+	nm.SetLocalMyGoNodeID("e4a91c087b3d2f10")
+	st := nm.Status()
+	if st.MyGoNodeID != "e4a91c087b3d2f10" || len(st.EasyTierProfiles) != 1 {
+		t.Fatalf("unexpected pre-start status: %+v", st)
+	}
+	if notified.Load() != 0 {
+		t.Fatalf("pre-start setters/Status must not fire OnStatusChanged, got %d calls", notified.Load())
+	}
+}

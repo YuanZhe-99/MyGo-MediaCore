@@ -7,7 +7,7 @@
 在 Go `1.27.5+` 项目中引入当前发行版本：
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.1
 ```
 
 所有嵌入 `MyGo-MediaCore` 的进程均须遵循固定的四步启动顺序，以确保各类持久化标识符、三套 SQLite 数据库与对等监听端口的一致性：

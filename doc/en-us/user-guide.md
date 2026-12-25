@@ -7,7 +7,7 @@ This guide walks host application developers and headless node operators through
 Add `MyGo-MediaCore` to your Go `1.27.5+` module:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.1
 ```
 
 Every process embedding `MyGo-MediaCore` follows a strict four-step startup order so persisted IDs, SQLite databases, and peer listeners remain consistent:

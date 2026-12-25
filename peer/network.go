@@ -350,7 +350,6 @@ func (m *NetworkManager) SetUseAppAssistant(enabled bool) {
 	m.mu.Unlock()
 
 	if !started {
-		m.notifyChanged()
 		return
 	}
 	if enabled {
@@ -380,9 +379,10 @@ func (m *NetworkManager) SetLocalMyGoNodeID(raw string) {
 	started := m.started && !m.closed
 	m.mu.Unlock()
 
-	if started {
-		m.reconcileAssistantSessionsAsync()
+	if !started {
+		return
 	}
+	m.reconcileAssistantSessionsAsync()
 	m.notifyChanged()
 }
 
@@ -395,9 +395,10 @@ func (m *NetworkManager) SetProfiles(profiles []config.EasyTierProfile) {
 	started := m.started && !m.closed
 	m.mu.Unlock()
 
-	if started {
-		m.Reconcile()
+	if !started {
+		return
 	}
+	m.Reconcile()
 	m.notifyChanged()
 }
 

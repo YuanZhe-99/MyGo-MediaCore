@@ -409,3 +409,46 @@ func TestAsymmetricChannel1HostToChannel3StandalonePeerAutoSync(t *testing.T) {
 		t.Fatalf("standalone Peer B PingPeerInfo to Channel-1 Host A failed: %+v err=%v", pingInfo, err)
 	}
 }
+
+func TestNetworkStatusAndListPeersBeforeStartNetworkNeverNotify(t *testing.T) {
+	ctx := context.Background()
+	node, err := Open(ctx, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+
+	// Configure a standalone profile without calling StartNetwork.
+	if _, err := node.UpsertEasyTierProfile(ctx, EasyTierProfileInput{
+		Name:    "offline-mesh",
+		Enabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	unsub := node.Subscribe(func() {
+		if calls.Add(1) > 10 {
+			return
+		}
+		_, _ = node.ListPeers(ctx)
+		_ = node.NetworkStatus()
+	})
+	defer unsub()
+
+	// Read-only getters before StartNetwork must NEVER fire Subscribe callbacks or recurse!
+	st := node.NetworkStatus()
+	if len(st.EasyTierProfiles) != 1 || st.EasyTierProfiles[0].Name != "offline-mesh" {
+		t.Fatalf("unexpected NetworkStatus before StartNetwork: %+v", st)
+	}
+	ov, err := node.ListPeers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Network.EasyTierProfiles) != 1 {
+		t.Fatalf("unexpected ListPeers.Network before StartNetwork: %+v", ov.Network)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("read-only NetworkStatus/ListPeers before StartNetwork fired %d notify callbacks (expected 0)", calls.Load())
+	}
+}

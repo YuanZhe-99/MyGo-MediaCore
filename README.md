@@ -44,7 +44,7 @@ It provides host applications with triple-isolated SQLite WAL storage, zero-over
 Add the module to a Go `1.27.5+` project at the current release tag:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.1
 ```
 
 ### Minimal Host Bootstrap

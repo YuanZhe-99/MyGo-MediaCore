@@ -51,7 +51,7 @@ const (
 	easyTierSecretsFileName = ".easytier_secrets"
 )
 
-func (n *Node) buildNetworkManager(opts NetworkOptions) *peer.NetworkManager {
+func (n *Node) buildNetworkManager(opts NetworkOptions, readOnly bool) *peer.NetworkManager {
 	spec := domain.Current()
 	appID := strings.TrimSpace(opts.AppID)
 	if appID == "" {
@@ -67,34 +67,37 @@ func (n *Node) buildNetworkManager(opts NetworkOptions) *peer.NetworkManager {
 	}
 	cfg := n.Config()
 	pid := n.PeerIdentity()
-	nm := peer.NewNetworkManager(peer.NetworkConfig{
+	nc := peer.NetworkConfig{
 		AppID:           appID,
 		AppName:         appName,
 		ServiceName:     svcName,
 		UseAppAssistant: cfg.EffectiveUseAppAssistant(),
 		LocalMyGoNodeID: cfg.MyGoNodeID,
 		CertSHA256:      pid.CertSHA256,
-		LocalPortFunc: func() uint16 {
+		BridgeClient:    opts.BridgeClient,
+		CoresDir:        opts.CoresDir,
+		Debounce:        opts.Debounce,
+		Now:             opts.Now,
+	}
+	if !readOnly {
+		nc.LocalPortFunc = func() uint16 {
 			if n.peerSrv == nil {
 				return 0
 			}
 			return n.peerSrv.Port()
-		},
-		InjectInboundConn: n.peerSrv.InjectRawConn,
-		BridgeClient:      opts.BridgeClient,
-		CoresDir:          opts.CoresDir,
-		SecretStore:       n,
-		Debounce:          opts.Debounce,
-		Now:               opts.Now,
-		OnStatusChanged:   n.notify,
-		OnBridgePeers:     n.onBridgePeersUpdated,
-		OnStandaloneUpdate: func([]peer.AdvertisedEndpoint) {
+		}
+		nc.InjectInboundConn = n.peerSrv.InjectRawConn
+		nc.SecretStore = n
+		nc.OnStatusChanged = n.notify
+		nc.OnBridgePeers = n.onBridgePeersUpdated
+		nc.OnStandaloneUpdate = func([]peer.AdvertisedEndpoint) {
 			n.epSyncMu.Lock()
 			n.epAnnouncedDig = ""
 			n.epSyncMu.Unlock()
 			n.announceEndpointsAsync()
-		},
-	})
+		}
+	}
+	nm := peer.NewNetworkManager(nc)
 	nm.SetProfiles(cfg.EasyTierProfiles)
 	return nm
 }
@@ -107,7 +110,7 @@ func (n *Node) StartNetwork(opts NetworkOptions) error {
 	if n.bgCtx == nil || n.bgCtx.Err() != nil {
 		return errors.New("core: node is closed")
 	}
-	nm := n.buildNetworkManager(opts)
+	nm := n.buildNetworkManager(opts, false)
 	n.mu.Lock()
 	old := n.network
 	n.network = nm
@@ -216,9 +219,9 @@ func (n *Node) NetworkStatus() peer.NetworkStatus {
 	if nm := n.networkManager(); nm != nil {
 		return nm.Status()
 	}
-	// Node initialized without StartNetwork: still surface accurate config/core view.
-	tmp := n.buildNetworkManager(NetworkOptions{})
-	return tmp.Status()
+	// Node initialized without StartNetwork: construct a strictly read-only
+	// view with nil callbacks so polling NetworkStatus/ListPeers never fires n.notify.
+	return n.buildNetworkManager(NetworkOptions{}, true).Status()
 }
 
 // SetUseAppAssistant toggles EasyTier MyGo App Network Assistant integration,
