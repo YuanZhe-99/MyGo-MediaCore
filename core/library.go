@@ -35,7 +35,7 @@ func (n *Node) LibraryFacets(ctx context.Context, node identity.NodeID, lib iden
 	if err != nil {
 		return nil, err
 	}
-	out, err := peer.BrowseMetadata(ctx, n.peerID, p, peer.BrowseRequest{LibraryID: lib, Facet: kind, Filter: storage.WorkFilter{Query: search}})
+	out, err := peer.BrowseMetadata(n.peerRequestContext(ctx, p), n.PeerIdentity(), p, peer.BrowseRequest{LibraryID: lib, Facet: kind, Filter: storage.WorkFilter{Query: search}})
 	return out.Choices, err
 }
 
@@ -99,17 +99,17 @@ func (n *Node) QueryLibrary(ctx context.Context, q LibraryQuery) (CatalogSummary
 		var wg sync.WaitGroup
 		slots := make(chan struct{}, 4)
 		for i, p := range peers {
-			if q.NodeID != "" && q.NodeID != p.NodeID || !p.Online || p.Address == "" {
+			if q.NodeID != "" && q.NodeID != p.NodeID || !p.Online || len(peer.PeerCandidates(p)) == 0 {
 				continue
 			}
 			slots <- struct{}{}
 			wg.Go(func() {
 				defer func() { <-slots }()
-				pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				pctx, cancel := context.WithTimeout(n.peerRequestContext(ctx, p), 12*time.Second)
 				defer cancel()
 				req := peer.BrowseRequest{LibraryID: q.LibraryID, Filter: f, Field: q.Sort}
 				for {
-					out, err := peer.BrowseMetadata(pctx, n.peerID, p, req)
+					out, err := peer.BrowseMetadata(pctx, n.PeerIdentity(), p, req)
 					if err != nil {
 						results[i] = nil
 						return

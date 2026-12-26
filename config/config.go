@@ -21,12 +21,14 @@ import (
 // and the allocated port is persisted back to node.json for stable restarts.
 const DefaultPeerListenAddr = "0.0.0.0:0"
 
-// IsLegacyDefaultPeerListenAddr reports whether addr is empty or matches one of
-// the retired legacy fixed-port defaults (:42891) that must migrate to dynamic
-// port allocation (DefaultPeerListenAddr).
+// legacyPeerListenPort identifies retired wildcard TCP binds during migration only.
+const legacyPeerListenPort = "42891"
+
+// IsLegacyDefaultPeerListenAddr recognizes empty and retired wildcard TCP binds.
+// Explicit host bindings retain their port even when it matches the old default.
 func IsLegacyDefaultPeerListenAddr(addr string) bool {
 	switch strings.TrimSpace(addr) {
-	case "", "0.0.0.0:42891", ":42891", "[::]:42891":
+	case "", "0.0.0.0:" + legacyPeerListenPort, ":" + legacyPeerListenPort, "[::]:" + legacyPeerListenPort:
 		return true
 	default:
 		return false

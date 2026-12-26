@@ -3,7 +3,6 @@ package peer
 import (
 	"context"
 	"fmt"
-	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"io"
 	"net/http"
 	"os"
@@ -11,7 +10,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
@@ -98,10 +99,18 @@ func BuildFFmpegLiveArgsAt(inputPath, mode string, maxHeight, maxBitrateKbps int
 // Inputs: resolveFileFn maps a validated FileID to a root-bounded local path
 // and content type (never accepting paths from remote peers).
 func (s *Server) RegisterStreamRoute(resolveFileFn func(context.Context, identity.FileID) (string, string, error)) {
-	s.HandleAuthenticated("GET /peer/v1/files/{fileID}/stream", s.handlePeerFileStream(resolveFileFn))
+	s.RegisterStreamRouteWithTransfer(resolveFileFn, nil)
 }
 
-func (s *Server) handlePeerFileStream(resolveFileFn func(context.Context, identity.FileID) (string, string, error)) http.HandlerFunc {
+// RegisterStreamRouteWithTransfer registers the authenticated playback route with
+// optional task admission after the grant and file path have been verified.
+// The returned completion function runs once, including when admission is denied.
+func (s *Server) RegisterStreamRouteWithTransfer(resolveFileFn func(context.Context, identity.FileID) (string, string, error), begin func(context.Context, string) (context.Context, context.CancelFunc, bool)) {
+	s.HandleAuthenticated("GET /peer/v1/files/{fileID}/stream", s.handlePeerFileStream(resolveFileFn, begin))
+}
+
+// handlePeerFileStream checks authorization before allowing a request to wake the network.
+func (s *Server) handlePeerFileStream(resolveFileFn func(context.Context, identity.FileID) (string, string, error), begin func(context.Context, string) (context.Context, context.CancelFunc, bool)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := CallerFromContext(r.Context())
 		if !ok || resolveFileFn == nil {
@@ -129,35 +138,78 @@ func (s *Server) handlePeerFileStream(resolveFileFn func(context.Context, identi
 			http.Error(w, "file unavailable", http.StatusForbidden)
 			return
 		}
-		mode := strings.TrimSpace(r.URL.Query().Get("mode"))
-		if mode == resolver.ModeDirectStream || mode == resolver.ModeLiveTranscode {
-			height, _ := strconv.Atoi(r.URL.Query().Get("height"))
-			bitrate, _ := strconv.Atoi(r.URL.Query().Get("bitrate"))
-			startMs, _ := strconv.ParseInt(r.URL.Query().Get("startMs"), 10, 64)
-			ServeLiveStreamAt(r.Context(), w, absPath, mode, height, bitrate, startMs)
-			return
-		}
-
-		f, err := os.Open(absPath)
-		if err != nil {
-			http.Error(w, "file unavailable", http.StatusNotFound)
-			return
-		}
-		defer f.Close()
-		st, err := f.Stat()
-		if err != nil || st.IsDir() {
-			http.Error(w, "file unavailable", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", ct)
-		if mf.ContentHash != "" {
-			w.Header().Set(domain.Header("SHA256"), mf.ContentHash)
-		}
-		if mf.Container != "" {
-			w.Header().Set(domain.Header("Container"), mf.Container)
-		}
-		http.ServeContent(w, r, filepath.Base(absPath), st.ModTime(), f)
+		serveAuthorizedStream(w, r, mf, absPath, ct, begin)
 	}
+}
+
+// serveAuthorizedStream owns the transfer until the file closes or the transcoder exits.
+func serveAuthorizedStream(w http.ResponseWriter, r *http.Request, mf identity.MediaFile, absPath, ct string, begin func(context.Context, string) (context.Context, context.CancelFunc, bool)) {
+	if begin != nil {
+		ctx, finish, ok := begin(r.Context(), "peer-stream")
+		defer finish()
+		if !ok || ctx.Err() != nil {
+			http.Error(w, "stream unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		r = r.WithContext(ctx)
+		controller := http.NewResponseController(w)
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(done)
+			_ = controller.SetWriteDeadline(time.Now())
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+			_ = controller.SetWriteDeadline(time.Time{})
+		}()
+		w = &streamTaskWriter{ResponseWriter: w, ctx: ctx, controller: controller}
+	}
+	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+	if mode == resolver.ModeDirectStream || mode == resolver.ModeLiveTranscode {
+		height, _ := strconv.Atoi(r.URL.Query().Get("height"))
+		bitrate, _ := strconv.Atoi(r.URL.Query().Get("bitrate"))
+		startMs, _ := strconv.ParseInt(r.URL.Query().Get("startMs"), 10, 64)
+		ServeLiveStreamAt(r.Context(), w, absPath, mode, height, bitrate, startMs)
+		return
+	}
+
+	f, err := os.Open(absPath)
+	if err != nil {
+		http.Error(w, "file unavailable", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		http.Error(w, "file unavailable", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	if mf.ContentHash != "" {
+		w.Header().Set(domain.Header("SHA256"), mf.ContentHash)
+	}
+	if mf.Container != "" {
+		w.Header().Set(domain.Header("Container"), mf.Container)
+	}
+	http.ServeContent(w, r, filepath.Base(absPath), st.ModTime(), f)
+}
+
+// streamTaskWriter interrupts stalled direct and transcoded responses.
+type streamTaskWriter struct {
+	http.ResponseWriter
+	ctx        context.Context
+	controller *http.ResponseController
+}
+
+// Write refreshes the stall deadline for each block without limiting total duration.
+func (w *streamTaskWriter) Write(p []byte) (int, error) {
+	_ = w.controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 // ServeLiveStream streams a previously authorized local file from the start

@@ -6,7 +6,7 @@ This document covers toolchain prerequisites, the standalone verification gate, 
 
 - **Go `1.27.5`** (matching `go.mod`).
 - **MyGo `v1.0.0-beta.16`** (declared as a Go tool dependency in `go.mod` and invoked via `go tool mygo`).
-- **MyGo-UI `v0.1.2`**, **MyGo-Network `v0.1.4`**, and **MyGo-Helper `v0.1.1`** (resolved automatically via `go.mod`).
+- **MyGo-UI `v0.2.0`**, **MyGo-Network `v0.3.0`**, and **MyGo-Helper `v0.1.2`** (resolved automatically via `go.mod`).
 - **CGO-capable C toolchain** on targets running `go test -race` (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, or `windows/amd64`). When developing on a host without native Go race-detector support (such as `windows/arm64`), run `-race` inside Linux (for example WSL2) or on CI runners.
 - **Optional external media & transfer tools**: `ffmpeg` / `ffprobe` and `aria2c` for live transcoding, encoder probing, and managed RPC integration tests.
 - **Optional Android NDK & Rust toolchain**: `ANDROID_NDK_HOME` when building the bundled 16 KB-aligned Android `libaria2c.so` (`bash tools/build_android_aria2.sh`) and `libeasytier_ffi.so` (`bash tools/build_android_easytier.sh`, requiring `cargo`, `rustup`, `protoc`, and `libclang`).

@@ -12,6 +12,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/optimizer"
+	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
 
@@ -368,11 +369,11 @@ func (n *Node) ListRemoteAV1Workers(ctx context.Context) ([]RemoteWorkerCap, err
 	}
 	var out []RemoteWorkerCap
 	for _, p := range peers {
-		if !p.Online || p.Address == "" {
+		if !p.Online || len(peer.PeerCandidates(p)) == 0 {
 			continue
 		}
 		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		rep, err := optimizer.FetchPeerCapabilities(pctx, n.peerID, p)
+		rep, err := optimizer.FetchPeerCapabilities(n.peerRequestContext(pctx, p), n.PeerIdentity(), p)
 		cancel()
 		if err != nil || rep.Preferred == "" {
 			continue
@@ -567,7 +568,7 @@ func (n *Node) optimizeEligible(ctx context.Context, libID identity.LibraryID, o
 			return nil, fmt.Errorf("core: archive target peer unavailable: %w", perr)
 		}
 		archiveFn = func(actx context.Context, mf identity.MediaFile, absPath string) error {
-			_, _, aerr := backup.ArchiveFileToPeer(actx, n.store, n.peerID, targetPeer, mf, absPath)
+			_, _, aerr := backup.ArchiveFileToPeer(n.peerRequestContext(actx, targetPeer), n.store, n.PeerIdentity(), targetPeer, mf, absPath)
 			return aerr
 		}
 	}
@@ -608,10 +609,11 @@ func (n *Node) optimizeEligible(ctx context.Context, libID identity.LibraryID, o
 		var runner optimizer.Runner
 		if remotePeer != nil {
 			runner = &optimizer.RemoteRunner{
-				LocalID:       n.peerID,
-				Remote:        *remotePeer,
-				LocalVerify:   localVerify,
-				MinSavingsPct: pol.MinSavingsPct,
+				LocalID:        n.PeerIdentity(),
+				NetworkManager: n.networkManager(),
+				Remote:         *remotePeer,
+				LocalVerify:    localVerify,
+				MinSavingsPct:  pol.MinSavingsPct,
 			}
 		} else {
 			runner = optimizer.FFmpegRunner{

@@ -12,6 +12,8 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
+	"github.com/YuanZhe-99/MyGo-Network/bridge"
+	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 )
 
 func mustIPNet(t *testing.T, cidr string) net.IPNet {
@@ -27,7 +29,7 @@ func TestClassifyInterfacesFiltersProxyTUNAndVMsPreservesMeshAndLAN(t *testing.T
 	upBroadcast := net.FlagUp | net.FlagBroadcast
 	upP2P := net.FlagUp | net.FlagPointToPoint
 
-	ifaces := []netInterfaceSnapshot{
+	ifaces := []netaddr.InterfaceSnapshot{
 		// Real physical LAN adapters.
 		{Name: "en0", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.1.50/24")}},
 		{Name: "br0", Flags: upBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.10.20/24")}},
@@ -87,7 +89,7 @@ func TestClassifyInterfacesFiltersProxyTUNAndVMsPreservesMeshAndLAN(t *testing.T
 		MDNSHostname:     "mac-mini.local",
 	}
 
-	got := classifyInterfaces(ifaces, "42891", mesh)
+	got := fromNetAddrAdvertised(netaddr.ClassifyInterfaces(ifaces, "42891", netaddr.MeshProbeResult(mesh)))
 	byAddr := map[string]string{}
 	for _, ep := range got {
 		byAddr[ep.Addr] = ep.Kind
@@ -262,7 +264,7 @@ func TestMagicDNSDomainDiscoveryPTRAndFakeIPBypassDialer(t *testing.T) {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 
 	tsMock := startMockDNSServer(t,
-		map[string]string{"mac-mini.tail999.ts.net": "127.0.0.1"},
+		map[string]string{"mac-mini.tail999.ts.net": "100.88.12.34", "listener.tail999.ts.net": "127.0.0.1"},
 		map[string]string{"34.12.88.100.in-addr.arpa": "mac-mini.tail999.ts.net"},
 	)
 	etMock := startMockDNSServer(t,
@@ -272,24 +274,56 @@ func TestMagicDNSDomainDiscoveryPTRAndFakeIPBypassDialer(t *testing.T) {
 		},
 		map[string]string{
 			"62.156.168.192.in-addr.arpa": "studio-pc.et.net",
+			"34.12.88.100.in-addr.arpa":   "studio-pc.et.net", // Forward record points elsewhere.
 		},
 	)
 
-	// Override package DNS/probe hooks cleanly for this test.
+	// Supply the diagnostic resolver through the active manager's bridge snapshot.
+	for _, tc := range []struct{ dns, ip, name, kind string }{
+		{tsMock, "100.88.12.34", "mac-mini.tail999.ts.net", storage.EndpointKindTailscale},
+		{etMock, "192.168.156.62", "studio-pc.et.net", storage.EndpointKindEasyTier},
+		{etMock, "100.88.12.34", "", storage.EndpointKindMesh},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			m := &NetworkManager{started: true, foreground: true, useAppAssistant: true, bridgeConnected: true,
+				bridgeStatus: &bridge.Status{DNSAddr: tc.dns}}
+			registerOverlayMatcher(m)
+			defer unregisterOverlayMatcher(m)
+			if onlyNetworkManager() != m {
+				t.Fatal("diagnostic requires one active manager")
+			}
+			ipAddr := net.JoinHostPort(tc.ip, port)
+			enriched := EnrichPeerEndpointsByLocalPTR(ctx, []storage.PeerEndpoint{
+				{Addr: ipAddr, Kind: storage.EndpointKindMesh, Source: storage.EndpointSourcePeerAuto},
+			})
+			if tc.name == "" {
+				if len(enriched) != 1 || enriched[0].Addr != ipAddr || enriched[0].Kind != tc.kind || enriched[0].Source != storage.EndpointSourcePeerAuto {
+					t.Fatalf("unconfirmed PTR changed the original endpoint: %+v", enriched)
+				}
+				return
+			}
+			var foundIP, foundPTR bool
+			for _, ep := range enriched {
+				if ep.Kind != tc.kind {
+					t.Fatalf("unexpected overlay kind: %+v", ep)
+				}
+				foundIP = foundIP || ep.Addr == ipAddr
+				foundPTR = foundPTR || ep.Addr == net.JoinHostPort(tc.name, port) && ep.Source == storage.EndpointSourceLocalPTR
+			}
+			if len(enriched) != 2 || !foundIP || !foundPTR {
+				t.Fatalf("expected original IP and forward-confirmed name, got %+v", enriched)
+			}
+		})
+	}
+
+	// Inject only the dialer's DNS inputs for Fake-IP recovery.
 	netProbeMu.Lock()
-	origTS, origET, origOvr := tailscaleDNSServer, easyTierDNSServer, dnsOverrideActive
-	origSys, origTSCLI, origETCLI, origMDNS := systemLookupIPFn, tailscaleCLIProbeFn, easyTierCLIProbeFn, localMDNSHostnameFn
+	origTS, origET, origSys := tailscaleDNSServer, easyTierDNSServer, systemLookupIPFn
 	tailscaleDNSServer = tsMock
 	easyTierDNSServer = etMock
-	dnsOverrideActive = true
-	tailscaleCLIProbeFn = nil
-	easyTierCLIProbeFn = nil
-	localMDNSHostnameFn = func(context.Context) string { return "mac-mini.local" }
 	systemLookupIPFn = func(_ context.Context, host string) ([]net.IP, error) {
 		switch strings.ToLower(strings.TrimSuffix(host, ".")) {
-		case "mac-mini.local":
-			return []net.IP{net.ParseIP("192.168.1.50")}, nil
-		case "mac-mini.et.net", "mac-mini.tail999.ts.net", "hijacked.example.com":
+		case "mac-mini.et.net", "mac-mini.tail999.ts.net", "listener.tail999.ts.net", "hijacked.example.com":
 			// Simulate Clash/Sing-box Fake-IP hijacking all domains!
 			return []net.IP{net.ParseIP("198.18.0.45")}, nil
 		default:
@@ -299,50 +333,14 @@ func TestMagicDNSDomainDiscoveryPTRAndFakeIPBypassDialer(t *testing.T) {
 	netProbeMu.Unlock()
 	t.Cleanup(func() {
 		netProbeMu.Lock()
-		tailscaleDNSServer, easyTierDNSServer, dnsOverrideActive = origTS, origET, origOvr
-		systemLookupIPFn, tailscaleCLIProbeFn, easyTierCLIProbeFn, localMDNSHostnameFn = origSys, origTSCLI, origETCLI, origMDNS
+		tailscaleDNSServer, easyTierDNSServer, systemLookupIPFn = origTS, origET, origSys
 		netProbeMu.Unlock()
 		InvalidateLocalEndpointCache()
 	})
 
-	// 1. Local probe discovers mDNS .local + Tailscale .ts.net + EasyTier .et.net simultaneously!
-	ifaces := []netInterfaceSnapshot{
-		{Name: "en0", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{mustIPNet(t, "192.168.1.50/24")}},
-		{Name: "utun3", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustIPNet(t, "100.88.12.34/32")}},
-		{Name: "utun6", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.IPNet{mustIPNet(t, "192.168.156.62/24")}},
-	}
-	mesh := probeLocalMeshDomains(ctx, ifaces)
-	if mesh.MDNSHostname != "mac-mini.local" {
-		t.Fatalf("MDNSHostname = %q, want mac-mini.local", mesh.MDNSHostname)
-	}
-	if len(mesh.TailscaleDomains) != 1 || mesh.TailscaleDomains[0] != "mac-mini.tail999.ts.net" {
-		t.Fatalf("TailscaleDomains = %v", mesh.TailscaleDomains)
-	}
-	if len(mesh.EasyTierDomains) != 1 || mesh.EasyTierDomains[0] != "studio-pc.et.net" {
-		t.Fatalf("EasyTierDomains = %v", mesh.EasyTierDomains)
-	}
-
-	// 2. Receiver-side local PTR enrichment discovers studio-pc.et.net from peer IP 192.168.156.62!
-	enriched := EnrichPeerEndpointsByLocalPTR(ctx, []storage.PeerEndpoint{
-		{Addr: "192.168.156.62:42891", Kind: storage.EndpointKindMesh, Source: storage.EndpointSourcePeerAuto},
-	})
-	foundPTR := false
-	upgradedIPKind := ""
-	for _, ep := range enriched {
-		if ep.Addr == "studio-pc.et.net:42891" && ep.Source == storage.EndpointSourceLocalPTR && ep.Kind == storage.EndpointKindEasyTier {
-			foundPTR = true
-		}
-		if ep.Addr == "192.168.156.62:42891" {
-			upgradedIPKind = ep.Kind
-		}
-	}
-	if !foundPTR || upgradedIPKind != storage.EndpointKindEasyTier {
-		t.Fatalf("EnrichPeerEndpointsByLocalPTR = %+v", enriched)
-	}
-
-	// 3. peerDialContext bypasses 198.18.0.45 Fake-IP for *.et.net and *.ts.net via MagicDNS!
+	// Both overlays can recover from a system Fake-IP answer via MagicDNS.
 	dialFn := peerDialContext(&net.Dialer{Timeout: 2 * time.Second})
-	for _, host := range []string{"mac-mini.et.net", "mac-mini.tail999.ts.net"} {
+	for _, host := range []string{"mac-mini.et.net", "listener.tail999.ts.net"} {
 		conn, derr := dialFn(ctx, "tcp", net.JoinHostPort(host, port))
 		if derr != nil {
 			t.Fatalf("peerDialContext(%s) should bypass Fake-IP via MagicDNS, got err=%v", host, derr)
@@ -350,7 +348,7 @@ func TestMagicDNSDomainDiscoveryPTRAndFakeIPBypassDialer(t *testing.T) {
 		_ = conn.Close()
 	}
 
-	// 4. Non-mesh domain resolved solely to 198.18.0.45 Fake-IP must fail with ErrFakeIPBlocked!
+	// A non-mesh domain with only a Fake-IP answer must fail with ErrFakeIPBlocked.
 	if _, derr := dialFn(ctx, "tcp", net.JoinHostPort("hijacked.example.com", port)); !errors.Is(derr, ErrFakeIPBlocked) {
 		t.Fatalf("expected ErrFakeIPBlocked for hijacked domain, got %v", derr)
 	}
@@ -378,8 +376,12 @@ func TestFilterRemoteEndpointsDropsSelfCollisionFakeIPAndRemoteLoopback(t *testi
 		{Addr: "192.168.1.50:42891", Kind: storage.EndpointKindLAN},          // valid remote LAN -> kept
 		{Addr: "mac-mini.et.net:42891", Kind: storage.EndpointKindEasyTier},
 	}
-	localIPs := map[string]bool{"192.168.1.99": true}
-	got := filterRemoteEndpointsWithLocalIPs(in, false, localIPs)
+	local := mustIPNet(t, "192.168.1.99/24")
+	netaddr.RegisterInterfaceProvider(func() ([]netaddr.InterfaceSnapshot, error) {
+		return []netaddr.InterfaceSnapshot{{Name: "en0", Flags: net.FlagUp | net.FlagBroadcast, HasHWAddr: true, Addrs: []net.IPNet{local}}}, nil
+	})
+	t.Cleanup(func() { netaddr.RegisterInterfaceProvider(nil) })
+	got := FilterRemoteEndpoints(in, false)
 	if len(got) != 3 {
 		t.Fatalf("expected 3 surviving endpoints, got %+v", got)
 	}

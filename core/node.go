@@ -66,6 +66,8 @@ type Node struct {
 	fetchEng            *fetch.Engine
 	peerID              peer.Identity
 	peerSrv             *peer.Server
+	listenerMu          sync.Mutex
+	listenerError       string // protected by mu
 	network             *peer.NetworkManager
 	appForeground       *bool
 	peersync            *peersync.Engine
@@ -73,8 +75,16 @@ type Node struct {
 	streams             *streaming.Manager
 	secrets             *platform.SecretStore
 	easyTierSecretMu    sync.Mutex
-	syncLeaseMu         sync.Mutex
-	syncLeaseRelease    func()
+	networkMu           sync.Mutex
+	leases              map[*networkLease]struct{}
+	workCtx             context.Context
+	workCancel          context.CancelFunc
+	workChanged         chan struct{}
+	bridgeUpdates       bridgeQueue
+	resumeUpdates       chan struct{}
+	pathUpdates         chan struct{}
+	pathDevices         map[string]bool
+	statusUpdates       chan struct{}
 	taskNotifier        TaskNotifier
 	peerRevokedNotifier func(nodeID identity.NodeID, displayName string)
 	resourceProbe       func() ResourceSnapshot
@@ -91,6 +101,9 @@ type Node struct {
 	nameAnnounced       map[identity.NodeID]string
 	epSyncMu            sync.Mutex
 	epAnnouncedDig      string
+	epReceipts          map[identity.NodeID]announcementReceipt
+	peerSlots           chan struct{}
+	peerProbes          probeGroup
 	epAnnounceRunning   bool
 	epAnnouncePending   bool
 	scanMu              sync.Mutex
@@ -122,15 +135,20 @@ type Node struct {
 	taskVerifyPaused    map[string]bool
 	taskLibs            map[string]identity.LibraryID
 	syncProgMu          sync.Mutex
+	lastSyncProgress    []peersync.TransferProgress
 	syncProgSubSeq      uint64
 	syncProgSubs        map[uint64]func([]peersync.TransferProgress)
 	syncTaskMu          sync.Mutex
+	syncTaskRunning     bool
+	syncTaskPending     bool
+	syncTaskRetry       bool
 	syncTasks           map[string]*activeSyncTask
 	userdataPullMu      sync.Mutex
 	userdataPullAt      map[identity.NodeID]time.Time
 	pairSyncDone        atomic.Int64
 	subSeq              uint64
-	subs                map[uint64]func()
+	subs                map[uint64]func(Change)
+	changeRevision      uint64
 }
 
 // NodeStatus summarizes node health and library counts for the UI and API.
@@ -142,6 +160,7 @@ type NodeStatus struct {
 	MyGoNodeIDFormatted string          `json:"mygoNodeIdFormatted,omitempty"`
 	DisplayName         string          `json:"displayName"`
 	RemoteAccessEnabled bool            `json:"remoteAccessEnabled"`
+	RemoteAccessError   string          `json:"remoteAccessError,omitempty"`
 	PrivacyBlur         bool            `json:"privacyBlur"`
 	LibraryCount        int             `json:"libraryCount"`
 	GlobalWorks         int             `json:"globalWorks"`
@@ -257,6 +276,12 @@ type EditWorkInput struct {
 // Inputs: ctx, data directory dir, optional controllable clock.
 // Returns: an initialized Node or an error.
 func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error) {
+	return OpenWithForeground(ctx, dir, clock, true)
+}
+
+// OpenWithForeground initializes the visibility policy before any watcher,
+// periodic synchronization or advertising starts. Headless hosts can use Open.
+func OpenWithForeground(ctx context.Context, dir string, clock func() time.Time, foreground bool) (*Node, error) {
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
@@ -300,7 +325,13 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		streams:            streaming.NewManager(pid),
 		clock:              clock,
 		bgCtx:              bgCtx,
+		peerSlots:          make(chan struct{}, 4),
 		bgCancel:           bgCancel,
+		appForeground:      &foreground,
+		resumeUpdates:      make(chan struct{}, 1),
+		pathUpdates:        make(chan struct{}, 1),
+		statusUpdates:      make(chan struct{}, 1),
+		bridgeUpdates:      bridgeQueue{wake: make(chan struct{}, 1)},
 		syncWakePending:    map[identity.LibraryID]bool{},
 		nameAnnounced:      map[identity.NodeID]string{},
 		scanLocks:          map[identity.LibraryID]*sync.Mutex{},
@@ -317,20 +348,21 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		taskLibs:           map[string]identity.LibraryID{},
 		syncProgSubs:       map[uint64]func([]peersync.TransferProgress){},
 		syncTasks:          map[string]*activeSyncTask{},
-		subs:               map[uint64]func(){},
+		subs:               map[uint64]func(Change){},
 	}
 	n.backfillAV1DeviceConfig(ctx)
 	n.streams.SetPeerLookup(func(lctx context.Context, peerID identity.NodeID) (storage.PairedPeer, bool) {
 		p, perr := st.GetPairedPeer(lctx, peerID)
 		return p, perr == nil
 	})
-	n.streams.SetOnPeerAddrMatched(func(mctx context.Context, peerID identity.NodeID, addr string) {
-		_ = st.TouchPeerSeen(mctx, peerID, addr)
+	n.streams.SetNetworkManagerLookup(n.networkManager)
+	n.streams.SetOnTicketEndpoint(func(mctx context.Context, rec storage.PairedPeer, ep storage.PeerEndpoint) {
+		_ = st.TouchPeerEndpoint(mctx, rec, ep)
 	})
 	n.streams.SetLeaseAcquireFunc(n.AcquireNetworkLease)
 	cfg = n.Config()
 	ffmpegbin.Configure(cfg.FFmpegPath, dir)
-	n.watcher = watcher.New(st, 15*time.Second, 2, func(wctx context.Context, libID identity.LibraryID) {
+	n.watcher = watcher.New(st, 5*time.Second, 2, func(wctx context.Context, libID identity.LibraryID) {
 		if _, err := n.ScanLibrary(wctx, libID); err != nil {
 			return
 		}
@@ -347,21 +379,28 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		}
 	})
 	n.peersync = peersync.NewEngine(peersync.Options{
-		Store:               st,
-		LocalID:             pid,
-		Config:              n.Config,
-		Clock:               clock,
-		IsPlaybackActive:    n.IsPlaybackActive,
-		CoverAssetPath:      n.CoverAssetPath,
-		SyncUserdata:        n.syncUserdataForPeer,
-		OnNotify:            n.onPeerSyncNotify,
-		OnWarning:           n.onPeerSyncWarning,
+		Store:            st,
+		LocalID:          pid,
+		Config:           n.Config,
+		Clock:            clock,
+		IsPlaybackActive: n.IsPlaybackActive,
+		CoverAssetPath:   n.CoverAssetPath,
+		SyncUserdata:     n.syncUserdataForPeer,
+		OnNotify:         n.onPeerSyncNotify,
+		OnWarning:        n.onPeerSyncWarning,
+		BeginTransfer:    n.BeginNetworkTask,
+		ClientFactory: func(_ peer.Identity, rec storage.PairedPeer) *peer.SyncClient {
+			cli := peer.NewSyncClientWithManager(n.PeerIdentity(), rec, n.networkManager())
+			cli.SetOnEndpointWorked(func(ep storage.PeerEndpoint) { _ = st.TouchPeerEndpoint(n.bgCtx, rec, ep) })
+			return cli
+		},
 		OnFileMutated:       n.onPeerSyncFileMutated,
 		OnStateChanged:      n.notify,
 		OnProgress:          n.onPeerSyncProgress,
 		OnPeerRevokedRemote: func(peerID identity.NodeID) { n.handleRemotePeerRevoked(context.Background(), peerID, "") },
 	})
 	n.peerSrv = peer.NewServer(pid, cfg.DisplayName, st, func(pr storage.PairedPeer) {
+		n.onBridgePeersUpdated(nil, nil)
 		n.notify()
 		if len(pr.EffectiveAddresses()) > 0 {
 			n.syncNewPeerAsync(pr.NodeID)
@@ -383,7 +422,7 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 	})
 	n.Downloads = n.newDownloads()
 	n.peerSrv.RegisterCatalogRoutes(n.CoverAssetPath)
-	n.peerSrv.RegisterStreamRoute(n.ResolveLocalStreamFile)
+	n.peerSrv.RegisterStreamRouteWithTransfer(n.ResolveLocalStreamFile, n.BeginNetworkTask)
 	n.peersync.RegisterPeerRoutes(n.peerSrv)
 	backup.RegisterPeerRoutesWithNotify(n.peerSrv, st, n.ResolveLocalStreamFile, n.notify)
 	optimizer.MountWorkerRoutesWithOptions(n.peerSrv, st, filepath.Join(dir, "cache", "av1-worker"), n.ProbeAV1Encoders, func(rep optimizer.ProbeReport) optimizer.Runner {
@@ -399,6 +438,9 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 	})
 	n.peerSrv.RegisterManageRoute(n.handleInboundManageTrigger)
 	n.discovery = peer.NewDiscovery(pid, cfg.DisplayName, peer.DefaultDiscoveryPort, n.peerSrv.Addr)
+	if !foreground {
+		n.SetForeground(false)
+	}
 	// Clean zombie tasks, reconcile interrupted file-safety journals, deleted
 	// offline files, media.db <-> catalog.db drift, and expired caches before
 	// accepting peer requests. Startup never auto-resumes paused sync guards.
@@ -417,15 +459,17 @@ func Open(ctx context.Context, dir string, clock func() time.Time) (*Node, error
 		_, _, _ = updater.PruneBackups(dir, updater.DefaultMaxBackups)
 	}
 	if cfg.RemoteAccessEnabled {
-		if err := n.peerSrv.Start(cfg.PeerListenAddr); err == nil {
-			n.persistBoundPeerListenAddr(cfg.PeerListenAddr)
-			_ = n.discovery.Start(ctx)
-		}
+		// A failed listener must not prevent local access to the library.
+		_ = n.configureListener(n.bgCtx, true, cfg.PeerListenAddr)
 	}
-	n.runTrackedBg(func(bg context.Context) { n.watcher.Run(bg) })
-	n.runTrackedBg(func(bg context.Context) { n.runBackgroundSyncLoop(bg) })
-	n.runTrackedBg(func(bg context.Context) { n.runBackgroundFetchLoop(bg) })
-	n.announceDisplayNameAsync()
+	n.runRoutineLoop(n.watcher.Run)
+	n.runRoutineLoop(n.resumeLoop)
+	n.runRoutineLoop(n.runBackgroundFetchLoop)
+	n.RunNodeTask(n.networkEvents)
+	n.RunNodeTask(n.bridgeLoop)
+	if foreground {
+		n.announceDisplayNameAsync()
+	}
 	return n, nil
 }
 
@@ -462,13 +506,9 @@ func (n *Node) Close() error {
 	if n.streams != nil {
 		n.streams.Close()
 	}
-	n.syncLeaseMu.Lock()
-	syncRel := n.syncLeaseRelease
-	n.syncLeaseRelease = nil
-	n.syncLeaseMu.Unlock()
-	if syncRel != nil {
-		syncRel()
-	}
+	n.networkMu.Lock()
+	n.releaseManagerLeases()
+	clear(n.leases)
 	n.mu.Lock()
 	nm := n.network
 	n.network = nil
@@ -476,13 +516,22 @@ func (n *Node) Close() error {
 	if nm != nil {
 		nm.Close()
 	}
+	n.networkMu.Unlock()
+	n.listenerMu.Lock()
 	if n.discovery != nil {
 		n.discovery.Close()
 	}
+	var stopErr error
 	if n.peerSrv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = n.peerSrv.Stop(shutCtx)
+		stopErr = n.peerSrv.Stop(shutCtx)
 		cancel()
+	}
+	n.listenerMu.Unlock()
+	// Forced socket closure does not imply a handler has released its database
+	// references. Wait outside listenerMu so canceled handlers can finish.
+	if stopErr != nil {
+		_ = n.peerSrv.Stop(context.Background())
 	}
 	n.syncWakeWg.Wait()
 	if n.peersync != nil {
@@ -490,7 +539,7 @@ func (n *Node) Close() error {
 	}
 	n.fetchAutoWg.Wait()
 	n.orgAutoWg.Wait()
-	return n.store.Close()
+	return errors.Join(stopErr, n.store.Close())
 }
 
 // Config returns a copy of the current node configuration.
@@ -569,10 +618,32 @@ func (n *Node) IsPlaybackActive() bool {
 	return n.playbackActive
 }
 
-// Subscribe registers fn to be invoked asynchronously whenever node state changes.
-// Returns: an unsubscribe function.
+// ChangeKind identifies which view may need to be read after a notification.
+type ChangeKind uint32
+
+const (
+	DataChanged    ChangeKind = 1 << iota // Persistent state or an unclassified legacy change.
+	NetworkChanged                        // In-memory network projection only.
+)
+
+// Change names the changed domain and its node-local publication revision.
+type Change struct {
+	Kind     ChangeKind
+	Revision uint64
+}
+
+// Subscribe preserves the original unfiltered notification contract.
 func (n *Node) Subscribe(fn func()) func() {
+	return n.SubscribeChanges(func(Change) { fn() })
+}
+
+// SubscribeChanges runs callbacks outside the node lock and returns an unsubscribe function.
+// Notifications may overlap. Merge pending kinds and read the newest state on the UI owner.
+func (n *Node) SubscribeChanges(fn func(Change)) func() {
 	n.mu.Lock()
+	if n.subs == nil {
+		n.subs = make(map[uint64]func(Change))
+	}
 	n.subSeq++
 	id := n.subSeq
 	n.subs[id] = fn
@@ -584,15 +655,21 @@ func (n *Node) Subscribe(fn func()) func() {
 	}
 }
 
-func (n *Node) notify() {
-	n.mu.RLock()
-	list := make([]func(), 0, len(n.subs))
+// notify reports an ordinary data update.
+func (n *Node) notify() { n.publishChange(DataChanged) }
+
+// publishChange advances a revision even when no view is attached.
+func (n *Node) publishChange(kind ChangeKind) {
+	n.mu.Lock()
+	n.changeRevision++
+	change := Change{Kind: kind, Revision: n.changeRevision}
+	list := make([]func(Change), 0, len(n.subs))
 	for _, fn := range n.subs {
 		list = append(list, fn)
 	}
-	n.mu.RUnlock()
+	n.mu.Unlock()
 	for _, fn := range list {
-		fn()
+		fn(change)
 	}
 }
 
@@ -622,7 +699,8 @@ func (n *Node) Status(ctx context.Context) (NodeStatus, error) {
 		MyGoNodeID:          cfg.MyGoNodeID,
 		MyGoNodeIDFormatted: identity.FormatMyGoNodeID(cfg.MyGoNodeID),
 		DisplayName:         cfg.DisplayName,
-		RemoteAccessEnabled: cfg.RemoteAccessEnabled,
+		RemoteAccessEnabled: n.PeerListenAddr() != "",
+		RemoteAccessError:   n.RemoteAccessError(),
 		PrivacyBlur:         cfg.PrivacyBlur,
 		LibraryCount:        len(libs),
 		GlobalWorks:         globalWorks,
@@ -669,6 +747,7 @@ func (n *Node) CreateLibrary(ctx context.Context, in CreateLibraryInput) (storag
 	if err != nil {
 		return storage.Library{}, err
 	}
+	n.watcher.RootsChanged()
 	n.notify()
 	return lib, nil
 }

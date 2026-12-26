@@ -33,6 +33,7 @@ import (
 
 const androidEasyTierFFISupported = true
 
+// androidFFILib stores dynamically resolved native entry points.
 type androidFFILib struct {
 	parse, run, retain, collect, errMsg, free unsafe.Pointer
 }
@@ -79,6 +80,7 @@ func openAndroidEasyTierFFI() (easyTierFFILib, error) {
 		"free_string":             l.free,
 	} {
 		if fn == nil {
+			C.dlclose(h)
 			return nil, fmt.Errorf("load %s: missing symbol %s", easyTierFFILibName, name)
 		}
 	}
@@ -86,6 +88,7 @@ func openAndroidEasyTierFFI() (easyTierFFILib, error) {
 	return androidFFIOpened, nil
 }
 
+// lastError releases the native error buffer and reports only the operation.
 func (l *androidFFILib) lastError(op string) error {
 	var p *C.char
 	C.mc_etffi_err(l.errMsg, &p)
@@ -93,9 +96,10 @@ func (l *androidFFILib) lastError(op string) error {
 		return errors.New(op + " failed")
 	}
 	defer C.mc_etffi_free(l.free, p)
-	return errors.New(C.GoString(p))
+	return errors.New(op + " failed")
 }
 
+// callStr passes one temporary C string to a native operation.
 func (l *androidFFILib) callStr(fn unsafe.Pointer, op, s string) error {
 	if l == nil {
 		return errEasyTierFFINotLoaded
@@ -108,14 +112,17 @@ func (l *androidFFILib) callStr(fn unsafe.Pointer, op, s string) error {
 	return nil
 }
 
+// Parse validates a configuration in memory.
 func (l *androidFFILib) Parse(tomlDoc string) error {
 	return l.callStr(l.parse, "parse_config", tomlDoc)
 }
 
+// Run starts a native instance.
 func (l *androidFFILib) Run(tomlDoc string) error {
 	return l.callStr(l.run, "run_network_instance", tomlDoc)
 }
 
+// Retain requests shutdown of every instance outside the keep set.
 func (l *androidFFILib) Retain(names ...string) error {
 	if l == nil {
 		return errEasyTierFFINotLoaded
@@ -131,6 +138,7 @@ func (l *androidFFILib) Retain(names ...string) error {
 	return nil
 }
 
+// Collect copies native snapshots and releases their backing strings.
 func (l *androidFFILib) Collect() (map[string]string, error) {
 	if l == nil {
 		return nil, errEasyTierFFINotLoaded

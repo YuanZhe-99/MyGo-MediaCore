@@ -330,13 +330,26 @@ func (q *Queue) execute(ctx context.Context, engine *Engine, j *job) error {
 		client = publicClient()
 		defer client.CloseIdleConnections()
 	}
-	if c == nil {
-		e = direct(ctx, client, j.stage, j.source.URI, engine.settings().DownloadBPS, report)
-		if e == nil {
-			e = finished(false)
+	e = func() error {
+		task, finish, err := q.beginTransfer(ctx, "download")
+		if err != nil {
+			return err
 		}
-	} else {
-		e = engine.transfer(ctx, client, c, j, report, finished)
+		end := sync.OnceFunc(finish)
+		defer end()
+		if c == nil {
+			return direct(task, client, j.stage, j.source.URI, engine.settings().DownloadBPS, report)
+		}
+		return engine.transfer(task, client, c, j, report, func(seeding bool) error {
+			// A seeding job still serves data while its local copy is published.
+			if !seeding {
+				end()
+			}
+			return finished(seeding)
+		})
+	}()
+	if c == nil && e == nil {
+		e = finished(false)
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		return cause

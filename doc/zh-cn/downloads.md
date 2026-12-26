@@ -31,6 +31,8 @@ MyGo-MediaCore 提供统一的传输与委派下载服务（涵盖 `download`、
 
 发往远端节点的请求在获得目标设备确认前加密保存在本地 `download_outbox` 表中。每次发送前，发起端都会刷新目标节点的最新媒体库列表与授权状态。尚未发出的请求可通过事务原子转移为本机任务；一旦网络传输已发起但结果不明，重试时必须使用原 `clientRequestId` 与目标节点对账，防止重复创建任务。
 
+宿主可通过 `download.Host.BeginTransfer` 为下载、委托发送和发送前的目标刷新分配传输租约。队列使用回调返回的上下文，在操作结束或准入被拒时调用完成函数。查看队列、界面刷新和本地发布不会单独申请租约。嵌入 `core.Node` 时由 `Node.BeginNetworkTask` 提供此回调。
+
 ## 执行
 
 受 Bearer 令牌保护的本机 API 在 `/api/v1/downloads/` 下提供 `targets`、`tasks` 与 `outbox` 路由，支持通过可选的 `peer` 查询参数向指定对端投递或控制任务：

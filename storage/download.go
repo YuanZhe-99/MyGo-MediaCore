@@ -71,7 +71,10 @@ func (s *Store) DownloadLibraries(ctx context.Context, caller string) ([]downloa
 	if caller != "" && !identity.ValidID(caller) {
 		return nil, download.ErrForbidden
 	}
-	offlineLibs := s.offlineCacheLibraryIDs(ctx)
+	offlineLibs, err := s.offlineCacheLibraryIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, e := s.mediaDB.QueryContext(ctx, `SELECT l.library_id,l.name,COALESCE(g.paused,0),COALESCE(r.root_path,''),COALESCE(r.available,0),COALESCE(r.root_token,''),
  EXISTS(SELECT 1 FROM media_files f WHERE f.library_id=l.library_id AND f.root_path=r.root_path AND f.available=1)
  FROM libraries l LEFT JOIN sync_library_guards g ON g.library_id=l.library_id

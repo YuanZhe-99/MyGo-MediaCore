@@ -1,5 +1,6 @@
 package com.github.yuanzhe_99.mygo_mediacore.androidhost
 
+import android.app.Application
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -329,17 +330,22 @@ private class AndroidHost : Host {
 
     override fun watchNodeID(onConverged: (String) -> Unit): AutoCloseable {
         val ctx = Native.context.applicationContext
+        val packages = bridgeClient.watchBridgePackages(ctx)
+        // The SDK invalidates installation state on foreground callbacks. Go owns idle timing.
+        bridgeClient.attachLifecycle(ctx as Application, onForegroundChanged = {}, autoIdleUnbind = false)
         val listenerHandle = MyGoIdentityConsensus.addConvergenceListener(onConverged)
         val resumeHandle = MyGoIdentityConsensus.watchActivityResumed(ctx)
         return NativeCloser {
+            bridgeClient.detachLifecycle()
+            runCatching { packages.close() }
             runCatching { resumeHandle.close() }
             runCatching { listenerHandle.close() }
         }
     }
 
     override fun openBridgeFD(timeoutMs: Long): Long {
-        val bounded = if (timeoutMs <= 0L) 3000L else timeoutMs.coerceIn(500L, 15000L)
-        return bridgeClient.openBridgeFd(bounded).toLong()
+        require(timeoutMs > 0L) { "Bridge deadline expired" }
+        return bridgeClient.openBridgeFd(timeoutMs.coerceAtMost(15_000L)).toLong()
     }
 
     override fun closeBridge() {

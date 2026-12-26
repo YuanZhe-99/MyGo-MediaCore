@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,6 +60,7 @@ const (
 // discovery, or receiver-side MagicDNS PTR enrichment, along with its last
 // verified reachability and round-trip latency.
 type PeerEndpoint struct {
+	NetworkID      string `json:"networkId,omitempty"`
 	Addr           string `json:"addr"`
 	Kind           string `json:"kind,omitempty"`
 	Source         string `json:"source,omitempty"`
@@ -272,11 +274,43 @@ func endpointSourceRank(source string) int {
 	}
 }
 
-// NormalizePeerEndpoints cleans, deduplicates (preferring higher-priority
-// source and richer network kind on duplicate addresses), and caps remote
-// PeerEndpoint entries. Invalid proxy/reserved IP literals are dropped.
+// lockAddresses serializes local read-modify-write operations after any pairing lock.
+func (s *Store) lockAddresses(id identity.NodeID) func() {
+	hash := sha256.Sum256([]byte(id))
+	mu := &s.addressLocks[int(hash[0])%len(s.addressLocks)]
+	mu.Lock()
+	return mu.Unlock
+}
+
+// endpointPath identifies the path on which a probe was actually made.
+type endpointPath struct{ network, addr string }
+
+// pathKey isolates overlapping address spaces without folding opaque network IDs.
+func (ep PeerEndpoint) pathKey() endpointPath {
+	return endpointPath{strings.TrimSpace(ep.NetworkID), strings.ToLower(ep.Addr)}
+}
+
+// selectPrimary keeps only references to live candidates, including the empty set.
+func selectPrimary(preferred string, ranked []string) string {
+	for _, a := range ranked {
+		if strings.EqualFold(a, preferred) {
+			return a
+		}
+	}
+	if len(ranked) > 0 {
+		return ranked[0]
+	}
+	return ""
+}
+
+// NormalizePeerEndpoints limits distinct paths and retains every source of each selected path.
 func NormalizePeerEndpoints(in []PeerEndpoint) []PeerEndpoint {
-	byKey := map[string]int{}
+	type sourceKey struct {
+		path   endpointPath
+		source string
+	}
+	byKey := map[sourceKey]int{}
+	paths := make(map[endpointPath]bool)
 	out := make([]PeerEndpoint, 0, len(in))
 	for _, ep := range in {
 		norm := NormalizePeerAddress(ep.Addr)
@@ -284,54 +318,82 @@ func NormalizePeerEndpoints(in []PeerEndpoint) []PeerEndpoint {
 			continue
 		}
 		ep.Addr = norm
+		ep.NetworkID = strings.TrimSpace(ep.NetworkID)
 		ep.Source = NormalizeEndpointSource(ep.Source)
 		ep.Kind = NormalizeEndpointKind(ep.Kind, norm)
 		if ep.RTTMs < 0 {
 			ep.RTTMs = 0
 		}
-		key := strings.ToLower(norm)
+		key := sourceKey{ep.pathKey(), ep.Source}
 		if idx, exists := byKey[key]; exists {
 			prev := out[idx]
-			// Higher-priority source wins; preserve verified probe data & richer mesh kind.
-			if endpointSourceRank(ep.Source) < endpointSourceRank(prev.Source) {
-				if !ep.Reachable && prev.Reachable && ep.LastVerifiedAt == 0 {
-					ep.Reachable = prev.Reachable
-					ep.RTTMs = prev.RTTMs
-					ep.LastVerifiedAt = prev.LastVerifiedAt
-				}
-				out[idx] = ep
-			} else {
-				if ep.LastVerifiedAt > prev.LastVerifiedAt {
-					prev.Reachable = ep.Reachable
-					prev.RTTMs = ep.RTTMs
-					prev.LastVerifiedAt = ep.LastVerifiedAt
-				}
-				if (prev.Kind == EndpointKindLAN || prev.Kind == EndpointKindMesh) &&
-					(ep.Kind == EndpointKindTailscale || ep.Kind == EndpointKindEasyTier) {
-					prev.Kind = ep.Kind
-				}
-				out[idx] = prev
+			if ep.LastVerifiedAt > prev.LastVerifiedAt {
+				prev.Reachable = ep.Reachable
+				prev.RTTMs = ep.RTTMs
+				prev.LastVerifiedAt = ep.LastVerifiedAt
 			}
-			continue
-		}
-		if len(out) >= maxPeerAddresses {
+			if (prev.Kind == EndpointKindLAN || prev.Kind == EndpointKindMesh) &&
+				(ep.Kind == EndpointKindTailscale || ep.Kind == EndpointKindEasyTier) {
+				prev.Kind = ep.Kind
+			}
+			out[idx] = prev
 			continue
 		}
 		byKey[key] = len(out)
+		paths[key.path] = true
 		out = append(out, ep)
+	}
+	if len(paths) > maxPeerAddresses {
+		sort.SliceStable(out, func(i, j int) bool {
+			a, b := out[i], out[j]
+			ra, rb := endpointSourceRank(a.Source), endpointSourceRank(b.Source)
+			if ra != rb && min(ra, rb) < 2 {
+				return ra < rb
+			}
+			if a.Reachable != b.Reachable {
+				return a.Reachable
+			}
+			if !a.Reachable && (a.LastVerifiedAt == 0) != (b.LastVerifiedAt == 0) {
+				return a.LastVerifiedAt == 0
+			}
+			if a.LastVerifiedAt != b.LastVerifiedAt {
+				return a.LastVerifiedAt > b.LastVerifiedAt
+			}
+			if ra != rb {
+				return ra < rb
+			}
+			if a.NetworkID != b.NetworkID {
+				return a.NetworkID < b.NetworkID
+			}
+			return a.Addr < b.Addr
+		})
+		// The highest-ranked source admits the path. Withdrawal of that source
+		// must still leave the other owners available.
+		clear(paths)
+		kept := out[:0]
+		for _, ep := range out {
+			path := ep.pathKey()
+			if len(paths) < maxPeerAddresses || paths[path] {
+				paths[path] = true
+				kept = append(kept, ep)
+			}
+		}
+		out = kept
 	}
 	return out
 }
 
-func decodePeerEndpointsJSON(raw string) []PeerEndpoint {
-	if strings.TrimSpace(raw) == "" {
-		return nil
+// decodePeerSources rejects unreadable source lists before a read-modify-write operation.
+func decodePeerSources(manualJSON, remoteJSON string) ([]string, []PeerEndpoint, error) {
+	var manual []string
+	var remote []PeerEndpoint
+	if err := json.Unmarshal([]byte(manualJSON), &manual); err != nil {
+		return nil, nil, errors.New("storage: invalid manual address list")
 	}
-	var list []PeerEndpoint
-	if err := json.Unmarshal([]byte(raw), &list); err != nil {
-		return nil
+	if err := json.Unmarshal([]byte(remoteJSON), &remote); err != nil {
+		return nil, nil, errors.New("storage: invalid remote endpoint list")
 	}
-	return NormalizePeerEndpoints(list)
+	return MergePeerAddresses(manual), NormalizePeerEndpoints(remote), nil
 }
 
 func encodePeerEndpointsJSON(eps []PeerEndpoint) string {
@@ -592,12 +654,7 @@ func (p PairedPeer) RankedEffectiveAddresses() []string {
 	for _, ep := range t3 {
 		t3Addrs = append(t3Addrs, ep.Addr)
 	}
-	// Preserve an active non-invalid p.Address if it was set outside structured lists.
-	var activeFallback []string
-	if norm := NormalizePeerAddress(p.Address); norm != "" && !IsInvalidProxyOrReservedAddress(norm) {
-		activeFallback = []string{norm}
-	}
-	return MergePeerAddresses(t1, t2Addrs, t3Addrs, activeFallback)
+	return MergePeerAddresses(t1, t2Addrs, t3Addrs)
 }
 
 // EffectiveAddresses returns candidate endpoints for dialing and failover.
@@ -675,20 +732,14 @@ func scanPairedPeer(scan func(dest ...any) error) (PairedPeer, error) {
 		return PairedPeer{}, err
 	}
 	p.MyGoNodeID = identity.NormalizeMyGoNodeID(p.MyGoNodeID)
-	p.ManualAddresses = sanitizeSavedManualAddresses(decodePeerAddressesJSON(manualJSON))
-	p.RemoteEndpoints = decodePeerEndpointsJSON(remoteJSON)
-	if len(p.ManualAddresses) > 0 || len(p.RemoteEndpoints) > 0 {
-		p.Addresses = p.RankedEffectiveAddresses()
-	} else {
-		raw := MergePeerAddresses(decodePeerAddressesJSON(addrsJSON), []string{p.Address})
-		p.Addresses = sanitizeSavedManualAddresses(raw)
+	manual, remote, err := decodePeerSources(manualJSON, remoteJSON)
+	if err != nil {
+		return PairedPeer{}, err
 	}
-	if p.Address != "" && IsInvalidProxyOrReservedAddress(p.Address) {
-		p.Address = ""
-		if len(p.Addresses) > 0 {
-			p.Address = p.Addresses[0]
-		}
-	}
+	p.ManualAddresses = sanitizeSavedManualAddresses(manual)
+	p.RemoteEndpoints = remote
+	p.Addresses = (PairedPeer{ManualAddresses: p.ManualAddresses, RemoteEndpoints: p.RemoteEndpoints}).RankedEffectiveAddresses()
+	p.Address = selectPrimary(p.Address, p.Addresses)
 	p.CanSyncUserdata = canUD != 0
 	p.PairedAt = time.Unix(pairedAt, 0).UTC()
 	if lastSeen > 0 {
@@ -742,7 +793,11 @@ func migratePairedPeerEndpointsV22Tx(ctx context.Context, tx *sql.Tx) error {
 	}
 	for _, it := range items {
 		manual := sanitizeSavedManualAddresses(decodePeerAddressesJSON(it.manualJSON))
-		remote := decodePeerEndpointsJSON(it.remoteJSON)
+		var legacyRemote []PeerEndpoint
+		if err := json.Unmarshal([]byte(it.remoteJSON), &legacyRemote); err != nil {
+			legacyRemote = nil
+		}
+		remote := NormalizePeerEndpoints(legacyRemote)
 		primary := NormalizePeerAddress(it.address)
 		if IsInvalidProxyOrReservedAddress(primary) {
 			primary = ""
@@ -862,20 +917,24 @@ func (s *Store) isOfflineCacheLibraryRoots(roots []string) bool {
 	return true
 }
 
-func (s *Store) offlineCacheLibraryIDs(ctx context.Context) map[identity.LibraryID]bool {
+// offlineCacheLibraryIDs rejects incomplete root metadata before computing grants.
+func (s *Store) offlineCacheLibraryIDs(ctx context.Context) (map[identity.LibraryID]bool, error) {
 	out := map[identity.LibraryID]bool{}
 	if strings.TrimSpace(s.dir) == "" {
-		return out
+		return out, nil
 	}
 	rows, err := s.mediaDB.QueryContext(ctx, `SELECT library_id, root_path FROM library_roots`)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer rows.Close()
 	byLib := map[identity.LibraryID][]string{}
 	for rows.Next() {
 		var lid, rp string
-		if rows.Scan(&lid, &rp) == nil && lid != "" {
+		if err := rows.Scan(&lid, &rp); err != nil {
+			return nil, err
+		}
+		if lid != "" {
 			byLib[identity.LibraryID(lid)] = append(byLib[identity.LibraryID(lid)], rp)
 		}
 	}
@@ -884,7 +943,7 @@ func (s *Store) offlineCacheLibraryIDs(ctx context.Context) map[identity.Library
 			out[lid] = true
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 func (s *Store) isPairedPeer(ctx context.Context, peerNode identity.NodeID) (bool, error) {
@@ -903,6 +962,11 @@ func (s *Store) isPairedPeer(ctx context.Context, peerNode identity.NodeID) (boo
 // existed, while guaranteeing both sides start symmetrically in clean "stream"
 // mode with zero stale split-brain Sync bindings or cursors.
 func (s *Store) ResetPeerSessionOnPair(ctx context.Context, p PairedPeer) error {
+	return s.replacePeerSession(p.NodeID, func() error { return s.upsertPairedPeer(ctx, p, true) })
+}
+
+// resetPeerSessionOnPair clears prior session state after the pairing inputs have been read.
+func (s *Store) resetPeerSessionOnPair(ctx context.Context, p PairedPeer) error {
 	if !identity.ValidID(string(p.NodeID)) {
 		return fmt.Errorf("storage: invalid nodeID %q", p.NodeID)
 	}
@@ -936,7 +1000,7 @@ func (s *Store) ResetPeerSessionOnPair(ctx context.Context, p PairedPeer) error 
 	if _, err := s.userdataDB.ExecContext(ctx, `DELETE FROM userdata_peer_cursors WHERE node_id = ?`, string(p.NodeID)); err != nil {
 		return err
 	}
-	return s.UpsertPairedPeer(ctx, p)
+	return nil
 }
 
 // UpsertPairedPeer records or updates a paired peer node in media.db,
@@ -945,15 +1009,29 @@ func (s *Store) ResetPeerSessionOnPair(ctx context.Context, p PairedPeer) error 
 // peer_cursors row in catalog.db while preserving manual_addresses_json and
 // merging structured remote endpoints cleanly.
 func (s *Store) UpsertPairedPeer(ctx context.Context, p PairedPeer) error {
+	return s.replacePeerSession(p.NodeID, func() error { return s.upsertPairedPeer(ctx, p, false) })
+}
+
+// upsertPairedPeer reads sources before any reset and serializes the merge through commit.
+func (s *Store) upsertPairedPeer(ctx context.Context, p PairedPeer, reset bool) error {
+	defer s.lockAddresses(p.NodeID)()
 	now := s.nowUnix()
 	explicitKind := strings.TrimSpace(p.DeviceKind) != ""
 	kind := inferDeviceKind(p.DeviceKind, p.Platform)
 	primary := NormalizePeerAddress(p.Address)
 
 	var existingManualJSON, existingRemoteJSON string
-	_ = s.mediaDB.QueryRowContext(ctx, `SELECT manual_addresses_json, remote_endpoints_json FROM paired_peers WHERE node_id = ?`, string(p.NodeID)).Scan(&existingManualJSON, &existingRemoteJSON)
-	mergedManual := MergePeerAddresses(decodePeerAddressesJSON(existingManualJSON), p.ManualAddresses)
-	existingRemote := decodePeerEndpointsJSON(existingRemoteJSON)
+	err := s.mediaDB.QueryRowContext(ctx, `SELECT manual_addresses_json, remote_endpoints_json FROM paired_peers WHERE node_id = ?`, string(p.NodeID)).Scan(&existingManualJSON, &existingRemoteJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		existingManualJSON, existingRemoteJSON = "[]", "[]"
+	} else if err != nil {
+		return err
+	}
+	existingManual, existingRemote, err := decodePeerSources(existingManualJSON, existingRemoteJSON)
+	if err != nil {
+		return err
+	}
+	mergedManual := MergePeerAddresses(existingManual, p.ManualAddresses)
 
 	var nextRemote []PeerEndpoint
 	if len(p.RemoteEndpoints) > 0 {
@@ -975,21 +1053,26 @@ func (s *Store) UpsertPairedPeer(ctx context.Context, p PairedPeer) error {
 	}
 
 	tmp := PairedPeer{
-		Address:         primary,
 		ManualAddresses: mergedManual,
 		RemoteEndpoints: nextRemote,
 	}
 	ranked := tmp.RankedEffectiveAddresses()
-	if primary == "" && len(ranked) > 0 {
-		primary = ranked[0]
-	}
+	primary = selectPrimary(primary, ranked)
 	addrsJSON := encodePeerAddressesJSON(ranked)
 	manualJSON := encodePeerAddressesJSON(mergedManual)
 	remoteJSON := encodePeerEndpointsJSON(nextRemote)
 
-	offlineLibs := s.offlineCacheLibraryIDs(ctx)
+	offlineLibs, err := s.offlineCacheLibraryIDs(ctx)
+	if err != nil {
+		return err
+	}
 
 	mygoID := identity.NormalizeMyGoNodeID(p.MyGoNodeID)
+	if reset {
+		if err := s.resetPeerSessionOnPair(ctx, p); err != nil {
+			return err
+		}
+	}
 
 	tx, err := s.mediaDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -1003,7 +1086,7 @@ func (s *Store) UpsertPairedPeer(ctx context.Context, p PairedPeer) error {
 		ON CONFLICT (node_id) DO UPDATE SET
 			mygo_node_id          = CASE WHEN excluded.mygo_node_id != '' THEN excluded.mygo_node_id ELSE paired_peers.mygo_node_id END,
 			display_name          = excluded.display_name,
-			address               = CASE WHEN excluded.address != '' THEN excluded.address ELSE paired_peers.address END,
+			address               = excluded.address,
 			addresses_json        = excluded.addresses_json,
 			manual_addresses_json = excluded.manual_addresses_json,
 			remote_endpoints_json = excluded.remote_endpoints_json,
@@ -1072,6 +1155,38 @@ func (s *Store) GetPairedPeerByCert(ctx context.Context, certSHA256 string) (Pai
 // ListPairedPeers returns all paired peers hydrated with live online state and
 // synced catalog work counts from catalog.db.
 func (s *Store) ListPairedPeers(ctx context.Context) ([]PairedPeer, error) {
+	out, err := s.ListPeerBindings(ctx)
+	if err != nil || len(out) == 0 {
+		return out, err
+	}
+	index := make(map[identity.NodeID]int, len(out))
+	for i, p := range out {
+		index[p.NodeID] = i
+	}
+	rows, err := s.catalogDB.QueryContext(ctx, `SELECT c.node_id,c.online,c.last_seq,COUNT(DISTINCT e.media_id)
+ FROM peer_cursors c LEFT JOIN catalog_entries e ON e.node_id=c.node_id AND e.deleted=0 GROUP BY c.node_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id identity.NodeID
+		var online, works int
+		var seq int64
+		if err = rows.Scan(&id, &online, &seq, &works); err != nil {
+			return nil, err
+		}
+		if i, ok := index[id]; ok {
+			out[i].Online = online != 0
+			out[i].LastSeq = seq
+			out[i].SyncedWorks = works
+		}
+	}
+	return out, rows.Err()
+}
+
+// ListPeerBindings loads trust and endpoint data without requesting catalog statistics.
+func (s *Store) ListPeerBindings(ctx context.Context) ([]PairedPeer, error) {
 	rows, err := s.mediaDB.QueryContext(ctx, `
 		SELECT `+pairedPeerCols+`
 		FROM paired_peers ORDER BY paired_at DESC`)
@@ -1085,7 +1200,6 @@ func (s *Store) ListPairedPeers(ctx context.Context) ([]PairedPeer, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.hydratePeerCatalogStats(ctx, &p)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -1120,6 +1234,18 @@ func (s *Store) hydratePeerCatalogStats(ctx context.Context, p *PairedPeer) {
 	_ = s.catalogDB.QueryRowContext(ctx, `SELECT COUNT(DISTINCT media_id) FROM catalog_entries WHERE node_id = ? AND deleted = 0`, string(p.NodeID)).Scan(&p.SyncedWorks)
 }
 
+// latestPathEvidence keeps the newest observation regardless of source order.
+func latestPathEvidence(eps []PeerEndpoint) map[endpointPath]PeerEndpoint {
+	byPath := make(map[endpointPath]PeerEndpoint, len(eps))
+	for _, ep := range eps {
+		key := ep.pathKey()
+		if prev, ok := byPath[key]; !ok || ep.LastVerifiedAt >= prev.LastVerifiedAt {
+			byPath[key] = ep
+		}
+	}
+	return byPath
+}
+
 // mergeRemoteEndpoints combines existing and incoming remote PeerEndpoint
 // lists. When replaceAdvertised is true, previous peer_manual and peer_auto
 // entries (and any stale local_ptr entries when incoming also carries local_ptr
@@ -1128,14 +1254,12 @@ func (s *Store) hydratePeerCatalogStats(ctx context.Context, p *PairedPeer) {
 // addresses.
 func mergeRemoteEndpoints(existing, incoming []PeerEndpoint, replaceAdvertised bool) []PeerEndpoint {
 	existingNorm := NormalizePeerEndpoints(existing)
-	incomingNorm := NormalizePeerEndpoints(incoming)
-	prevByKey := make(map[string]PeerEndpoint, len(existingNorm))
-	for _, ep := range existingNorm {
-		prevByKey[strings.ToLower(ep.Addr)] = ep
-	}
-	enriched := make([]PeerEndpoint, 0, len(incomingNorm))
-	for _, ep := range incomingNorm {
-		if prev, ok := prevByKey[strings.ToLower(ep.Addr)]; ok && ep.LastVerifiedAt == 0 && prev.LastVerifiedAt > 0 {
+	prevByKey := latestPathEvidence(existingNorm)
+	// Restore observations before ranking the combined candidates against the limit.
+	enriched := make([]PeerEndpoint, 0, len(incoming))
+	for _, ep := range incoming {
+		ep.Addr = NormalizePeerAddress(ep.Addr)
+		if prev, ok := prevByKey[ep.pathKey()]; ok && prev.LastVerifiedAt > ep.LastVerifiedAt {
 			ep.Reachable = prev.Reachable
 			ep.RTTMs = prev.RTTMs
 			ep.LastVerifiedAt = prev.LastVerifiedAt
@@ -1158,38 +1282,68 @@ func mergeRemoteEndpoints(existing, incoming []PeerEndpoint, replaceAdvertised b
 // promotes addr as the active address while preserving manual_addresses_json
 // and remote_endpoints_json.
 func (s *Store) TouchPeerSeen(ctx context.Context, nodeID identity.NodeID, addr string) error {
+	return s.touchPeerEndpoint(ctx, nodeID, "", PeerEndpoint{Addr: addr})
+}
+
+// TouchPeerEndpoint retains the network of an authenticated fallback and rejects a replaced pin.
+func (s *Store) TouchPeerEndpoint(ctx context.Context, rec PairedPeer, ep PeerEndpoint) error {
+	if rec.CertSHA256 == "" {
+		return errors.New("storage: missing peer certificate")
+	}
+	return s.touchPeerEndpoint(ctx, rec.NodeID, rec.CertSHA256, ep)
+}
+
+// touchPeerEndpoint updates the last observation without turning a scoped path into a direct address.
+func (s *Store) touchPeerEndpoint(ctx context.Context, nodeID identity.NodeID, pin string, worked PeerEndpoint) error {
+	defer s.lockAddresses(nodeID)()
 	now := s.nowUnix()
-	clean := NormalizePeerAddress(addr)
-	if clean == "" {
-		_, err := s.mediaDB.ExecContext(ctx, `UPDATE paired_peers SET last_seen_at = ? WHERE node_id = ?`, now, string(nodeID))
+	clean := NormalizePeerAddress(worked.Addr)
+	if clean == "" || IsInvalidProxyOrReservedAddress(clean) {
+		_, err := s.mediaDB.ExecContext(ctx, `UPDATE paired_peers SET last_seen_at = ? WHERE node_id = ? AND last_seen_at < ? AND (?='' OR cert_sha256=?)`, now, string(nodeID), now, pin, strings.ToLower(pin))
 		return err
 	}
-	var manualJSON, remoteJSON string
-	_ = s.mediaDB.QueryRowContext(ctx, `SELECT manual_addresses_json, remote_endpoints_json FROM paired_peers WHERE node_id = ?`, string(nodeID)).Scan(&manualJSON, &remoteJSON)
-	manual := decodePeerAddressesJSON(manualJSON)
-	remote := decodePeerEndpointsJSON(remoteJSON)
+	var manualJSON, remoteJSON, currentPin string
+	if err := s.mediaDB.QueryRowContext(ctx, `SELECT manual_addresses_json, remote_endpoints_json,cert_sha256 FROM paired_peers WHERE node_id = ?`, string(nodeID)).Scan(&manualJSON, &remoteJSON, &currentPin); err != nil {
+		return err
+	}
+	if pin != "" && !strings.EqualFold(pin, currentPin) {
+		return errors.New("storage: peer certificate changed")
+	}
+	manual, remote, err := decodePeerSources(manualJSON, remoteJSON)
+	if err != nil {
+		return err
+	}
 
-	inManual := false
+	known := false
 	for _, m := range manual {
-		if strings.EqualFold(m, clean) {
-			inManual = true
+		if worked.NetworkID == "" && strings.EqualFold(m, clean) {
+			known = true
 			break
 		}
 	}
-	if !inManual && !IsInvalidProxyOrReservedAddress(clean) {
-		remote = mergeRemoteEndpoints(remote, []PeerEndpoint{{
-			Addr:   clean,
-			Kind:   InferEndpointKind(clean),
-			Source: EndpointSourcePeerAuto,
-		}}, false)
+	for _, ep := range remote {
+		if (worked.NetworkID == "" || ep.NetworkID == worked.NetworkID) && strings.EqualFold(ep.Addr, clean) {
+			known = true
+			break
+		}
+	}
+	if !known {
+		worked.Addr = clean
+		if worked.Kind == "" {
+			worked.Kind = InferEndpointKind(clean)
+		}
+		if worked.Source == "" {
+			worked.Source = EndpointSourcePeerAuto
+		}
+		remote = mergeRemoteEndpoints(remote, []PeerEndpoint{worked}, false)
 	}
 	tmp := PairedPeer{Address: clean, ManualAddresses: manual, RemoteEndpoints: remote}
 	ranked := tmp.RankedEffectiveAddresses()
-	_, err := s.mediaDB.ExecContext(ctx, `
+	_, err = s.mediaDB.ExecContext(ctx, `
 		UPDATE paired_peers
 		SET last_seen_at = ?, address = ?, addresses_json = ?, remote_endpoints_json = ?
 		WHERE node_id = ?`,
-		now, clean, encodePeerAddressesJSON(ranked), encodePeerEndpointsJSON(remote), string(nodeID),
+		now, selectPrimary(clean, ranked), encodePeerAddressesJSON(ranked), encodePeerEndpointsJSON(remote), string(nodeID),
 	)
 	return err
 }
@@ -1198,6 +1352,7 @@ func (s *Store) TouchPeerSeen(ctx context.Context, nodeID identity.NodeID, addr 
 // addresses for nodeID without modifying peer-shared or auto-discovered
 // remote endpoints. Passing an empty slice clears all local manual overrides.
 func (s *Store) SetPeerManualAddresses(ctx context.Context, nodeID identity.NodeID, manualAddresses []string) (PairedPeer, error) {
+	defer s.lockAddresses(nodeID)()
 	if !identity.ValidID(string(nodeID)) {
 		return PairedPeer{}, fmt.Errorf("storage: invalid nodeID %q", nodeID)
 	}
@@ -1205,36 +1360,16 @@ func (s *Store) SetPeerManualAddresses(ctx context.Context, nodeID identity.Node
 	if err != nil {
 		return PairedPeer{}, err
 	}
-	manual := MergePeerAddresses(manualAddresses)
+	manual := sanitizeSavedManualAddresses(manualAddresses)
 	tmp := PairedPeer{
-		Address:         cur.Address,
+
 		ManualAddresses: manual,
 		RemoteEndpoints: cur.RemoteEndpoints,
 	}
 	ranked := tmp.RankedEffectiveAddresses()
-	primary := ""
+	primary := selectPrimary(cur.Address, ranked)
 	if len(manual) > 0 {
-		curNorm := NormalizePeerAddress(cur.Address)
-		for _, m := range manual {
-			if strings.EqualFold(m, curNorm) {
-				primary = m
-				break
-			}
-		}
-		if primary == "" {
-			primary = manual[0]
-		}
-	} else if len(ranked) > 0 {
-		curNorm := NormalizePeerAddress(cur.Address)
-		for _, a := range ranked {
-			if strings.EqualFold(a, curNorm) {
-				primary = a
-				break
-			}
-		}
-		if primary == "" {
-			primary = ranked[0]
-		}
+		primary = selectPrimary(cur.Address, manual)
 	}
 	if _, err := s.mediaDB.ExecContext(ctx, `
 		UPDATE paired_peers SET address = ?, addresses_json = ?, manual_addresses_json = ? WHERE node_id = ?`,
@@ -1249,6 +1384,7 @@ func (s *Store) SetPeerManualAddresses(ctx context.Context, nodeID identity.Node
 // SetPeerManualAddresses to edit Tier 1 manual overrides without disturbing
 // synced endpoints).
 func (s *Store) SetPeerAddresses(ctx context.Context, nodeID identity.NodeID, addresses []string) (PairedPeer, error) {
+	defer s.lockAddresses(nodeID)()
 	if !identity.ValidID(string(nodeID)) {
 		return PairedPeer{}, fmt.Errorf("storage: invalid nodeID %q", nodeID)
 	}
@@ -1283,41 +1419,37 @@ func (s *Store) SetPeerAddresses(ctx context.Context, nodeID identity.NodeID, ad
 // discovery/PTR sources (replaceAdvertised=false) without ever modifying
 // manual_addresses_json.
 func (s *Store) SyncPeerRemoteEndpoints(ctx context.Context, nodeID identity.NodeID, incoming []PeerEndpoint, replaceAdvertised bool) (PairedPeer, error) {
+	p, _, err := s.SyncPeerRemoteEndpointsChanged(ctx, nodeID, incoming, replaceAdvertised)
+	return p, err
+}
+
+// SyncPeerRemoteEndpointsChanged distinguishes committed changes from equivalent advertisements.
+func (s *Store) SyncPeerRemoteEndpointsChanged(ctx context.Context, nodeID identity.NodeID, incoming []PeerEndpoint, replaceAdvertised bool) (PairedPeer, bool, error) {
+	defer s.lockAddresses(nodeID)()
 	if !identity.ValidID(string(nodeID)) {
-		return PairedPeer{}, fmt.Errorf("storage: invalid nodeID %q", nodeID)
+		return PairedPeer{}, false, fmt.Errorf("storage: invalid nodeID %q", nodeID)
 	}
 	cur, err := s.GetPairedPeer(ctx, nodeID)
 	if err != nil {
-		return PairedPeer{}, err
+		return PairedPeer{}, false, err
 	}
 	nextRemote := mergeRemoteEndpoints(cur.RemoteEndpoints, incoming, replaceAdvertised)
+	if slices.Equal(cur.RemoteEndpoints, nextRemote) {
+		return cur, false, nil
+	}
 	tmp := PairedPeer{
-		Address:         cur.Address,
 		ManualAddresses: cur.ManualAddresses,
 		RemoteEndpoints: nextRemote,
 	}
 	ranked := tmp.RankedEffectiveAddresses()
-	primary := NormalizePeerAddress(cur.Address)
-	keepPrimary := false
-	for _, a := range ranked {
-		if strings.EqualFold(a, primary) {
-			keepPrimary = true
-			primary = a
-			break
-		}
-	}
-	if !keepPrimary {
-		primary = ""
-		if len(ranked) > 0 {
-			primary = ranked[0]
-		}
-	}
+	primary := selectPrimary(cur.Address, ranked)
 	if _, err := s.mediaDB.ExecContext(ctx, `
 		UPDATE paired_peers SET address = ?, addresses_json = ?, remote_endpoints_json = ? WHERE node_id = ?`,
 		primary, encodePeerAddressesJSON(ranked), encodePeerEndpointsJSON(nextRemote), string(nodeID)); err != nil {
-		return PairedPeer{}, err
+		return PairedPeer{}, false, err
 	}
-	return s.GetPairedPeer(ctx, nodeID)
+	cur.Address, cur.Addresses, cur.RemoteEndpoints = primary, ranked, nextRemote
+	return cur, true, nil
 }
 
 // RecordPeerEndpointProbes persists per-endpoint reachability/RTT probe
@@ -1325,7 +1457,9 @@ func (s *Store) SyncPeerRemoteEndpoints(ctx context.Context, nodeID identity.Nod
 // purges any auto-discovered endpoints listed in dropAutoConflictAddrs (such as
 // addresses that failed pinned mTLS certificate verification). Tier 1 local
 // manual and Tier 2 peer-shared manual endpoints are never silently deleted.
+// Only changed columns are assigned, with a monotonic last-seen time on success.
 func (s *Store) RecordPeerEndpointProbes(ctx context.Context, nodeID identity.NodeID, winningAddr string, probed []PeerEndpoint, dropAutoConflictAddrs []string) (PairedPeer, error) {
+	defer s.lockAddresses(nodeID)()
 	if !identity.ValidID(string(nodeID)) {
 		return PairedPeer{}, fmt.Errorf("storage: invalid nodeID %q", nodeID)
 	}
@@ -1339,62 +1473,56 @@ func (s *Store) RecordPeerEndpointProbes(ctx context.Context, nodeID identity.No
 			dropSet[strings.ToLower(norm)] = true
 		}
 	}
-	probeByKey := make(map[string]PeerEndpoint, len(probed))
+	probes := make([]PeerEndpoint, 0, len(probed))
 	for _, p := range probed {
 		if norm := NormalizePeerAddress(p.Addr); norm != "" {
 			p.Addr = norm
-			probeByKey[strings.ToLower(norm)] = p
+			probes = append(probes, p)
 		}
 	}
+	probeByKey := latestPathEvidence(probes)
 	nextRemote := make([]PeerEndpoint, 0, len(cur.RemoteEndpoints))
 	for _, ep := range cur.RemoteEndpoints {
 		key := strings.ToLower(ep.Addr)
-		if dropSet[key] && ep.Source != EndpointSourcePeerManual {
+		if dropSet[key] && ep.NetworkID == "" && ep.Source != EndpointSourcePeerManual && ep.Source != EndpointSourceLocalManual {
 			continue
 		}
-		if res, ok := probeByKey[key]; ok {
+		if res, ok := probeByKey[ep.pathKey()]; ok && res.LastVerifiedAt >= ep.LastVerifiedAt {
 			ep.Reachable = res.Reachable
-			ep.RTTMs = res.RTTMs
+			ep.RTTMs = max(0, res.RTTMs)
 			ep.LastVerifiedAt = res.LastVerifiedAt
 		}
 		nextRemote = append(nextRemote, ep)
 	}
-	nextRemote = NormalizePeerEndpoints(nextRemote)
-	primary := NormalizePeerAddress(winningAddr)
-	if primary == "" {
-		primary = NormalizePeerAddress(cur.Address)
-	}
-	tmp := PairedPeer{
-		Address:         primary,
-		ManualAddresses: cur.ManualAddresses,
-		RemoteEndpoints: nextRemote,
-	}
-	ranked := tmp.RankedEffectiveAddresses()
-	if primary != "" {
-		found := false
-		for _, a := range ranked {
-			if strings.EqualFold(a, primary) {
-				primary = a
-				found = true
-				break
-			}
+	var assignments []string
+	var args []any
+	ranked := cur.Addresses
+	if !slices.Equal(cur.RemoteEndpoints, nextRemote) {
+		assignments = append(assignments, "remote_endpoints_json = ?")
+		args = append(args, encodePeerEndpointsJSON(nextRemote))
+		ranked = (PairedPeer{ManualAddresses: cur.ManualAddresses, RemoteEndpoints: nextRemote}).RankedEffectiveAddresses()
+		if !slices.Equal(cur.Addresses, ranked) {
+			assignments = append(assignments, "addresses_json = ?")
+			args = append(args, encodePeerAddressesJSON(ranked))
 		}
-		if !found && len(ranked) > 0 {
-			primary = ranked[0]
-		}
-	} else if len(ranked) > 0 {
-		primary = ranked[0]
 	}
-	now := s.nowUnix()
-	if _, err := s.mediaDB.ExecContext(ctx, `
-		UPDATE paired_peers
-		SET last_seen_at = CASE WHEN ? != '' THEN ? ELSE last_seen_at END,
-		    address = ?,
-		    addresses_json = ?,
-		    remote_endpoints_json = ?
-		WHERE node_id = ?`,
-		NormalizePeerAddress(winningAddr), now, primary, encodePeerAddressesJSON(ranked), encodePeerEndpointsJSON(nextRemote), string(nodeID),
-	); err != nil {
+	preferred := cur.Address
+	if winner := NormalizePeerAddress(winningAddr); winner != "" {
+		preferred = winner
+		if now := s.nowUnix(); now > cur.LastSeenAt.Unix() {
+			assignments = append(assignments, "last_seen_at = ?")
+			args = append(args, now)
+		}
+	}
+	if primary := selectPrimary(preferred, ranked); primary != cur.Address {
+		assignments = append(assignments, "address = ?")
+		args = append(args, primary)
+	}
+	if len(assignments) == 0 {
+		return cur, nil
+	}
+	query := `UPDATE paired_peers SET ` + strings.Join(assignments, ", ") + ` WHERE node_id = ?`
+	if _, err := s.mediaDB.ExecContext(ctx, query, append(args, string(nodeID))...); err != nil {
 		return PairedPeer{}, err
 	}
 	return s.GetPairedPeer(ctx, nodeID)
@@ -1418,6 +1546,7 @@ func (s *Store) UpdatePeerDisplayName(ctx context.Context, nodeID identity.NodeI
 // Inputs: ctx, paired peer nodeID, and candidate mygoNodeID (16-hex or 4x4).
 // Returns: true when the stored mygo_node_id changed, plus any database error.
 func (s *Store) UpdatePeerMyGoNodeID(ctx context.Context, nodeID identity.NodeID, mygoNodeID string) (bool, error) {
+	defer s.lockAddresses(nodeID)()
 	norm := identity.NormalizeMyGoNodeID(mygoNodeID)
 	if !identity.ValidID(string(nodeID)) || norm == "" {
 		return false, nil
@@ -1462,6 +1591,27 @@ func (s *Store) ListPairedPeersByMyGoNodeID(ctx context.Context, mygoNodeID stri
 // remote_endpoints_json while leaving Tier 1 manual overrides, Tier 2 peer-shared
 // manual addresses, LAN discovery, local PTR, and peer-advertised auto endpoints intact.
 func (s *Store) SyncPeerBridgeEndpoints(ctx context.Context, nodeID identity.NodeID, bridgeEndpoints []PeerEndpoint) (PairedPeer, bool, error) {
+	return s.syncPeerBridgeEndpoints(ctx, nodeID, "", bridgeEndpoints)
+}
+
+// SyncBridgeEndpoints commits a bridge projection only to the pairing and device that produced it.
+func (p *PeerSession) SyncBridgeEndpoints(ctx context.Context, device string, eps []PeerEndpoint) (bool, error) {
+	device = identity.NormalizeMyGoNodeID(device)
+	if device == "" {
+		return false, errors.New("storage: missing bridge device")
+	}
+	var changed bool
+	err := p.Apply(ctx, func() error {
+		var err error
+		_, changed, err = p.key.store.syncPeerBridgeEndpoints(ctx, p.key.id, device, eps)
+		return err
+	})
+	return changed, err
+}
+
+// syncPeerBridgeEndpoints checks the mapping under the same lock as identity updates.
+func (s *Store) syncPeerBridgeEndpoints(ctx context.Context, nodeID identity.NodeID, device string, bridgeEndpoints []PeerEndpoint) (PairedPeer, bool, error) {
+	defer s.lockAddresses(nodeID)()
 	if !identity.ValidID(string(nodeID)) {
 		return PairedPeer{}, false, fmt.Errorf("storage: invalid nodeID %q", nodeID)
 	}
@@ -1469,10 +1619,12 @@ func (s *Store) SyncPeerBridgeEndpoints(ctx context.Context, nodeID identity.Nod
 	if err != nil {
 		return PairedPeer{}, false, err
 	}
-	prevByKey := make(map[string]PeerEndpoint, len(cur.RemoteEndpoints))
+	if device != "" && cur.MyGoNodeID != device {
+		return PairedPeer{}, false, errors.New("storage: bridge device changed")
+	}
+	prevByKey := latestPathEvidence(cur.RemoteEndpoints)
 	kept := make([]PeerEndpoint, 0, len(cur.RemoteEndpoints))
 	for _, ep := range cur.RemoteEndpoints {
-		prevByKey[strings.ToLower(ep.Addr)] = ep
 		if ep.Source != EndpointSourceBridge {
 			kept = append(kept, ep)
 		}
@@ -1480,7 +1632,8 @@ func (s *Store) SyncPeerBridgeEndpoints(ctx context.Context, nodeID identity.Nod
 	incoming := make([]PeerEndpoint, 0, len(bridgeEndpoints))
 	for _, ep := range bridgeEndpoints {
 		ep.Source = EndpointSourceBridge
-		if prev, ok := prevByKey[strings.ToLower(NormalizePeerAddress(ep.Addr))]; ok && ep.LastVerifiedAt == 0 && prev.LastVerifiedAt > 0 {
+		ep.Addr = NormalizePeerAddress(ep.Addr)
+		if prev, ok := prevByKey[ep.pathKey()]; ok && prev.LastVerifiedAt > ep.LastVerifiedAt {
 			ep.Reachable = prev.Reachable
 			ep.RTTMs = prev.RTTMs
 			ep.LastVerifiedAt = prev.LastVerifiedAt
@@ -1492,26 +1645,12 @@ func (s *Store) SyncPeerBridgeEndpoints(ctx context.Context, nodeID identity.Nod
 		return cur, false, nil
 	}
 	tmp := PairedPeer{
-		Address:         cur.Address,
+
 		ManualAddresses: cur.ManualAddresses,
 		RemoteEndpoints: nextRemote,
 	}
 	ranked := tmp.RankedEffectiveAddresses()
-	primary := NormalizePeerAddress(cur.Address)
-	keepPrimary := false
-	for _, a := range ranked {
-		if strings.EqualFold(a, primary) {
-			keepPrimary = true
-			primary = a
-			break
-		}
-	}
-	if !keepPrimary {
-		primary = ""
-		if len(ranked) > 0 {
-			primary = ranked[0]
-		}
-	}
+	primary := selectPrimary(cur.Address, ranked)
 	if _, err := s.mediaDB.ExecContext(ctx, `
 		UPDATE paired_peers SET address = ?, addresses_json = ?, remote_endpoints_json = ? WHERE node_id = ?`,
 		primary, encodePeerAddressesJSON(ranked), encodePeerEndpointsJSON(nextRemote), string(nodeID)); err != nil {
@@ -1527,20 +1666,29 @@ func (s *Store) SyncPeerBridgeEndpoints(ctx context.Context, nodeID identity.Nod
 // orphaned peer-originated user data for works no longer held locally or by
 // another remaining peer.
 func (s *Store) RemovePairedPeer(ctx context.Context, peerNode identity.NodeID) error {
-	if _, err := s.mediaDB.ExecContext(ctx, `DELETE FROM sync_deferred_ops WHERE peer_node_id = ?`, string(peerNode)); err != nil {
+	defer s.lockAddresses(peerNode)()
+	tx, err := s.mediaDB.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	if err := s.DeleteSyncLibraryRequestsForPeer(ctx, peerNode); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_deferred_ops WHERE peer_node_id = ?`, string(peerNode)); err != nil {
 		return err
 	}
-	if _, err := s.mediaDB.ExecContext(ctx, `DELETE FROM paired_peers WHERE node_id = ?`, string(peerNode)); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sync_requests WHERE peer_node_id = ? OR source_node_id = ?`, string(peerNode), string(peerNode)); err != nil {
 		return err
 	}
-	_ = s.PrunePeerFromSyncGuards(ctx, peerNode)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM paired_peers WHERE node_id = ?`, string(peerNode)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	guardErr := s.PrunePeerFromSyncGuards(ctx, peerNode)
 	if err := s.RevokePeer(ctx, peerNode); err != nil {
-		return err
+		return errors.Join(guardErr, err)
 	}
-	return s.PurgeRevokedPeerUserdata(ctx, peerNode)
+	return errors.Join(guardErr, s.PurgeRevokedPeerUserdata(ctx, peerNode))
 }
 
 // PurgeRevokedPeerUserdata removes userdata_peer_cursors for peerNode and
@@ -1560,15 +1708,22 @@ func (s *Store) PurgeRevokedPeerUserdata(ctx context.Context, peerNode identity.
 	} {
 		rows, err := s.userdataDB.QueryContext(ctx, q, string(peerNode))
 		if err != nil {
-			continue
+			return err
 		}
 		for rows.Next() {
 			var mid string
-			if rows.Scan(&mid) == nil && mid != "" {
+			if err := rows.Scan(&mid); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if mid != "" {
 				candMids[identity.MediaID(mid)] = true
 			}
 		}
 		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 	}
 	if len(candMids) == 0 {
 		return nil
@@ -1576,14 +1731,19 @@ func (s *Store) PurgeRevokedPeerUserdata(ctx context.Context, peerNode identity.
 	var purge []identity.MediaID
 	for mid := range candMids {
 		owned, err := s.OwnedMediaLibraryIDs(ctx, mid)
-		if err != nil || len(owned) > 0 {
+		if err != nil {
+			return err
+		}
+		if len(owned) > 0 {
 			continue
 		}
 		var otherPeerCnt int
-		_ = s.catalogDB.QueryRowContext(ctx, `
+		if err := s.catalogDB.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM catalog_entries
 			WHERE media_id = ? AND node_id != ? AND deleted = 0`,
-			string(mid), string(s.localNode)).Scan(&otherPeerCnt)
+			string(mid), string(s.localNode)).Scan(&otherPeerCnt); err != nil {
+			return err
+		}
 		if otherPeerCnt > 0 {
 			continue
 		}
@@ -1598,10 +1758,16 @@ func (s *Store) PurgeRevokedPeerUserdata(ctx context.Context, peerNode identity.
 	}
 	defer tx.Rollback()
 	for _, mid := range purge {
-		_, _ = tx.ExecContext(ctx, `DELETE FROM favorites WHERE media_id = ? AND device_id = ?`, string(mid), string(peerNode))
-		_, _ = tx.ExecContext(ctx, `DELETE FROM edition_progress WHERE media_id = ? AND device_id = ?`, string(mid), string(peerNode))
-		_, _ = tx.ExecContext(ctx, `DELETE FROM watch_history WHERE media_id = ? AND device_id = ?`, string(mid), string(peerNode))
-		_, _ = tx.ExecContext(ctx, `DELETE FROM custom_list_items WHERE media_id = ? AND device_id = ?`, string(mid), string(peerNode))
+		for _, q := range []string{
+			`DELETE FROM favorites WHERE media_id = ? AND device_id = ?`,
+			`DELETE FROM edition_progress WHERE media_id = ? AND device_id = ?`,
+			`DELETE FROM watch_history WHERE media_id = ? AND device_id = ?`,
+			`DELETE FROM custom_list_items WHERE media_id = ? AND device_id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, string(mid), string(peerNode)); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }
@@ -1630,27 +1796,44 @@ func (s *Store) DeleteOfflineCacheFilesForOrigin(ctx context.Context, peerNode i
 	for rows.Next() {
 		var it item
 		var fid, mid, lid string
-		if rows.Scan(&fid, &mid, &lid, &it.root, &it.rel) == nil {
-			it.fid = identity.FileID(fid)
-			it.mid = identity.MediaID(mid)
-			it.lid = identity.LibraryID(lid)
-			items = append(items, it)
+		if err := rows.Scan(&fid, &mid, &lid, &it.root, &it.rel); err != nil {
+			_ = rows.Close()
+			return nil, err
 		}
+		it.fid = identity.FileID(fid)
+		it.mid = identity.MediaID(mid)
+		it.lid = identity.LibraryID(lid)
+		items = append(items, it)
 	}
 	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	var paths []string
 	for _, it := range items {
-		if _, err := s.mediaDB.ExecContext(ctx, `DELETE FROM media_files WHERE file_id = ?`, string(it.fid)); err != nil {
+		result, err := s.mediaDB.ExecContext(ctx, `DELETE FROM media_files WHERE file_id = ? AND file_role = ? AND origin_node_id = ? AND root_path = ? AND rel_path = ?`,
+			string(it.fid), identity.FileRoleOfflineCache, string(peerNode), it.root, it.rel)
+		if err != nil {
+			return paths, err
+		}
+		if count, err := result.RowsAffected(); err != nil {
+			return paths, err
+		} else if count == 0 {
 			continue
 		}
-		var remain int
-		_ = s.mediaDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_files WHERE media_id = ? AND library_id = ?`, string(it.mid), string(it.lid)).Scan(&remain)
-		if remain == 0 {
-			_, _ = s.MarkLocalCatalogDeleted(ctx, it.mid, it.lid)
-		} else {
-			_ = s.SyncLocalCatalogAvailability(ctx, it.mid, it.lid)
-		}
 		paths = append(paths, it.root+"\x00"+it.rel)
+		var remain int
+		if err := s.mediaDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_files WHERE media_id = ? AND library_id = ?`, string(it.mid), string(it.lid)).Scan(&remain); err != nil {
+			return paths, err
+		}
+		if remain == 0 {
+			_, err = s.MarkLocalCatalogDeleted(ctx, it.mid, it.lid)
+		} else {
+			err = s.SyncLocalCatalogAvailability(ctx, it.mid, it.lid)
+		}
+		if err != nil {
+			return paths, err
+		}
 	}
 	return paths, nil
 }
@@ -1712,7 +1895,11 @@ func (s *Store) GetPeerLibraryPermission(ctx context.Context, peerNode identity.
 	if err != nil || !paired {
 		return p, err
 	}
-	if s.offlineCacheLibraryIDs(ctx)[libraryID] {
+	offline, err := s.offlineCacheLibraryIDs(ctx)
+	if err != nil {
+		return p, err
+	}
+	if offline[libraryID] {
 		return p, nil
 	}
 	var libExists int
@@ -1760,37 +1947,49 @@ func (s *Store) GetPeerLibraryPermission(ctx context.Context, peerNode identity.
 // ListPeerLibraryPermissions returns effective permissions across all regular
 // local libraries for peerNode (empty for unpaired/revoked peers).
 func (s *Store) ListPeerLibraryPermissions(ctx context.Context, peerNode identity.NodeID) ([]PeerLibraryPermission, error) {
-	paired, err := s.isPairedPeer(ctx, peerNode)
-	if err != nil || !paired {
+	if peerNode == "" {
+		return nil, nil
+	}
+	all, err := s.peerPermissions(ctx, peerNode)
+	return all[peerNode], err
+}
+
+// PeerPermissions returns one effective permission matrix without a root scan per peer.
+func (s *Store) PeerPermissions(ctx context.Context) (map[identity.NodeID][]PeerLibraryPermission, error) {
+	return s.peerPermissions(ctx, "")
+}
+
+// peerPermissions shares the same grant projection across single-peer and bulk reads.
+func (s *Store) peerPermissions(ctx context.Context, peerNode identity.NodeID) (map[identity.NodeID][]PeerLibraryPermission, error) {
+	offlineLibs, err := s.offlineCacheLibraryIDs(ctx)
+	if err != nil {
 		return nil, err
 	}
-	offlineLibs := s.offlineCacheLibraryIDs(ctx)
 
 	rows, err := s.mediaDB.QueryContext(ctx, `
-		SELECT l.library_id,
+		SELECT b.node_id,l.library_id,
 		       COALESCE(p.can_edit, 0), COALESCE(p.can_backup, 0), COALESCE(p.can_files, 0),
 		       COALESCE(p.sync_mode, 'stream'), COALESCE(p.remote_library_id, ''),
 		       COALESCE(p.sync_group_id, ''), COALESCE(p.can_sync, 0), COALESCE(p.updated_at, 0)
-		FROM libraries l
-		LEFT JOIN peer_library_permissions p ON p.library_id = l.library_id AND p.node_id = ?
-		ORDER BY l.library_id ASC`, string(peerNode))
+		FROM paired_peers b CROSS JOIN libraries l
+		LEFT JOIN peer_library_permissions p ON p.library_id = l.library_id AND p.node_id = b.node_id
+		WHERE (?='' OR b.node_id=?) ORDER BY b.node_id,l.library_id ASC`, string(peerNode), string(peerNode))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []PeerLibraryPermission
+	out := make(map[identity.NodeID][]PeerLibraryPermission)
 	for rows.Next() {
 		var p PeerLibraryPermission
 		var ed, bk, fl, sy int
 		var mode string
 		var upd int64
-		if err := rows.Scan(&p.LibraryID, &ed, &bk, &fl, &mode, &p.RemoteLibraryID, &p.SyncGroupID, &sy, &upd); err != nil {
+		if err := rows.Scan(&p.NodeID, &p.LibraryID, &ed, &bk, &fl, &mode, &p.RemoteLibraryID, &p.SyncGroupID, &sy, &upd); err != nil {
 			return nil, err
 		}
 		if offlineLibs[p.LibraryID] {
 			continue
 		}
-		p.NodeID = peerNode
 		p.CanBrowse = true
 		p.CanPlay = true
 		p.CanAV1 = true
@@ -1807,7 +2006,7 @@ func (s *Store) ListPeerLibraryPermissions(ctx context.Context, peerNode identit
 		if upd > 0 {
 			p.UpdatedAt = time.Unix(upd, 0).UTC()
 		}
-		out = append(out, p)
+		out[p.NodeID] = append(out[p.NodeID], p)
 	}
 	return out, rows.Err()
 }
@@ -1819,7 +2018,10 @@ func (s *Store) AllowedBrowseLibraryIDs(ctx context.Context, peerNode identity.N
 	if err != nil || !paired {
 		return map[identity.LibraryID]bool{}, err
 	}
-	offlineLibs := s.offlineCacheLibraryIDs(ctx)
+	offlineLibs, err := s.offlineCacheLibraryIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.mediaDB.QueryContext(ctx, `SELECT library_id FROM libraries`)
 	if err != nil {
 		return nil, err
@@ -1869,7 +2071,11 @@ func (s *Store) OwnedMediaLibraryIDs(ctx context.Context, mediaID identity.Media
 	}
 	for rows.Next() {
 		var lid, role string
-		if rows.Scan(&lid, &role) == nil && lid != "" {
+		if err := rows.Scan(&lid, &role); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if lid != "" {
 			if role == identity.FileRoleOfflineCache {
 				offlineOnlyLibs[identity.LibraryID(lid)] = true
 			} else {
@@ -1878,23 +2084,27 @@ func (s *Store) OwnedMediaLibraryIDs(ctx context.Context, mediaID identity.Media
 		}
 	}
 	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	crows, err := s.catalogDB.QueryContext(ctx, `
 		SELECT DISTINCT library_id FROM catalog_entries
 		WHERE node_id = ? AND media_id = ? AND deleted = 0 AND library_id != ''`,
 		string(s.localNode), string(mediaID))
-	if err == nil {
-		for crows.Next() {
-			var lid string
-			if crows.Scan(&lid) == nil && lid != "" {
-				id := identity.LibraryID(lid)
-				if !offlineOnlyLibs[id] {
-					seen[id] = true
-				}
-			}
-		}
-		_ = crows.Close()
+	if err != nil {
+		return nil, err
 	}
-	return AllowedLibraryIDSlice(seen), nil
+	defer crows.Close()
+	for crows.Next() {
+		var lid identity.LibraryID
+		if err := crows.Scan(&lid); err != nil {
+			return nil, err
+		}
+		if lid != "" && !offlineOnlyLibs[lid] {
+			seen[lid] = true
+		}
+	}
+	return AllowedLibraryIDSlice(seen), crows.Err()
 }
 
 // HasActivePeerCatalogEntry reports whether peerNode currently advertises

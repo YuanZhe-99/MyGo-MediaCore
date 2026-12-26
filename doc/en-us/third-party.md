@@ -12,6 +12,7 @@ MyGo-MediaCore (`github.com/YuanZhe-99/MyGo-MediaCore`) is licensed under **AGPL
 | `github.com/YuanZhe-99/MyGo-Network` | MIT | Unified `4x4` `NodeID`, `mygo-netbridge/v1` App Network Assistant client, duplicate-mesh arbitration, on-demand EasyTier core cache, endpoint sanitization, overlay SOCKS5 dialing, and Android bridge helpers |
 | `github.com/YuanZhe-99/MyGo-Helper` | MIT | Atomic filesystem and authenticated local IPC utilities used transitively by `MyGo-Network` |
 | `modernc.org/sqlite` | BSD-3-Clause | Pure-Go SQLite engine backing `catalog.db`, `media.db`, and `userdata.db` |
+| `github.com/fsnotify/fsnotify` v1.8.0 | BSD-3-Clause | Direct dependency of `watcher` for filesystem notifications |
 | `github.com/ulikunitz/xz` | BSD-3-Clause | Pure-Go `.tar.xz` decompression for optional Linux managed FFmpeg archives |
 | `golang.org/x/sys`, `golang.org/x/text`, Go standard library | BSD-3-Clause | OS syscalls (atomic renames, file locks) and Unicode normalization |
 

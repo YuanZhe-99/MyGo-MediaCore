@@ -1,5 +1,13 @@
 # 版本历史
 
+## v0.3.0
+
+- 新增 `PreviewPairing` 与 `PairWithIntent`，支持预览发现的对端并由用户确认配对。签发邀请的监听器或身份更换后，旧邀请失效。只有核实当前配对已被撤销后才自动清理。
+- 端点恢复按配对身份与网络隔离。自动获取的 `.local` 地址只使用当前局域网服务记录，仍支持手填名称。后续检查优先尝试最近验证成功的自动 IP。
+- 新增逐网代理选择、原生 IPv4 回环监听回执、远端路由变更后的定向恢复和入站请求有序关闭。宿主可用 `Engine.HasActiveTransfer` 区分正在执行的传输与界面暂留的进度记录。
+- 目录通知合并重叠变更，空闲媒体库通过低频复核找回漏报。前台周期维护与恢复请求使用同一调度循环。
+- 新增 `fsnotify` `v1.8.0`，MyGo-Network 升至 `v0.3.0`、MyGo-UI 升至 `v0.2.0`、MyGo-Helper 升至 `v0.1.2`。已核对 Go `1.27.5` 与 MyGo `v1.0.0-beta.16`，版本未变。
+
 ## v0.2.2
 
 升级至 `MyGo-Network v0.2.1` 与 `MyGo-UI v0.1.3`，彻底消除所有固定 TCP 与 UDP 端口占用（切换至操作系统动态分配并持久化的 TCP 端口以及统一 `_mygo._tcp.local.` mDNS 局域网发现），在 Android 端新增基于随包 16 KB 页对齐 `libeasytier_ffi.so`（`EasyTier v2.7.2`）的进程内 `no_tun` 独立 EasyTier 组网能力，将 Android 构建整合为单一全功能版本（移除 `-tags=store` 渠道拆分），并将组网生命周期与跨通道发现迁移至零轮询的 `bridge.Manager`（`BackgroundSuspend` / `BackgroundPassiveInbound`）与 `peerdisc.Engine`（无需数据库架构迁移）。

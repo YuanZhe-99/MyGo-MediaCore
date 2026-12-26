@@ -8,6 +8,7 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/backup"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
+	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
 
@@ -68,7 +69,8 @@ func (n *Node) RunBackupRule(ctx context.Context, ruleID string) (int, error) {
 		n.notify()
 		return 0, err
 	}
-	backed, err := backup.RunRule(taskCtx, n.store, n.peerID, *target, n.ResolveLocalStreamFile)
+	taskCtx = peer.WithPeerEndpoint(taskCtx, n.networkManager(), storage.PeerEndpoint{})
+	backed, err := backup.RunRule(taskCtx, n.store, n.PeerIdentity(), *target, n.ResolveLocalStreamFile)
 	if err != nil {
 		status := "failed"
 		if errors.Is(err, context.Canceled) {
@@ -107,7 +109,7 @@ func (n *Node) RunScheduledBackups(ctx context.Context) int {
 			continue
 		}
 		p, err := n.store.GetPairedPeer(ctx, r.TargetNodeID)
-		if err != nil || !p.Online || p.Address == "" {
+		if err != nil || !p.Online || len(peer.PeerCandidates(p)) == 0 {
 			continue
 		}
 		if _, err := n.RunBackupRule(ctx, r.RuleID); err == nil {
@@ -180,7 +182,7 @@ func (n *Node) ApplyMirrorDelete(ctx context.Context, ruleID string, copyIDs []s
 	}
 	for _, r := range rules {
 		if r.RuleID == ruleID {
-			cnt, err := backup.ApplyMirrorDelete(ctx, n.store, n.peerID, r, copyIDs)
+			cnt, err := backup.ApplyMirrorDelete(peer.WithPeerEndpoint(ctx, n.networkManager(), storage.PeerEndpoint{}), n.store, n.PeerIdentity(), r, copyIDs)
 			if err != nil {
 				return cnt, err
 			}
@@ -194,7 +196,7 @@ func (n *Node) ApplyMirrorDelete(ctx context.Context, ruleID string, copyIDs []s
 // RunRestoreDrill runs a non-destructive SQLite snapshot integrity check and
 // live remote SHA-256 verification of backed-up copies.
 func (n *Node) RunRestoreDrill(ctx context.Context) (storage.RestoreDrillRecord, error) {
-	rec, err := backup.RunRestoreDrill(ctx, n.store, n.peerID)
+	rec, err := backup.RunRestoreDrill(peer.WithPeerEndpoint(ctx, n.networkManager(), storage.PeerEndpoint{}), n.store, n.PeerIdentity())
 	if err != nil {
 		return storage.RestoreDrillRecord{}, err
 	}
@@ -205,7 +207,7 @@ func (n *Node) RunRestoreDrill(ctx context.Context) (storage.RestoreDrillRecord,
 // RestoreBackupCopy downloads a verified remote backup copy over mTLS 1.3,
 // checks its SHA-256 digest, and writes it to destPath without overwriting.
 func (n *Node) RestoreBackupCopy(ctx context.Context, copyID, destPath string) error {
-	if err := backup.RestoreBackupCopy(ctx, n.store, n.peerID, copyID, destPath); err != nil {
+	if err := backup.RestoreBackupCopy(peer.WithPeerEndpoint(ctx, n.networkManager(), storage.PeerEndpoint{}), n.store, n.PeerIdentity(), copyID, destPath); err != nil {
 		return err
 	}
 	n.notify()
@@ -234,7 +236,7 @@ func (n *Node) SyncUserdataAllPeers(ctx context.Context) (int, error) {
 		if !p.Online || len(p.EffectiveAddresses()) == 0 {
 			continue
 		}
-		applied, err := backup.SyncUserdataFromPeer(ctx, n.store, n.peerID, p)
+		applied, err := backup.SyncUserdataFromPeer(n.peerRequestContext(ctx, p), n.store, n.PeerIdentity(), p)
 		if err != nil {
 			continue
 		}

@@ -6,7 +6,6 @@ package watcher
 import (
 	"context"
 	"errors"
-	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/safefs"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
@@ -50,6 +50,9 @@ type Watcher struct {
 	gen          uint64
 	initialized  bool
 	pollInterval time.Duration
+	rootsChanged chan struct{}
+	lastReview   time.Time
+	interrupted  map[identity.LibraryID]bool
 }
 
 // New creates a Watcher for store that invokes onReady whenever a library has
@@ -72,6 +75,8 @@ func New(store *storage.Store, pollInterval time.Duration, quietPolls int, onRea
 		pending:      map[string]pendingState{},
 		missing:      map[string]int{},
 		pollInterval: pollInterval,
+		rootsChanged: make(chan struct{}, 1),
+		interrupted:  make(map[identity.LibraryID]bool),
 	}
 }
 
@@ -113,21 +118,6 @@ func (w *Watcher) Forget(path string) {
 	w.mu.Unlock()
 }
 
-// Run polls library roots until ctx is cancelled.
-func (w *Watcher) Run(ctx context.Context) {
-	_, _ = w.Poll(ctx)
-	ticker := time.NewTicker(w.pollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			_, _ = w.Poll(ctx)
-		}
-	}
-}
-
 type walkErrors struct {
 	rootErr bool
 	paths   map[string]bool
@@ -155,6 +145,7 @@ type rootSnapshot struct {
 	healthy   bool
 	cur       map[string]fileSig
 	errored   walkErrors
+	paths     []string // Non-nil limits negative evidence to these exact files.
 }
 
 // Poll performs one stability observation pass across all library roots and
@@ -182,7 +173,10 @@ func (w *Watcher) Poll(ctx context.Context) ([]identity.LibraryID, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rootsMeta, _ := w.store.ListLibraryRoots(ctx, lib.LibraryID)
+		rootsMeta, err := w.store.ListLibraryRoots(ctx, lib.LibraryID)
+		if err != nil {
+			return nil, err
+		}
 		for _, root := range lib.Roots {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -227,8 +221,13 @@ func (w *Watcher) Poll(ctx context.Context) ([]identity.LibraryID, error) {
 		}
 	}
 
+	return w.apply(ctx, snaps, snapGen, !initialized), nil
+}
+
+// apply merges complete or path-limited observations and dispatches outside the lock.
+func (w *Watcher) apply(ctx context.Context, snaps []rootSnapshot, snapGen uint64, baseline bool) []identity.LibraryID {
 	w.mu.Lock()
-	if !w.initialized {
+	if baseline {
 		for _, rs := range snaps {
 			if !rs.healthy {
 				continue
@@ -243,7 +242,7 @@ func (w *Watcher) Poll(ctx context.Context) ([]identity.LibraryID, error) {
 		w.initialized = true
 		w.pruneForgottenLocked(snapGen)
 		w.mu.Unlock()
-		return nil, nil
+		return nil
 	}
 
 	readyLibs := map[identity.LibraryID]bool{}
@@ -254,6 +253,9 @@ func (w *Watcher) Poll(ctx context.Context) ([]identity.LibraryID, error) {
 			continue
 		}
 		for p := range w.pending {
+			if rs.paths != nil {
+				break
+			}
 			if !isUnderRoot(p, rs.cleanRoot) || rs.errored.covers(p) || w.knownGen[p] > snapGen {
 				continue
 			}
@@ -286,15 +288,19 @@ func (w *Watcher) Poll(ctx context.Context) ([]identity.LibraryID, error) {
 			}
 		}
 		if !rs.errored.rootErr {
-			for p := range w.known {
+			missing := func(p string) {
 				if !isUnderRoot(p, rs.cleanRoot) {
-					continue
+					return
 				}
 				if _, stillThere := rs.cur[p]; stillThere {
-					continue
+					return
 				}
 				if w.knownGen[p] > snapGen || rs.errored.covers(p) {
-					continue
+					return
+				}
+				delete(w.pending, p)
+				if _, ok := w.known[p]; !ok {
+					return
 				}
 				w.missing[p]++
 				if w.missing[p] >= w.quietPolls {
@@ -302,6 +308,15 @@ func (w *Watcher) Poll(ctx context.Context) ([]identity.LibraryID, error) {
 					delete(w.knownGen, p)
 					delete(w.missing, p)
 					readyLibs[rs.libID] = true
+				}
+			}
+			if rs.paths != nil {
+				for _, p := range rs.paths {
+					missing(p)
+				}
+			} else {
+				for p := range w.known {
+					missing(p)
 				}
 			}
 		}
@@ -319,9 +334,14 @@ func (w *Watcher) Poll(ctx context.Context) ([]identity.LibraryID, error) {
 	for _, lid := range triggered {
 		if onReady != nil {
 			onReady(ctx, lid)
+			if ctx.Err() != nil {
+				w.mu.Lock()
+				w.interrupted[lid] = true
+				w.mu.Unlock()
+			}
 		}
 	}
-	return triggered, nil
+	return triggered
 }
 
 func (w *Watcher) pruneForgottenLocked(snapGen uint64) {

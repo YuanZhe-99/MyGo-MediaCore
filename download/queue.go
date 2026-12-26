@@ -101,13 +101,32 @@ type Host struct {
 	Staging   string
 	Libraries func(context.Context, string) ([]Library, error)
 	Peer      func(context.Context, string) (Remote, error)
-	Imported  func(ctx context.Context, library string, paths []string) error
+	// BeginTransfer optionally admits a download or delegation attempt. The queue
+	// invokes the returned completion function once, including after refusal.
+	BeginTransfer func(context.Context, string) (context.Context, context.CancelFunc, bool)
+	Imported      func(ctx context.Context, library string, paths []string) error
 	// Indexed records the stable file IDs associated with completed imports for local actions.
 	Indexed func(ctx context.Context, task, library string, paths []string) error
 	// ValidatePath applies the host's safefs conventions to final, relative paths.
 	ValidatePath func(rel string) error
 	// CopyVerified provides the host's exclusive, verified copy fallback for volumes without hard links.
 	CopyVerified func(ctx context.Context, src, dst string) error
+}
+
+// beginTransfer leaves queue inspection and local publication outside network activity.
+func (q *Queue) beginTransfer(ctx context.Context, reason string) (context.Context, context.CancelFunc, error) {
+	if ctx.Err() != nil || q.host.BeginTransfer == nil {
+		return ctx, func() {}, ctx.Err()
+	}
+	task, finish, ok := q.host.BeginTransfer(ctx, reason)
+	if err := task.Err(); err != nil || !ok {
+		finish()
+		if err == nil {
+			err = context.Canceled
+		}
+		return ctx, func() {}, err
+	}
+	return task, finish, nil
 }
 
 // Queue owns one device's durable task state. The caller owns the database.

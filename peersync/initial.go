@@ -162,6 +162,11 @@ func (e *Engine) PlanInitialSync(ctx context.Context, libraryID identity.Library
 		remoteLibraryID = perm.RemoteLibraryID
 	}
 
+	ctx, end, err := e.beginTransfer(ctx, "sync-plan")
+	if err != nil {
+		return InitialSyncPlan{}, err
+	}
+	defer end()
 	cli := e.clientFor(peerRec)
 	defer cli.CloseIdleConnections()
 
@@ -636,6 +641,11 @@ func (e *Engine) StartInitialSync(ctx context.Context, libraryID identity.Librar
 		return err
 	}
 	perm, _ := e.store.GetPeerLibraryPermission(ctx, peerID, libraryID)
+	ctx, end, err := e.beginTransfer(ctx, "initial-sync")
+	if err != nil {
+		return err
+	}
+	defer end()
 	cli := e.clientFor(peerRec)
 	defer cli.CloseIdleConnections()
 

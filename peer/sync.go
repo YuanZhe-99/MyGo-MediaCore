@@ -3,6 +3,8 @@ package peer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
@@ -81,6 +83,7 @@ type CatalogChangesResponse struct {
 // peers can detect permission changes, stale cursors, or snapshot drift before
 // or after incremental sync without transferring titles or paths.
 type CatalogManifestResponse struct {
+	MatchedEndpoint     storage.PeerEndpoint `json:"-"`
 	NodeID              identity.NodeID      `json:"nodeId"`
 	MyGoNodeID          string               `json:"mygoNodeId,omitempty"`
 	DisplayName         string               `json:"displayName,omitempty"`
@@ -149,6 +152,11 @@ func (s *Server) handleCatalogManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	eps := s.AdvertisedEndpoints()
+	primary := ""
+	if len(eps) > 0 {
+		primary = eps[0].Addr
+	}
 	_ = json.NewEncoder(w).Encode(CatalogManifestResponse{
 		NodeID:              s.id.NodeID,
 		MyGoNodeID:          s.MyGoNodeID(),
@@ -160,9 +168,19 @@ func (s *Server) handleCatalogManifest(w http.ResponseWriter, r *http.Request) {
 		HeadSeq:             headSeq,
 		SnapshotHash:        hash,
 		CanTranscode:        s.CanTranscode(),
-		ServerAddr:          s.AdvertisedAddr(),
-		AdvertisedEndpoints: s.AdvertisedEndpoints(),
+		ServerAddr:          primary,
+		AdvertisedEndpoints: eps,
 	})
+}
+
+// CatalogSnapshotHash hashes ordered entries using the catalog manifest wire
+// format. Each page must describe the same rows used to compute its digest.
+func CatalogSnapshotHash(entries []storage.CatalogEntry) string {
+	h := sha256.New()
+	for _, e := range entries {
+		fmt.Fprintf(h, "%s|%s|%s|%s|%d|%d\n", e.LibraryID, e.MediaID, e.Namespace, e.Code, e.Availability, e.MetadataRevision)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (s *Server) handleCatalogSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -190,19 +208,12 @@ func (s *Server) handleCatalogSnapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "snapshot failed", http.StatusInternalServerError)
 		return
 	}
-	hash, _, _, err := s.store.CatalogManifestHash(r.Context(), s.id.NodeID, allowedSlice)
-	if err != nil {
-		http.Error(w, "snapshot hash failed", http.StatusInternalServerError)
-		return
-	}
+	hash := CatalogSnapshotHash(all)
 	total := len(all)
-	end := offset + limit
 	if offset > total {
 		offset = total
 	}
-	if end > total {
-		end = total
-	}
+	end := offset + min(limit, total-offset)
 	page := make([]storage.CatalogEntry, end-offset)
 	copy(page, all[offset:end])
 	w.Header().Set("Content-Type", "application/json")
@@ -560,9 +571,9 @@ func FetchCatalogManifest(ctx context.Context, localID Identity, peerRec storage
 // localName via HeaderDisplayName so both peers exchange display name updates
 // during routine catalog sync without an extra round-trip.
 func FetchCatalogManifestWithName(ctx context.Context, localID Identity, localName string, peerRec storage.PairedPeer) (CatalogManifestResponse, error) {
-	cli := NewPinnedHTTPClient(localID, peerRec.CertSHA256, 10*time.Second)
+	cli := NewPeerHTTPClient(localID, peerRec, nil, 10*time.Second)
 	defer cli.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+peerRec.Address+"/peer/v1/catalog/manifest", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+peerAddress(peerRec)+"/peer/v1/catalog/manifest", nil)
 	if err != nil {
 		return CatalogManifestResponse{}, err
 	}
@@ -574,7 +585,7 @@ func FetchCatalogManifestWithName(ctx context.Context, localID Identity, localNa
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
-		return CatalogManifestResponse{}, fmt.Errorf("%w: catalog manifest denied (403)", ErrPeerRevoked)
+		return CatalogManifestResponse{}, forbiddenResponse(resp)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return CatalogManifestResponse{}, fmt.Errorf("peer: catalog manifest HTTP %d", resp.StatusCode)
@@ -583,6 +594,7 @@ func FetchCatalogManifestWithName(ctx context.Context, localID Identity, localNa
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
 		return CatalogManifestResponse{}, err
 	}
+	out.MatchedEndpoint = PeerResponseEndpoint(resp)
 	out.MyGoNodeID = identity.NormalizeMyGoNodeID(out.MyGoNodeID)
 	if out.MyGoNodeID == "" {
 		out.MyGoNodeID = DecodeMyGoNodeIDHeader(resp.Header.Get(HeaderMyGoNodeID()))
@@ -604,9 +616,9 @@ func FetchCatalogSnapshot(ctx context.Context, localID Identity, peerRec storage
 	if limit <= 0 {
 		limit = 1000
 	}
-	cli := NewPinnedHTTPClient(localID, peerRec.CertSHA256, 20*time.Second)
+	cli := NewPeerHTTPClient(localID, peerRec, nil, 20*time.Second)
 	defer cli.CloseIdleConnections()
-	u := fmt.Sprintf("https://%s/peer/v1/catalog/snapshot?offset=%d&limit=%d", peerRec.Address, offset, limit)
+	u := fmt.Sprintf("https://%s/peer/v1/catalog/snapshot?offset=%d&limit=%d", peerAddress(peerRec), offset, limit)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return CatalogSnapshotResponse{}, err
@@ -617,7 +629,7 @@ func FetchCatalogSnapshot(ctx context.Context, localID Identity, peerRec storage
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
-		return CatalogSnapshotResponse{}, fmt.Errorf("%w: catalog snapshot denied (403)", ErrPeerRevoked)
+		return CatalogSnapshotResponse{}, forbiddenResponse(resp)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return CatalogSnapshotResponse{}, fmt.Errorf("peer: catalog snapshot HTTP %d", resp.StatusCode)
@@ -635,9 +647,9 @@ func FetchCatalogChanges(ctx context.Context, localID Identity, peerRec storage.
 	if limit <= 0 {
 		limit = 500
 	}
-	cli := NewPinnedHTTPClient(localID, peerRec.CertSHA256, 10*time.Second)
+	cli := NewPeerHTTPClient(localID, peerRec, nil, 10*time.Second)
 	defer cli.CloseIdleConnections()
-	u := fmt.Sprintf("https://%s/peer/v1/catalog/changes?afterSeq=%d&limit=%d", peerRec.Address, afterSeq, limit)
+	u := fmt.Sprintf("https://%s/peer/v1/catalog/changes?afterSeq=%d&limit=%d", peerAddress(peerRec), afterSeq, limit)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return CatalogChangesResponse{}, err
@@ -648,7 +660,7 @@ func FetchCatalogChanges(ctx context.Context, localID Identity, peerRec storage.
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
-		return CatalogChangesResponse{}, fmt.Errorf("%w: catalog access denied (403)", ErrPeerRevoked)
+		return CatalogChangesResponse{}, forbiddenResponse(resp)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return CatalogChangesResponse{}, fmt.Errorf("peer: catalog changes HTTP %d", resp.StatusCode)
@@ -666,10 +678,10 @@ func FetchMetadataSummaries(ctx context.Context, localID Identity, peerRec stora
 	if len(mediaIDs) == 0 {
 		return nil, nil
 	}
-	cli := NewPinnedHTTPClient(localID, peerRec.CertSHA256, 6*time.Second)
+	cli := NewPeerHTTPClient(localID, peerRec, nil, 6*time.Second)
 	defer cli.CloseIdleConnections()
 	payload, _ := json.Marshal(map[string]any{"mediaIds": mediaIDs})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+peerRec.Address+"/peer/v1/metadata/summaries", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+peerAddress(peerRec)+"/peer/v1/metadata/summaries", bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -694,9 +706,9 @@ func FetchMetadataSummaries(ctx context.Context, localID Identity, peerRec stora
 // FetchRemoteWorkDetail fetches full metadata and FileID specs (zero remote
 // disk paths) for mediaID from peerRec.
 func FetchRemoteWorkDetail(ctx context.Context, localID Identity, peerRec storage.PairedPeer, mediaID identity.MediaID) (RemoteWorkDetail, error) {
-	cli := NewPinnedHTTPClient(localID, peerRec.CertSHA256, 8*time.Second)
+	cli := NewPeerHTTPClient(localID, peerRec, nil, 8*time.Second)
 	defer cli.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+peerRec.Address+"/peer/v1/works/"+string(mediaID), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+peerAddress(peerRec)+"/peer/v1/works/"+string(mediaID), nil)
 	if err != nil {
 		return RemoteWorkDetail{}, err
 	}
@@ -723,9 +735,9 @@ func SearchRemotePeer(ctx context.Context, localID Identity, peerRec storage.Pai
 	if limit <= 0 {
 		limit = 24
 	}
-	cli := NewPinnedHTTPClient(localID, peerRec.CertSHA256, 3*time.Second)
+	cli := NewPeerHTTPClient(localID, peerRec, nil, 3*time.Second)
 	defer cli.CloseIdleConnections()
-	u := fmt.Sprintf("https://%s/peer/v1/search?q=%s&page=%d&limit=%d", peerRec.Address, url.QueryEscape(query), page, limit)
+	u := fmt.Sprintf("https://%s/peer/v1/search?q=%s&page=%d&limit=%d", peerAddress(peerRec), url.QueryEscape(query), page, limit)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return RemoteSearchResponse{}, err
@@ -804,53 +816,57 @@ func (c *cancelReadCloser) Close() error {
 // Notes: Automatically fails over across all known peer addresses on transport
 // errors and promotes the working endpoint.
 type SyncClient struct {
-	mu           sync.Mutex
-	baseURLs     []string
-	onAddrWorked func(addr string)
-	httpClient   *http.Client
-	rpcTimeout   time.Duration
-	chunkTimeout time.Duration
+	mu               sync.Mutex
+	baseURL          string
+	lastEndpoint     storage.PeerEndpoint
+	onEndpointWorked func(storage.PeerEndpoint)
+	onAddrWorked     func(addr string)
+	httpClient       *http.Client
+	rpcTimeout       time.Duration
+	chunkTimeout     time.Duration
 }
 
 // NewSyncClient creates a pinned mTLS 1.3 SyncClient targeting peerRec's
 // effective addresses in preference order.
-// Notes: Uses NewPinnedStreamingHTTPClient so Client.Timeout is 0 and long
-// chunked transfers are never aborted by NewPinnedHTTPClient's 10s default.
+// Notes: Long chunked transfers use per-chunk deadlines.
 func NewSyncClient(localID Identity, peerRec storage.PairedPeer) *SyncClient {
-	cli := NewPinnedStreamingHTTPClient(localID, peerRec.CertSHA256, DefaultSyncResponseHeaderTimeout)
-	addrs := peerRec.EffectiveAddresses()
-	urls := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		if a = strings.TrimSpace(a); a != "" {
-			urls = append(urls, "https://"+a)
-		}
+	return NewSyncClientWithManager(localID, peerRec, nil)
+}
+
+// NewSyncClientWithManager confines RPCs and file transfers to the originating manager.
+func NewSyncClientWithManager(localID Identity, peerRec storage.PairedPeer, m *NetworkManager) *SyncClient {
+	cli := NewPeerStreamingHTTPClient(localID, peerRec, m, DefaultSyncResponseHeaderTimeout)
+	paths := PeerCandidates(peerRec)
+	base := ""
+	var first storage.PeerEndpoint
+	if len(paths) > 0 {
+		first = paths[0]
+		base = "https://" + first.Addr
 	}
-	return &SyncClient{
-		baseURLs:     urls,
-		httpClient:   cli,
-		rpcTimeout:   DefaultSyncRPCTimeout,
-		chunkTimeout: DefaultSyncChunkTimeout,
+	c := NewSyncClientWithHTTP(base, cli)
+	c.lastEndpoint = first
+	// The first ranked candidate can differ from the last persisted winner.
+	// Report success even when that first candidate needed no transport retry.
+	if peerRec.Address != "" && !strings.EqualFold(peerRec.Address, first.Addr) {
+		c.lastEndpoint = storage.PeerEndpoint{Addr: peerRec.Address}
 	}
+	return c
 }
 
 // NewSyncClientWithHTTP creates a SyncClient backed by a caller-supplied base
 // URL (e.g. from httptest.NewTLSServer) and HTTP client.
 func NewSyncClientWithHTTP(baseURL string, cli *http.Client) *SyncClient {
 	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	var urls []string
-	if u != "" {
-		urls = []string{u}
-	}
 	return &SyncClient{
-		baseURLs:     urls,
+		baseURL:      u,
 		httpClient:   cli,
 		rpcTimeout:   DefaultSyncRPCTimeout,
 		chunkTimeout: DefaultSyncChunkTimeout,
 	}
 }
 
-// SetOnAddressWorked registers an optional callback invoked when a fallback
-// address succeeds so callers can promote it in storage.
+// SetOnAddressWorked registers an optional callback for unscoped fallback addresses.
+// Use SetOnEndpointWorked to retain network identity on scoped paths.
 func (c *SyncClient) SetOnAddressWorked(fn func(addr string)) {
 	if c == nil {
 		return
@@ -860,32 +876,35 @@ func (c *SyncClient) SetOnAddressWorked(fn func(addr string)) {
 	c.mu.Unlock()
 }
 
-func (c *SyncClient) candidateBaseURLs() []string {
+// SetOnEndpointWorked registers a callback for authenticated path changes, including network-only changes.
+func (c *SyncClient) SetOnEndpointWorked(fn func(storage.PeerEndpoint)) {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]string(nil), c.baseURLs...)
+	c.onEndpointWorked = fn
+	c.mu.Unlock()
 }
 
-func (c *SyncClient) promoteBaseURL(worked string) {
+// observeResponse reports authenticated fallback paths outside the client lock.
+func (c *SyncClient) observeResponse(resp *http.Response) {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	ep := PeerResponseEndpoint(resp)
 	c.mu.Lock()
-	if len(c.baseURLs) == 0 || c.baseURLs[0] == worked {
+	if c.lastEndpoint.Addr == "" || ep.Addr == "" || (c.lastEndpoint.Addr == ep.Addr && c.lastEndpoint.NetworkID == ep.NetworkID) {
 		c.mu.Unlock()
 		return
 	}
-	for i, u := range c.baseURLs {
-		if u == worked {
-			copy(c.baseURLs[1:i+1], c.baseURLs[0:i])
-			c.baseURLs[0] = worked
-			break
-		}
-	}
+	c.lastEndpoint = ep
 	cb := c.onAddrWorked
+	onEndpoint := c.onEndpointWorked
 	c.mu.Unlock()
-	if cb != nil {
-		addr := strings.TrimPrefix(strings.TrimPrefix(worked, "https://"), "http://")
-		if addr != "" {
-			cb(addr)
-		}
+	if onEndpoint != nil {
+		onEndpoint(ep)
+	} else if cb != nil && ep.NetworkID == "" {
+		cb(ep.Addr)
 	}
 }
 
@@ -914,8 +933,7 @@ func withMinTimeout(ctx context.Context, d time.Duration) (context.Context, cont
 // fallback addresses on transport errors) and decodes the 2xx JSON response
 // into out (when out != nil).
 func (c *SyncClient) DoJSON(ctx context.Context, method, path string, in, out any, maxRespBytes int64) error {
-	bases := c.candidateBaseURLs()
-	if len(bases) == 0 {
+	if c.baseURL == "" {
 		return fmt.Errorf("peer: empty address")
 	}
 	var payload []byte
@@ -926,51 +944,36 @@ func (c *SyncClient) DoJSON(ctx context.Context, method, path string, in, out an
 			return err
 		}
 	}
-	var lastErr error
-	for _, base := range bases {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		rctx, cancel := withMinTimeout(ctx, c.rpcTimeout)
-		var bodyReader io.Reader
-		if payload != nil {
-			bodyReader = bytes.NewReader(payload)
-		}
-		req, err := http.NewRequestWithContext(rctx, method, base+path, bodyReader)
-		if err != nil {
-			cancel()
-			return err
-		}
-		if payload != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		c.promoteBaseURL(base)
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			cancel()
-			return &HTTPError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: b}
-		}
-		if out == nil {
-			_ = resp.Body.Close()
-			cancel()
-			return nil
-		}
-		if maxRespBytes <= 0 {
-			maxRespBytes = 16 << 20
-		}
-		decErr := json.NewDecoder(io.LimitReader(resp.Body, maxRespBytes)).Decode(out)
-		_ = resp.Body.Close()
-		cancel()
-		return decErr
+	rctx, cancel := withMinTimeout(ctx, c.rpcTimeout)
+	defer cancel()
+	var bodyReader io.Reader
+	if payload != nil {
+		bodyReader = bytes.NewReader(payload)
 	}
-	return lastErr
+	req, err := http.NewRequestWithContext(rctx, method, c.baseURL+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	c.observeResponse(resp)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return &HTTPError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: b}
+	}
+	if out == nil {
+		return nil
+	}
+	if maxRespBytes <= 0 {
+		maxRespBytes = 16 << 20
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, maxRespBytes)).Decode(out)
 }
 
 // GetSyncLibraries calls GET /peer/v1/sync/libraries.
@@ -1077,55 +1080,46 @@ func (c *SyncClient) DownloadSyncFileRange(ctx context.Context, fileID identity.
 // Inputs: fileID, inclusive byte bounds [start, end], and optional batch hint.
 // Returns: SyncChunkResponse whose Body must be closed by the caller.
 func (c *SyncClient) DownloadSyncFileRangeWithHint(ctx context.Context, fileID identity.FileID, start, end int64, hint SyncProgressHint) (SyncChunkResponse, error) {
-	bases := c.candidateBaseURLs()
-	if len(bases) == 0 {
+	if c.baseURL == "" {
 		return SyncChunkResponse{}, fmt.Errorf("peer: empty address")
 	}
 	path := "/peer/v1/sync/files/" + string(fileID) + "/download"
-	var lastErr error
-	for _, base := range bases {
-		if ctx.Err() != nil {
-			return SyncChunkResponse{}, ctx.Err()
-		}
-		cctx, cancel := withMinTimeout(ctx, c.chunkTimeout)
-		req, err := http.NewRequestWithContext(cctx, http.MethodGet, base+path, nil)
-		if err != nil {
-			cancel()
-			return SyncChunkResponse{}, err
-		}
-		if start >= 0 && end >= start {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-		}
-		if hint.TotalFiles > 0 || hint.TotalBytes > 0 {
-			cf := max(0, hint.CompletedFiles)
-			tf := max(cf, hint.TotalFiles)
-			cb := max(int64(0), hint.CompletedBytes)
-			tb := max(cb, hint.TotalBytes)
-			req.Header.Set(domain.Header("Sync-Progress"), fmt.Sprintf("%d/%d,%d/%d", cf, tf, cb, tb))
-		}
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		c.promoteBaseURL(base)
-		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			cancel()
-			return SyncChunkResponse{}, &HTTPError{Method: http.MethodGet, Path: path, StatusCode: resp.StatusCode, Body: b}
-		}
-		totalSize, _ := strconv.ParseInt(strings.TrimSpace(resp.Header.Get(domain.Header("Size"))), 10, 64)
-		return SyncChunkResponse{
-			StatusCode: resp.StatusCode,
-			Body:       &cancelReadCloser{ReadCloser: resp.Body, cancel: cancel},
-			SHA256:     strings.TrimSpace(resp.Header.Get(domain.Header("SHA256"))),
-			TotalSize:  totalSize,
-			SyncFileID: strings.TrimSpace(resp.Header.Get(domain.Header("Sync-File-ID"))),
-		}, nil
+	cctx, cancel := withMinTimeout(ctx, c.chunkTimeout)
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		cancel()
+		return SyncChunkResponse{}, err
 	}
-	return SyncChunkResponse{}, lastErr
+	if start >= 0 && end >= start {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	}
+	if hint.TotalFiles > 0 || hint.TotalBytes > 0 {
+		cf := max(0, hint.CompletedFiles)
+		tf := max(cf, hint.TotalFiles)
+		cb := max(int64(0), hint.CompletedBytes)
+		tb := max(cb, hint.TotalBytes)
+		req.Header.Set(domain.Header("Sync-Progress"), fmt.Sprintf("%d/%d,%d/%d", cf, tf, cb, tb))
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		cancel()
+		return SyncChunkResponse{}, err
+	}
+	c.observeResponse(resp)
+	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		cancel()
+		return SyncChunkResponse{}, &HTTPError{Method: http.MethodGet, Path: path, StatusCode: resp.StatusCode, Body: b}
+	}
+	totalSize, _ := strconv.ParseInt(strings.TrimSpace(resp.Header.Get(domain.Header("Size"))), 10, 64)
+	return SyncChunkResponse{
+		StatusCode: resp.StatusCode,
+		Body:       &cancelReadCloser{ReadCloser: resp.Body, cancel: cancel},
+		SHA256:     strings.TrimSpace(resp.Header.Get(domain.Header("SHA256"))),
+		TotalSize:  totalSize,
+		SyncFileID: strings.TrimSpace(resp.Header.Get(domain.Header("Sync-File-ID"))),
+	}, nil
 }
 
 // DownloadSyncSidecar fetches GET /peer/v1/sync/libraries/{libraryID}/sidecars/{sidecarHash}.
@@ -1141,47 +1135,34 @@ func (c *SyncClient) DownloadSyncAsset(ctx context.Context, assetName string, li
 }
 
 func (c *SyncClient) downloadBytes(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
-	bases := c.candidateBaseURLs()
-	if len(bases) == 0 {
+	if c.baseURL == "" {
 		return nil, fmt.Errorf("peer: empty address")
 	}
 	if maxBytes <= 0 {
 		maxBytes = 32 << 20
 	}
-	var lastErr error
-	for _, base := range bases {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		rctx, cancel := withMinTimeout(ctx, c.chunkTimeout)
-		req, err := http.NewRequestWithContext(rctx, http.MethodGet, base+path, nil)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			cancel()
-			lastErr = err
-			continue
-		}
-		c.promoteBaseURL(base)
-		if resp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			cancel()
-			return nil, &HTTPError{Method: http.MethodGet, Path: path, StatusCode: resp.StatusCode, Body: b}
-		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		_ = resp.Body.Close()
-		cancel()
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > maxBytes {
-			return nil, fmt.Errorf("peer: %s response exceeds %d byte limit", path, maxBytes)
-		}
-		return data, nil
+	rctx, cancel := withMinTimeout(ctx, c.chunkTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
 	}
-	return nil, lastErr
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	c.observeResponse(resp)
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, &HTTPError{Method: http.MethodGet, Path: path, StatusCode: resp.StatusCode, Body: b}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("peer: %s response exceeds %d byte limit", path, maxBytes)
+	}
+	return data, nil
 }

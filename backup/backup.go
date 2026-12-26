@@ -903,114 +903,13 @@ func (r *receiver) handleUserdataPush(w http.ResponseWriter, req *http.Request) 
 	_ = json.NewEncoder(w).Encode(map[string]any{"applied": applied, "rejected": rejected})
 }
 
-func userdataPeerAddresses(p storage.PairedPeer) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(raw string) {
-		a := strings.TrimSpace(raw)
-		if a == "" || storage.IsInvalidProxyOrReservedAddress(a) {
-			return
-		}
-		key := strings.ToLower(a)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		out = append(out, a)
+// backupClient shares the paired transport across one operation. Only the transport may switch paths.
+func backupClient(local peer.Identity, remote storage.PairedPeer, timeout time.Duration) (*http.Client, string, error) {
+	paths := peer.PeerCandidates(remote)
+	if len(paths) == 0 || remote.CertSHA256 == "" {
+		return nil, "", errors.New("backup: missing paired endpoint")
 	}
-	if p.Online {
-		add(p.Address)
-	}
-	for _, a := range p.RankedEffectiveAddresses() {
-		add(a)
-	}
-	add(p.Address)
-	return out
-}
-
-func doUserdataRequestWithFailover(
-	ctx context.Context,
-	cli *http.Client,
-	store *storage.Store,
-	peerRec storage.PairedPeer,
-	addrs []string,
-	activeAddr *string,
-	buildReq func(context.Context, string) (*http.Request, error),
-) (*http.Response, error) {
-	ordered := make([]string, 0, len(addrs)+1)
-	if cur := strings.TrimSpace(*activeAddr); cur != "" {
-		ordered = append(ordered, cur)
-	}
-	for _, a := range addrs {
-		if !strings.EqualFold(a, *activeAddr) {
-			ordered = append(ordered, a)
-		}
-	}
-	if len(ordered) == 0 {
-		return nil, errors.New("backup: peer has no reachable address")
-	}
-	var lastErr error
-	for i, addr := range ordered {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		tryCtx := ctx
-		var cancel context.CancelFunc
-		if len(ordered) > 1 && i < len(ordered)-1 {
-			tryCtx, cancel = context.WithTimeout(ctx, 4*time.Second)
-		}
-		req, err := buildReq(tryCtx, addr)
-		if err != nil {
-			if cancel != nil {
-				cancel()
-			}
-			return nil, err
-		}
-		resp, err := cli.Do(req)
-		if err == nil && resp != nil {
-			if resp.StatusCode >= 500 && len(ordered) > 1 && i < len(ordered)-1 {
-				resp.Body.Close()
-				if cancel != nil {
-					cancel()
-				}
-				lastErr = fmt.Errorf("backup: userdata peer HTTP %d", resp.StatusCode)
-				continue
-			}
-			if *activeAddr != addr {
-				*activeAddr = addr
-				if addr != peerRec.Address && store != nil && peerRec.NodeID != "" {
-					_ = store.TouchPeerSeen(ctx, peerRec.NodeID, addr)
-				}
-			}
-			if cancel != nil {
-				// Read body before cancelling tryCtx; wrap Body.Close so cancel runs on close.
-				origBody := resp.Body
-				resp.Body = readCloserWithCancel{ReadCloser: origBody, cancel: cancel}
-			}
-			return resp, nil
-		}
-		if cancel != nil {
-			cancel()
-		}
-		lastErr = err
-	}
-	if lastErr == nil {
-		lastErr = errors.New("backup: peer unreachable")
-	}
-	return nil, lastErr
-}
-
-type readCloserWithCancel struct {
-	io.ReadCloser
-	cancel context.CancelFunc
-}
-
-func (rc readCloserWithCancel) Close() error {
-	err := rc.ReadCloser.Close()
-	if rc.cancel != nil {
-		rc.cancel()
-	}
-	return err
+	return peer.NewPeerHTTPClient(local, remote, nil, timeout), paths[0].Addr, nil
 }
 
 // PushUserdataToPeer pushes all pending authorized local userdata_oplog
@@ -1020,7 +919,7 @@ func (rc readCloserWithCancel) Close() error {
 // scope/permission changes trigger an automatic idempotent backfill pass so
 // previously filtered operations are never permanently missed.
 func PushUserdataToPeer(ctx context.Context, store *storage.Store, localID peer.Identity, remote storage.PairedPeer) (int, error) {
-	if _, err := store.GetPairedPeer(ctx, remote.NodeID); err != nil {
+	if current, err := store.GetPairedPeer(ctx, remote.NodeID); err != nil || !strings.EqualFold(current.CertSHA256, remote.CertSHA256) {
 		return 0, ErrUserdataForbidden
 	}
 	allowedLibs, err := store.AllowedBrowseLibraryIDs(ctx, remote.NodeID)
@@ -1037,12 +936,10 @@ func PushUserdataToPeer(ctx context.Context, store *storage.Store, localID peer.
 		cursor = 0
 	}
 
-	addrs := userdataPeerAddresses(remote)
-	if len(addrs) == 0 {
-		return 0, errors.New("backup: peer has no address")
+	cli, addr, err := backupClient(localID, remote, 15*time.Second)
+	if err != nil {
+		return 0, err
 	}
-	activeAddr := addrs[0]
-	cli := peer.NewPinnedHTTPClient(localID, remote.CertSHA256, 15*time.Second)
 	defer cli.CloseIdleConnections()
 	totalApplied := 0
 	var pending []storage.UserdataOp
@@ -1052,14 +949,12 @@ func PushUserdataToPeer(ctx context.Context, store *storage.Store, localID peer.
 			if err != nil {
 				return err
 			}
-			resp, err := doUserdataRequestWithFailover(ctx, cli, store, remote, addrs, &activeAddr, func(rctx context.Context, addr string) (*http.Request, error) {
-				req, reqErr := http.NewRequestWithContext(rctx, http.MethodPost, "https://"+addr+"/peer/v1/userdata/push", bytes.NewReader(raw))
-				if reqErr != nil {
-					return nil, reqErr
-				}
-				req.Header.Set("Content-Type", "application/json")
-				return req, nil
-			})
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/userdata/push", bytes.NewReader(raw))
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := cli.Do(req)
 			if err != nil {
 				return err
 			}
@@ -1072,11 +967,17 @@ func PushUserdataToPeer(ctx context.Context, store *storage.Store, localID peer.
 				return fmt.Errorf("backup: userdata push status %d", resp.StatusCode)
 			}
 			var out struct {
-				Applied int `json:"applied"`
+				Applied *int `json:"applied"`
 			}
-			_ = json.NewDecoder(resp.Body).Decode(&out)
+			ack, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
 			resp.Body.Close()
-			totalApplied += out.Applied
+			if err != nil {
+				return err
+			}
+			if len(ack) > 64<<10 || json.Unmarshal(ack, &out) != nil || out.Applied == nil || *out.Applied < 0 || *out.Applied > len(pending) {
+				return errors.New("backup: invalid userdata acknowledgement")
+			}
+			totalApplied += *out.Applied
 			pending = pending[:0]
 		}
 		if final {
@@ -1149,7 +1050,11 @@ func RunRule(ctx context.Context, store *storage.Store, localID peer.Identity, r
 		return 0, errors.New("backup: source library not found")
 	}
 
-	cli := peer.NewPinnedHTTPClient(localID, targetPeer.CertSHA256, 60*time.Second)
+	cli, addr, err := backupClient(localID, targetPeer, 60*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer cli.CloseIdleConnections()
 
 	switch rule.Mode {
 	case storage.BackupIndexOnly:
@@ -1161,7 +1066,7 @@ func RunRule(ctx context.Context, store *storage.Store, localID peer.Identity, r
 			"targetLibraryId": rule.TargetLibraryID,
 			"entries":         entries,
 		})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+targetPeer.Address+"/peer/v1/backup/index", bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/backup/index", bytes.NewReader(payload))
 		if err != nil {
 			return 0, err
 		}
@@ -1187,7 +1092,7 @@ func RunRule(ctx context.Context, store *storage.Store, localID peer.Identity, r
 		}
 		defer cleanup()
 		tid := deterministicTransferID(string(rule.LibraryID), bundleHash)
-		if err := uploadStagedFile(ctx, cli, targetPeer.Address, rule.TargetLibraryID, tid, bundlePath, bundleSize, rule.RateLimitBps); err != nil {
+		if err := uploadStagedFile(ctx, cli, addr, rule.TargetLibraryID, tid, bundlePath, bundleSize, rule.RateLimitBps); err != nil {
 			return 0, err
 		}
 		payload, _ := json.Marshal(map[string]any{
@@ -1196,7 +1101,7 @@ func RunRule(ctx context.Context, store *storage.Store, localID peer.Identity, r
 			"expectedSize":    bundleSize,
 			"expectedHash":    bundleHash,
 		})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+targetPeer.Address+"/peer/v1/backup/metadata/"+tid, bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/backup/metadata/"+tid, bytes.NewReader(payload))
 		if err != nil {
 			return 0, err
 		}
@@ -1287,7 +1192,7 @@ func RunRule(ctx context.Context, store *storage.Store, localID peer.Identity, r
 
 			wk, _ := store.GetWork(ctx, mf.MediaID)
 			transferID := deterministicTransferID(string(mf.FileID), hash)
-			remoteFileID, targetLibID, err := uploadAndCommit(ctx, cli, targetPeer.Address, rule.TargetLibraryID, transferID, absPath, rule.RateLimitBps, commitRequest{
+			remoteFileID, targetLibID, err := uploadAndCommit(ctx, cli, addr, rule.TargetLibraryID, transferID, absPath, rule.RateLimitBps, commitRequest{
 				TargetLibraryID: rule.TargetLibraryID,
 				MediaID:         mf.MediaID,
 				EditionID:       mf.EditionID,
@@ -1501,7 +1406,10 @@ func uploadStagedFile(ctx context.Context, cli *http.Client, addr string, target
 		q = "?targetLibraryId=" + string(targetLibID)
 	}
 	// 1. HEAD to check existing resumable offset.
-	hReq, _ := http.NewRequestWithContext(ctx, http.MethodHead, base+"/peer/v1/backup/upload/"+transferID+q, nil)
+	hReq, err := http.NewRequestWithContext(ctx, http.MethodHead, base+"/peer/v1/backup/upload/"+transferID+q, nil)
+	if err != nil {
+		return err
+	}
 	hResp, err := cli.Do(hReq)
 	if err != nil {
 		return err
@@ -1513,7 +1421,11 @@ func uploadStagedFile(ctx context.Context, cli *http.Client, addr string, target
 	if hResp.StatusCode != http.StatusOK {
 		return fmt.Errorf("backup: upload HEAD HTTP %d", hResp.StatusCode)
 	}
-	offset, _ := strconv.ParseInt(hResp.Header.Get(domain.Header("Offset")), 10, 64)
+	rawOffset := hResp.Header.Get(domain.Header("Offset"))
+	offset, parseErr := strconv.ParseInt(rawOffset, 10, 64)
+	if expectedSize < 0 || offset < 0 || (rawOffset != "" && parseErr != nil) {
+		return errors.New("backup: invalid staged offset")
+	}
 	if offset > expectedSize {
 		offset = 0
 	}
@@ -1524,20 +1436,24 @@ func uploadStagedFile(ctx context.Context, cli *http.Client, addr string, target
 		if err != nil {
 			return err
 		}
-		if offset > 0 {
-			if _, err := f.Seek(offset, io.SeekStart); err != nil {
-				_ = f.Close()
-				return err
+		defer f.Close()
+		// Keep the same open file and resume offset if TLS fails before HTTP submission.
+		body := func() (io.ReadCloser, error) {
+			var r io.Reader = io.NewSectionReader(f, offset, expectedSize-offset)
+			if rateLimitBps > 0 {
+				r = &rateLimitedReader{ctx: ctx, r: r, bps: rateLimitBps}
 			}
+			return io.NopCloser(r), nil
 		}
-		var body io.Reader = f
-		if rateLimitBps > 0 {
-			body = &rateLimitedReader{ctx: ctx, r: f, bps: rateLimitBps}
+		initial, _ := body()
+		pReq, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/peer/v1/backup/upload/"+transferID+q, initial)
+		if err != nil {
+			return err
 		}
-		pReq, _ := http.NewRequestWithContext(ctx, http.MethodPut, base+"/peer/v1/backup/upload/"+transferID+q, body)
+		pReq.GetBody = body
+		pReq.ContentLength = expectedSize - offset
 		pReq.Header.Set(domain.Header("Offset"), strconv.FormatInt(offset, 10))
 		pResp, err := cli.Do(pReq)
-		_ = f.Close()
 		if err != nil {
 			return err
 		}
@@ -1557,7 +1473,10 @@ func uploadAndCommit(ctx context.Context, cli *http.Client, addr string, targetL
 		return "", "", err
 	}
 	payload, _ := json.Marshal(commit)
-	cReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/backup/commit/"+transferID, bytes.NewReader(payload))
+	cReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/backup/commit/"+transferID, bytes.NewReader(payload))
+	if err != nil {
+		return "", "", err
+	}
 	cReq.Header.Set("Content-Type", "application/json")
 	cResp, err := cli.Do(cReq)
 	if err != nil {
@@ -1969,11 +1888,12 @@ func RestoreBackupCopy(ctx context.Context, store *storage.Store, localID peer.I
 	if err != nil {
 		return err
 	}
-	if p.Address == "" {
-		return errors.New("backup: target peer has no address")
+	cli, addr, err := backupClient(localID, p, 5*time.Minute)
+	if err != nil {
+		return err
 	}
-	cli := peer.NewPinnedHTTPClient(localID, p.CertSHA256, 5*time.Minute)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+p.Address+"/peer/v1/backup/download/"+string(c.RemoteFileID), nil)
+	defer cli.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/peer/v1/backup/download/"+string(c.RemoteFileID), nil)
 	if err != nil {
 		return err
 	}
@@ -2048,13 +1968,22 @@ func RunRestoreDrill(ctx context.Context, store *storage.Store, localID peer.Ide
 		}
 		checked++
 		p, err := store.GetPairedPeer(ctx, c.TargetNodeID)
-		if err != nil || !p.Online || p.Address == "" {
+		if err != nil || !p.Online {
 			unreachable++
 			continue
 		}
-		cli := peer.NewPinnedHTTPClient(localID, p.CertSHA256, 8*time.Second)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+p.Address+"/peer/v1/backup/verify/"+string(c.RemoteFileID), nil)
+		cli, addr, err := backupClient(localID, p, 8*time.Second)
+		if err != nil {
+			unreachable++
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/peer/v1/backup/verify/"+string(c.RemoteFileID), nil)
+		if err != nil {
+			unreachable++
+			continue
+		}
 		resp, err := cli.Do(req)
+		cli.CloseIdleConnections()
 		if err != nil {
 			unreachable++
 			continue
@@ -2108,7 +2037,7 @@ func RunRestoreDrill(ctx context.Context, store *storage.Store, localID peer.Ide
 // to trigger idempotent backfill replay, and advances the peer cursor cleanly
 // across filtered-out pages.
 func SyncUserdataFromPeer(ctx context.Context, store *storage.Store, localID peer.Identity, peerRec storage.PairedPeer) (int, error) {
-	if _, err := store.GetPairedPeer(ctx, peerRec.NodeID); err != nil {
+	if current, err := store.GetPairedPeer(ctx, peerRec.NodeID); err != nil || !strings.EqualFold(current.CertSHA256, peerRec.CertSHA256) {
 		return 0, ErrUserdataForbidden
 	}
 	allowedLibs, err := store.AllowedBrowseLibraryIDs(ctx, peerRec.NodeID)
@@ -2126,21 +2055,21 @@ func SyncUserdataFromPeer(ctx context.Context, store *storage.Store, localID pee
 		afterSeq = 0
 	}
 
-	addrs := userdataPeerAddresses(peerRec)
-	if len(addrs) == 0 {
-		return 0, errors.New("backup: peer has no address")
+	cli, addr, err := backupClient(localID, peerRec, 15*time.Second)
+	if err != nil {
+		return 0, err
 	}
-	activeAddr := addrs[0]
-	cli := peer.NewPinnedHTTPClient(localID, peerRec.CertSHA256, 15*time.Second)
 	defer cli.CloseIdleConnections()
 	totalApplied := 0
 	restarted := false
 	var lastRemotePermVer int64 = sentPermVer
 	for {
-		resp, err := doUserdataRequestWithFailover(ctx, cli, store, peerRec, addrs, &activeAddr, func(rctx context.Context, addr string) (*http.Request, error) {
-			u := fmt.Sprintf("https://%s/peer/v1/userdata/ops?afterSeq=%d&limit=500&permVersion=%d", addr, afterSeq, sentPermVer)
-			return http.NewRequestWithContext(rctx, http.MethodGet, u, nil)
-		})
+		u := fmt.Sprintf("https://%s/peer/v1/userdata/ops?afterSeq=%d&limit=500&permVersion=%d", addr, afterSeq, sentPermVer)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return totalApplied, err
+		}
+		resp, err := cli.Do(req)
 		if err != nil {
 			return totalApplied, err
 		}

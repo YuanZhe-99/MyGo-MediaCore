@@ -217,17 +217,16 @@ func TestNetworkManagerAndroidFFILifecycleMultiProfileRetainArbitratorAndSOCKS5H
 		return string(b)
 	}
 	wantMeshHost := peerdisc.FormatMeshHostname("media-peer", "e4a91c087b3d2f10", 54321)
-	mockLib.collectJSON["mygo-et-prof-a"] = makeInfoJSON(1, 1, wantMeshHost, "studio-pc")
-	mockLib.collectJSON["mygo-et-prof-b"] = makeInfoJSON(2, 2, wantMeshHost, "nas-box")
 
 	pubA := netkey.EasyTierKey("home-net", "sec-a").PublicID()
 	pubB := netkey.EasyTierKey("work-net", "sec-b").PublicID()
 
 	hubID, _ := nodeid.Parse("e4a91c087b3d2f10")
 	handler := newMockBridgeHandler(bridge.Status{
-		Protocol:  bridge.Protocol,
-		NodeID:    hubID,
-		Dataplane: bridge.DataplaneAndroidUserspace,
+		Protocol:     bridge.Protocol,
+		NodeID:       hubID,
+		Dataplane:    bridge.DataplaneAndroidVPN,
+		CallerRouted: true,
 		Networks: []bridge.NetworkStatus{{
 			ID:          "hub-home",
 			Kind:        "easytier",
@@ -273,6 +272,9 @@ func TestNetworkManagerAndroidFFILifecycleMultiProfileRetainArbitratorAndSOCKS5H
 		ffiLib:          mockLib,
 		ffiPollInterval: 25 * time.Millisecond,
 	})
+	nameA, nameB := nm.ffiInstanceName("prof-a"), nm.ffiInstanceName("prof-b")
+	mockLib.collectJSON[nameA] = makeInfoJSON(1, 1, wantMeshHost, "studio-pc")
+	mockLib.collectJSON[nameB] = makeInfoJSON(2, 2, wantMeshHost, "nas-box")
 	nm.SetProfiles([]config.EasyTierProfile{
 		{ID: "prof-a", Name: "home-net", HasSecret: false, PublicNetID: pubA, Enabled: true},
 		{ID: "prof-b", Name: "work-net", HasSecret: false, PublicNetID: pubB, Enabled: true},
@@ -301,7 +303,7 @@ func TestNetworkManagerAndroidFFILifecycleMultiProfileRetainArbitratorAndSOCKS5H
 			st.EasyTierProfiles[1].PeerCount == 1
 	})
 	mockLib.mu.Lock()
-	docA := mockLib.runningDocs["mygo-et-prof-a"]
+	docA := mockLib.runningDocs[nameA]
 	mockLib.mu.Unlock()
 	if !strings.Contains(docA, `hostname = "`+wantMeshHost+`"`) || !strings.Contains(docA, `tcp_whitelist = ["54321"]`) {
 		t.Fatalf("expected TOML to encode FormatMeshHostname %q & dynamic port 54321:\n%s", wantMeshHost, docA)
@@ -324,7 +326,7 @@ func TestNetworkManagerAndroidFFILifecycleMultiProfileRetainArbitratorAndSOCKS5H
 		t.Fatalf("expected studio-pc.et.net -> resolvedIP 10.144.1.20 via SOCKS5, got ok=%v match=%+v", ok, match)
 	}
 
-	// 4. EasyTier MyGo connects covering ONLY prof-a -> arbitrator delegates prof-a and calls Retain(["mygo-et-prof-b"])!
+	// Only the routed network can take over the first profile.
 	bridgeOnline.Lock()
 	online = true
 	bridgeOnline.Unlock()
@@ -336,8 +338,8 @@ func TestNetworkManagerAndroidFFILifecycleMultiProfileRetainArbitratorAndSOCKS5H
 			st.EasyTierProfiles[1].State == "running"
 	})
 	mockLib.mu.Lock()
-	_, aRunning := mockLib.runningDocs["mygo-et-prof-a"]
-	_, bRunning := mockLib.runningDocs["mygo-et-prof-b"]
+	_, aRunning := mockLib.runningDocs[nameA]
+	_, bRunning := mockLib.runningDocs[nameB]
 	mockLib.mu.Unlock()
 	if aRunning || !bRunning {
 		t.Fatalf("expected prof-a stopped via Retain while prof-b keeps running; a=%v b=%v", aRunning, bRunning)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,57 +28,76 @@ type PeerSyncSummary struct {
 // granted libraries trigger a full backfill snapshot, incremental pagination
 // follows HasMore across arbitrarily many unshared rows, and any final snapshot
 // hash mismatch triggers an automatic full-snapshot recovery.
+// Concurrent callers for this peer share a trailing pass. A canceled waiter
+// does not cancel the active pass.
 func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, error) {
-	rec, err := n.store.GetPairedPeer(ctx, peerNodeID)
+	return n.runCatalogRound(ctx, peerNodeID)
+}
+
+// syncPeerCatalog captures one generation for every page and confirmation.
+func (n *Node) syncPeerCatalog(ctx context.Context, peerNodeID identity.NodeID) (int, error) {
+	rec, session, err := n.store.BeginPeerSession(ctx, peerNodeID)
 	if err != nil {
 		return 0, err
 	}
+	defer session.Close()
+	count, err := n.fetchPeerCatalog(ctx, rec, session)
+	if errors.Is(err, peer.ErrPeerRevoked) {
+		return count, n.confirmRemoteRevocation(ctx, rec, session)
+	}
+	if err == nil {
+		_ = session.ObserveOutbound(ctx, true, nil)
+	} else if ctx.Err() == nil && !errors.Is(err, peer.ErrPeerForbidden) {
+		_ = session.ObserveOutbound(ctx, false, nil)
+	}
+	n.notify()
+	return count, err
+}
+
+// fetchPeerCatalog performs network reads outside the pairing commit lock.
+func (n *Node) fetchPeerCatalog(ctx context.Context, rec storage.PairedPeer, session *storage.PeerSession) (int, error) {
+	peerNodeID := rec.NodeID
 	localName := strings.TrimSpace(n.Config().DisplayName)
-	pid := n.PeerIdentity()
-	manifest, err := peer.FetchCatalogManifestWithName(ctx, pid, localName, rec)
-	if err != nil && len(rec.EffectiveAddresses()) > 1 {
-		if info, perr := peer.PingPeerInfoWithName(ctx, pid, localName, rec); perr == nil {
-			if n.applyPeerDisplayName(ctx, peerNodeID, rec.DisplayName, info.DisplayName) {
-				rec.DisplayName = strings.TrimSpace(info.DisplayName)
-			}
-			if info.MyGoNodeID != "" {
-				if changed, uerr := n.store.UpdatePeerMyGoNodeID(ctx, peerNodeID, info.MyGoNodeID); uerr == nil && changed {
-					n.onBridgePeersUpdated(nil, nil)
-				}
-			}
-			if localName != "" && info.NameHeaderSeen {
-				n.markDisplayNameAnnounced(peerNodeID, localName)
-			}
-			if len(info.AdvertisedEndpoints) > 0 {
-				n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, info.MatchedAddr, info.AdvertisedEndpoints)
-			}
-			_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, info.MatchedAddr, info.ProbeResults, info.CertMismatchAddrs)
-			if info.MatchedAddr != "" && info.MatchedAddr != rec.Address {
-				rec.Address = info.MatchedAddr
-				manifest, err = peer.FetchCatalogManifestWithName(ctx, pid, localName, rec)
-			}
-		} else if len(info.CertMismatchAddrs) > 0 {
-			_, _ = n.store.RecordPeerEndpointProbes(ctx, peerNodeID, "", info.ProbeResults, info.CertMismatchAddrs)
-		}
-	}
+	ctx = n.peerRequestContext(ctx, rec)
+	manifest, err := peer.FetchCatalogManifestWithName(ctx, n.PeerIdentity(), localName, rec)
 	if err != nil {
-		if errors.Is(err, peer.ErrPeerRevoked) {
-			if !shouldSkipAutoRevoke(ctx) {
-				n.handleRemotePeerRevoked(ctx, peerNodeID, rec.DisplayName)
-			}
-			return 0, peer.ErrPeerRevoked
-		}
-		_ = n.store.SetPeerOnline(ctx, peerNodeID, false)
-		n.notify()
 		return 0, err
 	}
+	if manifest.NodeID != peerNodeID || manifest.Count < 0 {
+		return 0, errors.New("core: invalid catalog manifest")
+	}
+	matched := manifest.MatchedEndpoint
+	if len(manifest.AdvertisedEndpoints) > 0 {
+		if err := session.Apply(ctx, func() error {
+			n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, matched.Addr, manifest.AdvertisedEndpoints)
+			return nil
+		}); err != nil {
+			return 0, err
+		}
+	}
+	known := slices.ContainsFunc(peer.PeerCandidates(rec), func(ep storage.PeerEndpoint) bool {
+		return ep.NetworkID == matched.NetworkID && strings.EqualFold(ep.Addr, matched.Addr)
+	})
+	// Reuse the authenticated route for subsequent pages. Only a targeted refresh
+	// can introduce a path absent from the original pairing snapshot.
+	if !known && matched.Addr != "" {
+		matched.Reachable = true
+		matched.LastVerifiedAt = n.clock().UTC().Unix()
+		if err := session.Apply(ctx, func() error {
+			fresh, _, err := n.store.SyncPeerRemoteEndpointsChanged(ctx, peerNodeID, []storage.PeerEndpoint{matched}, false)
+			if err == nil {
+				rec = fresh
+			}
+			return err
+		}); err != nil {
+			return 0, err
+		}
+	}
+	ctx = peer.WithPeerEndpoint(ctx, n.networkManager(), matched)
 	if manifest.MyGoNodeID != "" {
 		if changed, uerr := n.store.UpdatePeerMyGoNodeID(ctx, peerNodeID, manifest.MyGoNodeID); uerr == nil && changed {
 			n.onBridgePeersUpdated(nil, nil)
 		}
-	}
-	if len(manifest.AdvertisedEndpoints) > 0 {
-		n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, rec.Address, manifest.AdvertisedEndpoints)
 	}
 	if n.applyPeerDisplayName(ctx, peerNodeID, rec.DisplayName, manifest.DisplayName) {
 		rec.DisplayName = strings.TrimSpace(manifest.DisplayName)
@@ -94,6 +114,9 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 	saved, err := n.store.GetPeerSyncCursor(ctx, peerNodeID)
 	if err != nil {
 		return 0, err
+	}
+	if manifest.HeadSeq < saved.LastSeq || manifest.PermVersion < saved.PermVersion {
+		return 0, errors.New("core: stale catalog manifest")
 	}
 
 	allowedSet := make(map[identity.LibraryID]bool, len(manifest.AllowedLibraries))
@@ -117,22 +140,25 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 		}
 	}
 	if libRemoved {
-		if removed, perr := n.store.PrunePeerCatalogLibraries(ctx, peerNodeID, allowedSet); perr == nil && len(removed) > 0 {
-			n.purgePeerCoverCache(peerNodeID, removed)
+		if err := session.Apply(ctx, func() error {
+			removed, err := n.store.PrunePeerCatalogLibraries(ctx, peerNodeID, allowedSet)
+			if err == nil && len(removed) > 0 {
+				n.purgePeerCoverCache(peerNodeID, removed)
+			}
+			return err
+		}); err != nil {
+			return 0, err
 		}
 	}
 
 	// Newly shared libraries, permission-version bumps (with remaining libraries),
 	// or explicit cursor resets pull a deterministic full snapshot.
 	if libAdded || (saved.PermVersion != 0 && saved.PermVersion != manifest.PermVersion && len(manifest.AllowedLibraries) > 0) || (saved.LastSeq == 0 && manifest.Count > 0) {
-		cnt, serr := n.syncPeerFullSnapshot(ctx, rec, manifest)
+		cnt, serr := n.syncPeerFullSnapshot(ctx, rec, manifest, session)
 		if serr != nil {
-			_ = n.store.SetPeerOnline(ctx, peerNodeID, false)
-			n.notify()
 			return cnt, serr
 		}
 		_ = n.store.TouchPeerSeen(ctx, peerNodeID, "")
-		n.notify()
 		return cnt, nil
 	}
 
@@ -140,15 +166,21 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 	afterSeq := saved.LastSeq
 	if afterSeq < manifest.HeadSeq {
 		for {
-			resp, err := peer.FetchCatalogChanges(ctx, n.peerID, rec, afterSeq, 500)
+			resp, err := peer.FetchCatalogChanges(ctx, n.PeerIdentity(), rec, afterSeq, 500)
 			if err != nil {
-				_ = n.store.SetPeerOnline(ctx, peerNodeID, false)
-				n.notify()
 				return totalApplied, err
+			}
+			if resp.NodeID != peerNodeID || resp.PermVersion != manifest.PermVersion ||
+				!slices.Equal(resp.AllowedLibraries, manifest.AllowedLibraries) ||
+				resp.MaxSeq <= afterSeq || resp.MaxSeq > manifest.HeadSeq || (!resp.HasMore && resp.MaxSeq != manifest.HeadSeq) {
+				return totalApplied, errors.New("core: catalog changed during incremental sync")
 			}
 			// Invalidate cached covers for deleted works or works whose metadata revision bumped.
 			var staleCovers []identity.MediaID
 			for _, e := range resp.Entries {
+				if e.NodeID != peerNodeID || !allowedSet[e.LibraryID] || e.Seq <= afterSeq || e.Seq > resp.MaxSeq {
+					return totalApplied, errors.New("core: invalid catalog change")
+				}
 				if e.Deleted {
 					staleCovers = append(staleCovers, e.MediaID)
 					continue
@@ -157,9 +189,12 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 					staleCovers = append(staleCovers, e.MediaID)
 				}
 			}
-			if _, err := n.store.ApplyPeerCatalogBatchWithCursor(
-				ctx, peerNodeID, resp.Entries, resp.MaxSeq, resp.PermVersion, resp.AllowedLibraries, resp.SnapshotHash, true,
-			); err != nil {
+			if err := session.Apply(ctx, func() error {
+				_, err := n.store.ApplyPeerCatalogBatchWithCursor(
+					ctx, peerNodeID, resp.Entries, resp.MaxSeq, resp.PermVersion, resp.AllowedLibraries, resp.SnapshotHash, true,
+				)
+				return err
+			}); err != nil {
 				return totalApplied, err
 			}
 			if len(staleCovers) > 0 {
@@ -176,9 +211,12 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 		}
 	} else {
 		// Record online state, perm_version, and allowed library list even when no new seqs arrived.
-		if _, err := n.store.ApplyPeerCatalogBatchWithCursor(
-			ctx, peerNodeID, nil, manifest.HeadSeq, manifest.PermVersion, manifest.AllowedLibraries, manifest.SnapshotHash, true,
-		); err != nil {
+		if err := session.Apply(ctx, func() error {
+			_, err := n.store.ApplyPeerCatalogBatchWithCursor(
+				ctx, peerNodeID, nil, manifest.HeadSeq, manifest.PermVersion, manifest.AllowedLibraries, manifest.SnapshotHash, true,
+			)
+			return err
+		}); err != nil {
 			return 0, err
 		}
 		_ = n.store.TouchPeerSeen(ctx, peerNodeID, "")
@@ -186,39 +224,64 @@ func (n *Node) SyncPeer(ctx context.Context, peerNodeID identity.NodeID) (int, e
 
 	// Verify final snapshot hash against the peer's manifest; recover automatically on drift.
 	if localHash, _, herr := n.store.LocalCatalogHashForPeer(ctx, peerNodeID, manifest.AllowedLibraries); herr == nil && manifest.SnapshotHash != "" && localHash != manifest.SnapshotHash {
-		cnt, serr := n.syncPeerFullSnapshot(ctx, rec, manifest)
+		cnt, serr := n.syncPeerFullSnapshot(ctx, rec, manifest, session)
 		if serr != nil {
 			return totalApplied, serr
 		}
 		totalApplied += cnt
 	}
-	n.notify()
 	return totalApplied, nil
 }
 
-func (n *Node) syncPeerFullSnapshot(ctx context.Context, rec storage.PairedPeer, manifest peer.CatalogManifestResponse) (int, error) {
-	all := make([]storage.CatalogEntry, 0, manifest.Count)
+// syncPeerFullSnapshot accepts only complete pages from one manifest.
+func (n *Node) syncPeerFullSnapshot(ctx context.Context, rec storage.PairedPeer, manifest peer.CatalogManifestResponse, session *storage.PeerSession) (int, error) {
+	all := make([]storage.CatalogEntry, 0, min(1000, manifest.Count))
 	offset := 0
 	headSeq := manifest.HeadSeq
 	snapHash := manifest.SnapshotHash
 	permVer := manifest.PermVersion
 	allowed := manifest.AllowedLibraries
+	allowedSet := make(map[identity.LibraryID]bool, len(allowed))
+	for _, id := range allowed {
+		allowedSet[id] = true
+	}
 	for {
-		page, err := peer.FetchCatalogSnapshot(ctx, n.peerID, rec, offset, 1000)
+		page, err := peer.FetchCatalogSnapshot(ctx, n.PeerIdentity(), rec, offset, 1000)
 		if err != nil {
 			return 0, err
 		}
+		if page.NodeID != rec.NodeID || page.Offset != offset || page.Total != manifest.Count ||
+			page.HeadSeq != headSeq || page.SnapshotHash != snapHash || page.PermVersion != permVer ||
+			!slices.Equal(page.AllowedLibraries, allowed) || len(page.Entries) > manifest.Count-offset ||
+			page.HasMore != (offset+len(page.Entries) < manifest.Count) || (page.HasMore && len(page.Entries) == 0) {
+			return 0, errors.New("core: catalog changed during snapshot")
+		}
+		for _, entry := range page.Entries {
+			if entry.NodeID != rec.NodeID || !allowedSet[entry.LibraryID] || !identity.ValidID(string(entry.MediaID)) || entry.Seq > headSeq || entry.Deleted {
+				return 0, errors.New("core: invalid snapshot entry")
+			}
+		}
 		all = append(all, page.Entries...)
-		headSeq = page.HeadSeq
-		snapHash = page.SnapshotHash
-		permVer = page.PermVersion
-		allowed = page.AllowedLibraries
-		if !page.HasMore || len(page.Entries) == 0 {
+		if !page.HasMore {
 			break
 		}
 		offset += len(page.Entries)
 	}
-	removed, err := n.store.ReplacePeerCatalogFromSnapshot(ctx, rec.NodeID, all, headSeq, permVer, allowed, snapHash)
+	if len(all) != manifest.Count || (snapHash != "" && peer.CatalogSnapshotHash(all) != snapHash) {
+		return 0, errors.New("core: inconsistent catalog snapshot")
+	}
+	var removed []identity.MediaID
+	err := session.Apply(ctx, func() error {
+		current, err := n.store.GetPeerSyncCursor(ctx, rec.NodeID)
+		if err != nil {
+			return err
+		}
+		if current.LastSeq > headSeq || current.PermVersion > permVer {
+			return errors.New("core: stale catalog snapshot")
+		}
+		removed, err = n.store.ReplacePeerCatalogFromSnapshot(ctx, rec.NodeID, all, headSeq, permVer, allowed, snapHash)
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -240,6 +303,11 @@ func (n *Node) syncPeerFullSnapshot(ctx context.Context, rec storage.PairedPeer,
 
 // SyncAllPeers runs incremental catalog sync against every paired peer.
 func (n *Node) SyncAllPeers(ctx context.Context) (PeerSyncSummary, error) {
+	ctx, cancel, ok := n.BackgroundWorkContext(ctx)
+	defer cancel()
+	if !ok {
+		return PeerSyncSummary{}, ctx.Err()
+	}
 	peers, err := n.store.ListPairedPeers(ctx)
 	if err != nil {
 		return PeerSyncSummary{}, err
@@ -247,6 +315,9 @@ func (n *Node) SyncAllPeers(ctx context.Context) (PeerSyncSummary, error) {
 	var sum PeerSyncSummary
 	for _, p := range peers {
 		cnt, err := n.SyncPeer(ctx, p.NodeID)
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
 		if err != nil {
 			sum.PeersOffline++
 			continue
@@ -275,50 +346,107 @@ func (n *Node) lookupCachedRemoteSummary(ctx context.Context, mediaID identity.M
 	return peer.RemoteSummary{}, false
 }
 
-func (n *Node) hydrateRemoteSummaries(ctx context.Context, mediaIDs []identity.MediaID, out []CatalogSummary) {
+// fetchMissingSummaries requests each unresolved ID from its online catalog owners.
+// Unknown ownership retains the authenticated fallback for unsynced history entries.
+// A stale summary remains usable if no owner supplies the requested revision.
+// Label-only callers pass nil for minRev and leave cover invalidation to page hydration.
+func (n *Node) fetchMissingSummaries(ctx context.Context, ids []identity.MediaID, minRev map[identity.MediaID]int64) map[identity.MediaID]peer.RemoteSummary {
+	if len(ids) == 0 {
+		return nil
+	}
 	peers, err := n.store.ListPairedPeers(ctx)
 	if err != nil || len(peers) == 0 {
-		return
+		return nil
 	}
-	byID := make(map[identity.MediaID]int, len(out))
-	for i, it := range out {
-		byID[it.MediaID] = i
+	owners := make(map[identity.MediaID][]identity.NodeID, len(ids))
+	pending := make([]identity.MediaID, 0, len(ids))
+	for _, id := range ids {
+		if _, seen := owners[id]; seen || id == "" {
+			continue
+		}
+		owners[id], _ = n.store.ListPeerNodesForMedia(ctx, id)
+		pending = append(pending, id)
 	}
+	resolved := make(map[identity.MediaID]peer.RemoteSummary, len(pending))
 	for _, p := range peers {
-		if !p.Online || p.Address == "" {
+		if len(pending) == 0 || ctx.Err() != nil {
+			break
+		}
+		if !p.Online || len(peer.PeerCandidates(p)) == 0 {
 			continue
 		}
-		fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		sums, err := peer.FetchMetadataSummaries(fetchCtx, n.peerID, p, mediaIDs)
-		cancel()
-		if err != nil {
-			continue
-		}
-		for _, rs := range sums {
-			if _, fresh, _ := n.store.GetCachedPeerMetadata(ctx, p.NodeID, rs.MediaID, rs.MetadataRevision); !fresh {
-				n.purgePeerCoverCache(p.NodeID, []identity.MediaID{rs.MediaID})
+		var request []identity.MediaID
+		for _, id := range pending {
+			if nodes := owners[id]; len(nodes) == 0 || slices.Contains(nodes, p.NodeID) {
+				request = append(request, id)
 			}
-			raw, _ := json.Marshal(rs)
-			_ = n.store.CachePeerMetadata(ctx, p.NodeID, rs.MediaID, rs.MetadataRevision, string(raw), 24*time.Hour)
-			if idx, ok := byID[rs.MediaID]; ok {
-				if out[idx].ReleaseDate == "" {
-					out[idx].ReleaseDate = rs.ReleaseDate
+		}
+		// The server truncates summary requests after 100 IDs.
+		for batch := range slices.Chunk(request, 100) {
+			if ctx.Err() != nil {
+				return resolved
+			}
+			fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			sums, err := peer.FetchMetadataSummaries(n.peerRequestContext(fetchCtx, p), n.PeerIdentity(), p, batch)
+			cancel()
+			if err != nil {
+				continue
+			}
+			var staleCovers []identity.MediaID
+			for _, rs := range sums {
+				if !slices.Contains(batch, rs.MediaID) || rs.NodeID != "" && rs.NodeID != p.NodeID {
+					continue
 				}
-				if !out[idx].LocalAvailable || out[idx].Title == "" || out[idx].Title == out[idx].Code {
-					out[idx].Title = rs.Title
+				if old, ok := resolved[rs.MediaID]; ok && old.Title != "" && (rs.Title == "" || old.MetadataRevision >= rs.MetadataRevision) {
+					continue
 				}
-				if !out[idx].LocalAvailable || out[idx].StudioName == "" {
-					out[idx].StudioName = rs.StudioName
+				resolved[rs.MediaID] = rs
+				if minRev != nil {
+					if _, fresh, _ := n.store.GetCachedPeerMetadata(ctx, p.NodeID, rs.MediaID, rs.MetadataRevision); !fresh {
+						staleCovers = append(staleCovers, rs.MediaID)
+					}
 				}
-				if !out[idx].LocalAvailable || out[idx].EditionCount == 0 {
-					out[idx].EditionCount = rs.EditionCount
-				}
-				if rs.HasAV1 {
-					out[idx].HasAV1 = true
-				}
-				if out[idx].VideoCodec == "" {
-					out[idx].VideoCodec = rs.VideoCodec
-				}
+				raw, _ := json.Marshal(rs)
+				_ = n.store.CachePeerMetadata(ctx, p.NodeID, rs.MediaID, rs.MetadataRevision, string(raw), 24*time.Hour)
+			}
+			if len(staleCovers) > 0 {
+				n.purgePeerCoverCache(p.NodeID, staleCovers)
+			}
+		}
+		pending = slices.DeleteFunc(pending, func(id identity.MediaID) bool {
+			rs := resolved[id]
+			return rs.Title != "" && rs.MetadataRevision >= minRev[id]
+		})
+	}
+	return resolved
+}
+
+// hydrateRemoteSummaries fills the requested rows without changing page order.
+func (n *Node) hydrateRemoteSummaries(ctx context.Context, mediaIDs []identity.MediaID, out []CatalogSummary) {
+	minRev := make(map[identity.MediaID]int64, len(out))
+	for _, row := range out {
+		minRev[row.MediaID] = row.MetadataRevision
+	}
+	sums := n.fetchMissingSummaries(ctx, mediaIDs, minRev)
+	for idx := range out {
+		if rs, ok := sums[out[idx].MediaID]; ok {
+			if out[idx].ReleaseDate == "" {
+				out[idx].ReleaseDate = rs.ReleaseDate
+			}
+			if rs.Title != "" && (!out[idx].LocalAvailable || out[idx].Title == "" || out[idx].Title == out[idx].Code) {
+				out[idx].Title = rs.Title
+			}
+			if !out[idx].LocalAvailable || out[idx].StudioName == "" {
+				out[idx].StudioName = rs.StudioName
+			}
+			if !out[idx].LocalAvailable || out[idx].EditionCount == 0 {
+				out[idx].EditionCount = rs.EditionCount
+			}
+			if rs.HasAV1 {
+				out[idx].HasAV1 = true
+			}
+			if out[idx].VideoCodec == "" {
+				out[idx].VideoCodec = rs.VideoCodec
 			}
 		}
 	}
@@ -333,8 +461,7 @@ type WorkLabel struct {
 }
 
 // ResolveWorkLabels resolves display labels for ids from local media.db first,
-// falling back to cached peer_metadata_cache summaries so remote favorites and
-// watch history entries always display readable titles and codes.
+// then tries cached summaries and requests missing labels from peers.
 func (n *Node) ResolveWorkLabels(ctx context.Context, ids []identity.MediaID) map[identity.MediaID]WorkLabel {
 	out := make(map[identity.MediaID]WorkLabel, len(ids))
 	if len(ids) == 0 {
@@ -356,27 +483,8 @@ func (n *Node) ResolveWorkLabels(ctx context.Context, ids []identity.MediaID) ma
 		}
 		needRemote = append(needRemote, mid)
 	}
-	if len(needRemote) > 0 {
-		if peers, err := n.store.ListPairedPeers(ctx); err == nil {
-			for _, p := range peers {
-				if !p.Online || p.Address == "" || len(needRemote) == 0 {
-					continue
-				}
-				fctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				sums, err := peer.FetchMetadataSummaries(fctx, n.peerID, p, needRemote)
-				cancel()
-				if err != nil {
-					continue
-				}
-				for _, rs := range sums {
-					raw, _ := json.Marshal(rs)
-					_ = n.store.CachePeerMetadata(ctx, p.NodeID, rs.MediaID, rs.MetadataRevision, string(raw), 24*time.Hour)
-					if lbl, ok := out[rs.MediaID]; !ok || lbl.Title == "" {
-						out[rs.MediaID] = WorkLabel{Code: rs.Code, Title: rs.Title}
-					}
-				}
-			}
-		}
+	for id, rs := range n.fetchMissingSummaries(ctx, needRemote, nil) {
+		out[id] = WorkLabel{Code: rs.Code, Title: rs.Title}
 	}
 	return out
 }
@@ -391,23 +499,8 @@ func (n *Node) fetchRemoteWorkDetail(ctx context.Context, mediaID identity.Media
 		if err != nil || !p.Online || len(p.EffectiveAddresses()) == 0 {
 			continue
 		}
-		if p.Address == "" {
-			if ranked := p.RankedEffectiveAddresses(); len(ranked) > 0 {
-				p.Address = ranked[0]
-			}
-		}
-		remote, err := peer.FetchRemoteWorkDetail(ctx, n.peerID, p, mediaID)
-		if err != nil && len(p.EffectiveAddresses()) > 1 {
-			localName := strings.TrimSpace(n.Config().DisplayName)
-			pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
-			info, perr := peer.PingPeerInfoWithName(pctx, n.peerID, localName, p)
-			pcancel()
-			if perr == nil && info.MatchedAddr != "" && info.MatchedAddr != p.Address {
-				_ = n.store.TouchPeerSeen(ctx, p.NodeID, info.MatchedAddr)
-				p.Address = info.MatchedAddr
-				remote, err = peer.FetchRemoteWorkDetail(ctx, n.peerID, p, mediaID)
-			}
-		}
+		routeCtx := n.peerRequestContext(ctx, p)
+		remote, err := peer.FetchRemoteWorkDetail(routeCtx, n.PeerIdentity(), p, mediaID)
 		if err != nil {
 			continue
 		}
@@ -480,7 +573,7 @@ func (n *Node) SearchGlobalWorks(ctx context.Context, f storage.WorkFilter) (Cat
 	}
 	var onlinePeers []storage.PairedPeer
 	for _, pr := range peers {
-		if pr.Online && pr.Address != "" {
+		if pr.Online && len(peer.PeerCandidates(pr)) != 0 {
 			onlinePeers = append(onlinePeers, pr)
 		}
 	}
@@ -549,7 +642,7 @@ func (n *Node) SearchGlobalWorks(ctx context.Context, f storage.WorkFilter) (Cat
 			peerTotal := 0
 			for rp := 1; len(peerItems) < window; rp++ {
 				sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				resp, err := peer.SearchRemotePeer(sctx, n.peerID, p, q, rp, chunk)
+				resp, err := peer.SearchRemotePeer(n.peerRequestContext(sctx, p), n.PeerIdentity(), p, q, rp, chunk)
 				cancel()
 				if err != nil {
 					break

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"io"
 	"net/http"
 	"os"
@@ -14,8 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
+	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
 	"github.com/YuanZhe-99/MyGo-MediaCore/safefs"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
@@ -36,12 +37,56 @@ func (n *Node) SaveWorkOffline(ctx context.Context, mediaID identity.MediaID) (s
 	return n.SaveEditionOffline(ctx, mediaID, "")
 }
 
+// offlineSources protects remote source probes while keeping local-only lookups passive.
+func (n *Node) offlineSources(ctx context.Context, mediaID identity.MediaID, editionID identity.EditionID) ([]resolver.Candidate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ids, err := n.store.ListPeerNodesForMedia(ctx, mediaID)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		p, err := n.store.GetPairedPeer(ctx, id)
+		if err != nil || !p.Online || len(peer.PeerCandidates(p)) == 0 {
+			continue
+		}
+		task, finish, ok := n.BeginNetworkTask(ctx, "offline-sources")
+		defer finish()
+		if !ok {
+			return nil, task.Err()
+		}
+		ctx = task
+		break
+	}
+	cands, err := n.ResolvePlaybackSources(ctx, mediaID, editionID, "best")
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return cands, err
+}
+
+// offlineDetail allows a remote metadata fallback without retaining the file stream.
+func (n *Node) offlineDetail(ctx context.Context, mediaID identity.MediaID) (WorkDetail, error) {
+	ctx, finish, ok := n.BeginNetworkTask(ctx, "offline-detail")
+	defer finish()
+	if !ok {
+		return WorkDetail{}, ctx.Err()
+	}
+	// Preserve the existing fallback to the media ID when metadata is unavailable.
+	det, _ := n.GetWorkDetail(ctx, mediaID)
+	return det, ctx.Err()
+}
+
 // SaveEditionOffline downloads an authorized remote file for (mediaID, editionID)
 // (or the best ranked edition when editionID is empty), preserving its real
 // container extension and verifying its SHA-256 digest against the source node.
 func (n *Node) SaveEditionOffline(ctx context.Context, mediaID identity.MediaID, editionID identity.EditionID) (string, error) {
-	cands, err := n.ResolvePlaybackSources(ctx, mediaID, editionID, "best")
-	if err != nil || len(cands) == 0 {
+	cands, err := n.offlineSources(ctx, mediaID, editionID)
+	if err != nil {
+		return "", err
+	}
+	if len(cands) == 0 {
 		return "", errors.New("core: no online playback source available for offline download")
 	}
 	var chosen *struct {
@@ -63,9 +108,11 @@ func (n *Node) SaveEditionOffline(ctx context.Context, mediaID identity.MediaID,
 			continue
 		}
 		p, err := n.store.GetPairedPeer(ctx, c.NodeID)
-		if err != nil || !p.Online || p.Address == "" {
+		paths := peer.PeerCandidates(p)
+		if err != nil || !p.Online || len(paths) == 0 {
 			continue
 		}
+		p.Address = paths[0].Addr
 		chosen = &struct {
 			peerRec   storage.PairedPeer
 			fileID    identity.FileID
@@ -86,12 +133,13 @@ func (n *Node) SaveEditionOffline(ctx context.Context, mediaID identity.MediaID,
 	if err := os.MkdirAll(offlineDir, 0o700); err != nil {
 		return "", err
 	}
-	cli := peer.NewPinnedStreamingHTTPClient(n.peerID, chosen.peerRec.CertSHA256, 30*time.Second)
+	cli := peer.NewPeerStreamingHTTPClient(n.PeerIdentity(), chosen.peerRec, n.networkManager(), 30*time.Second)
+	defer cli.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+chosen.peerRec.Address+"/peer/v1/files/"+string(chosen.fileID)+"/stream", nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := cli.Do(req)
+	resp, err := n.openOfflineStream(req, cli)
 	if err != nil {
 		return "", err
 	}
@@ -124,10 +172,14 @@ func (n *Node) SaveEditionOffline(ctx context.Context, mediaID identity.MediaID,
 	}()
 	h := sha256.New()
 	written, copyErr := io.Copy(io.MultiWriter(tmpFile, h), resp.Body)
+	_ = resp.Body.Close()
 	syncErr := tmpFile.Sync()
 	closeErr := tmpFile.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil || written == 0 {
-		return "", fmt.Errorf("core: offline write failed (bytes=%d): %v", written, errors.Join(copyErr, syncErr, closeErr))
+	if written == 0 && copyErr == nil {
+		copyErr = io.ErrUnexpectedEOF
+	}
+	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
+		return "", fmt.Errorf("core: offline write failed (bytes=%d): %w", written, err)
 	}
 	if resp.ContentLength > 0 && written != resp.ContentLength {
 		return "", fmt.Errorf("core: offline download truncated (got %d, want %d bytes)", written, resp.ContentLength)
@@ -135,6 +187,10 @@ func (n *Node) SaveEditionOffline(ctx context.Context, mediaID identity.MediaID,
 	sumHex := hex.EncodeToString(h.Sum(nil))
 	if wantSHA := strings.TrimSpace(resp.Header.Get(domain.Header("SHA256"))); wantSHA != "" && !strings.EqualFold(sumHex, wantSHA) {
 		return "", fmt.Errorf("core: offline download SHA-256 mismatch (got %s, want %s)", sumHex, wantSHA)
+	}
+	det, err := n.offlineDetail(ctx, mediaID)
+	if err != nil {
+		return "", err
 	}
 	// Replace any prior cached copy of this exact FileID only after verification.
 	_ = os.Remove(dstPath)
@@ -153,7 +209,6 @@ func (n *Node) SaveEditionOffline(ctx context.Context, mediaID identity.MediaID,
 	if err != nil {
 		return "", err
 	}
-	det, _ := n.GetWorkDetail(ctx, mediaID)
 	code := det.Work.Code
 	if code == "" {
 		code = string(mediaID)[:8]

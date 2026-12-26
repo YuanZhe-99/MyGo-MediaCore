@@ -552,7 +552,7 @@ func (n *Node) runBackgroundFetchLoop(ctx context.Context) {
 // Notes: respects the device-local FetchBackgroundEnabled setting and per-library
 // cooldown; never creates empty tasks or makes network calls when disabled.
 func (n *Node) RunBackgroundFetchCycle(ctx context.Context) {
-	if ctx == nil || ctx.Err() != nil || !n.Config().EffectiveFetchBackgroundEnabled() {
+	if ctx == nil || ctx.Err() != nil || !n.BackgroundWorkAllowed() || !n.Config().EffectiveFetchBackgroundEnabled() {
 		return
 	}
 	libs, err := n.store.ListLibraries(ctx)
@@ -571,7 +571,8 @@ func (n *Node) RunBackgroundFetchCycle(ctx context.Context) {
 }
 
 func (n *Node) triggerAutoFetch(libraryID identity.LibraryID, force bool) {
-	if libraryID == "" || !n.Config().EffectiveFetchBackgroundEnabled() || n.bgCtx == nil || n.bgCtx.Err() != nil {
+	ctx, _ := n.workGeneration()
+	if libraryID == "" || !n.Config().EffectiveFetchBackgroundEnabled() || ctx == nil {
 		return
 	}
 	now := n.clock()
@@ -596,9 +597,11 @@ func (n *Node) triggerAutoFetch(libraryID identity.LibraryID, force bool) {
 		defer func() {
 			n.fetchAutoMu.Lock()
 			delete(n.fetchAutoRunning, libraryID)
+			if ctx.Err() != nil {
+				delete(n.fetchAutoLastRun, libraryID)
+			}
 			n.fetchAutoMu.Unlock()
 		}()
-		ctx := n.bgCtx
 		if ctx.Err() != nil || !n.Config().EffectiveFetchBackgroundEnabled() {
 			return
 		}
@@ -1139,7 +1142,8 @@ func (n *Node) autoOrganizeLibrary(ctx context.Context, libraryID identity.Libra
 // organize-rule changes so previously synced files relocate and propagate
 // 0-byte moves via path_rev).
 func (n *Node) triggerAutoOrganize(libraryID identity.LibraryID, allowSyncedRelocate bool) {
-	if libraryID == "" || n.bgCtx == nil || n.bgCtx.Err() != nil {
+	ctx, _ := n.workGeneration()
+	if libraryID == "" || ctx == nil {
 		return
 	}
 	n.orgAutoMu.Lock()
@@ -1162,7 +1166,6 @@ func (n *Node) triggerAutoOrganize(libraryID identity.LibraryID, allowSyncedRelo
 	go func(relocate bool) {
 		defer n.orgAutoWg.Done()
 		for {
-			ctx := n.bgCtx
 			if ctx.Err() == nil {
 				if lib, err := n.store.GetLibrary(ctx, libraryID); err == nil &&
 					lib.SidecarsInLibrary() && !lib.OrganizeConfirmChanges && !n.isOfflineCacheLibrary(lib) {
@@ -1174,7 +1177,7 @@ func (n *Node) triggerAutoOrganize(libraryID identity.LibraryID, allowSyncedRelo
 			nextRelocate := n.orgAutoPendingMeta[libraryID]
 			delete(n.orgAutoPending, libraryID)
 			delete(n.orgAutoPendingMeta, libraryID)
-			if !again || n.bgCtx.Err() != nil {
+			if !again || ctx.Err() != nil {
 				delete(n.orgAutoRunning, libraryID)
 				n.orgAutoMu.Unlock()
 				return

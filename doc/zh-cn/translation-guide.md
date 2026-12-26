@@ -47,5 +47,10 @@
 | Delegated to assistant | 已托管给应用网络助手 |
 | Userspace coexistence mode | 用户态共存模式（免系统 VPN） |
 | Standby wake lease | 待机唤醒租约 |
+| Pairing intent | 配对意图 |
+| Pairing generation | 配对代次 |
+| Shared network ID | 共享网络标识 |
+| Transfer lease | 传输租约 |
+| Passive discovery | 被动发现 |
 | Fusion sentinel | 融合模式内部哨兵地址 |
 | Bare overlay zone | 裸覆盖网域名后缀 |

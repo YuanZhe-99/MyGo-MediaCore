@@ -19,6 +19,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
+	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 	"github.com/YuanZhe-99/MyGo-Network/netkey"
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
 )
@@ -415,10 +416,11 @@ func TestNetworkManagerAssistantUserspaceSOCKS5InboundAndArbitrator(t *testing.T
 	sharedPubID := netkey.EasyTierKey("shared-home", "shared-secret").PublicID()
 
 	handler := newMockBridgeHandler(bridge.Status{
-		Protocol:    bridge.Protocol,
-		NodeID:      hubNodeID,
-		Dataplane:   bridge.DataplaneAndroidUserspace,
-		NetworkMode: "android_userspace",
+		Protocol:     bridge.Protocol,
+		NodeID:       hubNodeID,
+		Dataplane:    bridge.DataplaneAndroidUserspace,
+		Capabilities: []string{bridge.CapabilityListenTCP},
+		NetworkMode:  "android_userspace",
 		Networks: []bridge.NetworkStatus{
 			{
 				ID:           "et-net-1",
@@ -728,15 +730,12 @@ func (c *countingStandaloneProc) Stop() {
 	}
 }
 
+// TestChannel1ActiveStillBroadcastsChannel3OverlayIPsAndDomains checks passive projection and interface cache reuse.
 func TestChannel1ActiveStillBroadcastsChannel3OverlayIPsAndDomains(t *testing.T) {
-	// Snapshot hooks cleanly restored after test.
-	netProbeMu.Lock()
-	origSnap := localInterfacesSnapFn
-	origMDNS := localMDNSHostnameFn
-	origLookup := systemLookupIPFn
-	origOverride := dnsOverrideActive
-	localInterfacesSnapFn = func() ([]netInterfaceSnapshot, error) {
-		return []netInterfaceSnapshot{
+	var snapshots, dnsDials atomic.Int32
+	netaddr.RegisterInterfaceProvider(func() ([]netaddr.InterfaceSnapshot, error) {
+		snapshots.Add(1)
+		return []netaddr.InterfaceSnapshot{
 			{
 				Name:      "en0",
 				Flags:     net.FlagUp | net.FlagBroadcast,
@@ -760,26 +759,14 @@ func TestChannel1ActiveStillBroadcastsChannel3OverlayIPsAndDomains(t *testing.T)
 				},
 			},
 		}, nil
-	}
-	localMDNSHostnameFn = func(context.Context) string { return "host-a.local" }
-	systemLookupIPFn = func(_ context.Context, host string) ([]net.IP, error) {
-		if strings.EqualFold(host, "host-a.local") {
-			return []net.IP{net.ParseIP("192.168.1.50")}, nil
-		}
-		return nil, net.UnknownNetworkError("not found")
-	}
-	dnsOverrideActive = true
-	netProbeMu.Unlock()
-	InvalidateLocalEndpointCache()
-	t.Cleanup(func() {
-		netProbeMu.Lock()
-		localInterfacesSnapFn = origSnap
-		localMDNSHostnameFn = origMDNS
-		systemLookupIPFn = origLookup
-		dnsOverrideActive = origOverride
-		netProbeMu.Unlock()
-		InvalidateLocalEndpointCache()
 	})
+	t.Cleanup(func() { netaddr.RegisterInterfaceProvider(nil) })
+	resolver := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		dnsDials.Add(1)
+		return nil, net.ErrClosed
+	}}
+	defer func() { net.DefaultResolver = resolver }()
 
 	hubStatus := &bridge.Status{
 		Protocol:  bridge.Protocol,
@@ -807,15 +794,31 @@ func TestChannel1ActiveStillBroadcastsChannel3OverlayIPsAndDomains(t *testing.T)
 	}
 
 	eps := detectAdvertiseEndpointsWithBridge("42891", hubStatus)
+	if again := detectAdvertiseEndpointsWithBridge("42891", hubStatus); !slices.Equal(again, eps) {
+		t.Fatalf("repeat projection changed: %v vs %v", again, eps)
+	}
+	lan := detectAdvertiseEndpoints("42892")
+	if len(lan) != 1 || lan[0].Addr != "192.168.1.50:42892" || lan[0].Kind != storage.EndpointKindLAN || snapshots.Load() != 1 {
+		t.Fatalf("cross-port projection = %v, interface reads = %d, want LAN only and one read", lan, snapshots.Load())
+	}
+	InvalidateLocalEndpointCache()
+	if fresh := detectAdvertiseEndpointsWithBridge("42891", hubStatus); !slices.Equal(fresh, eps) || snapshots.Load() != 2 {
+		t.Fatalf("after invalidation = %v, interface reads = %d, want original endpoints and two reads", fresh, snapshots.Load())
+	}
+	if n := dnsDials.Load(); n != 0 {
+		t.Fatalf("passive advertisement attempted %d DNS dials", n)
+	}
 	addrs := make([]string, 0, len(eps))
 	for _, ep := range eps {
+		host, _, err := net.SplitHostPort(ep.Addr)
+		if err != nil || ep.Kind == storage.EndpointKindMDNS || strings.HasSuffix(strings.TrimSuffix(strings.ToLower(host), "."), ".local") {
+			t.Fatalf("unexpected passive endpoint without mDNS evidence: %+v", ep)
+		}
 		addrs = append(addrs, ep.Addr)
 	}
-	// Channel 3 MUST keep LAN IP, .local mDNS, Tailscale IP & *.ts.net, and EasyTier IP & *.et.net
-	// alongside *.mygo.internal even when Channel 1 (EasyTier MyGo) is active locally!
+	// LAN addresses coexist with the supplied overlay addresses and concrete names.
 	for _, want := range []string{
 		"192.168.1.50:42891",
-		"host-a.local:42891",
 		"100.88.1.2:42891",
 		"host-a.tailnet.ts.net:42891",
 		"10.126.126.10:42891",

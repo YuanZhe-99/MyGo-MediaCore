@@ -8,9 +8,9 @@ import (
 	"errors"
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +43,12 @@ type Ticket struct {
 	ExpiresAt      time.Time
 }
 
+// activeTicket tracks path notifications separately from the immutable ticket candidates.
+type activeTicket struct {
+	Ticket
+	matched storage.PeerEndpoint
+}
+
 // Manager issues and serves short-lived 128-bit loopback stream tickets,
 // reuses bounded pinned mTLS HTTP clients per peer to prevent socket and
 // goroutine leaks across high-frequency Range requests, fails over across
@@ -51,19 +57,27 @@ type Ticket struct {
 type Manager struct {
 	mu                    sync.RWMutex
 	localID               peer.Identity
-	tickets               map[string]Ticket
+	tickets               map[string]activeTicket
 	clients               map[identity.NodeID]peerHTTPClient
 	nextStreamID          uint64
 	activeStreams         map[identity.NodeID]map[uint64]context.CancelFunc
 	responseHeaderTimeout time.Duration
 	bodyIdleTimeout       time.Duration
 	peerLookup            func(context.Context, identity.NodeID) (storage.PairedPeer, bool)
+	networkLookup         func() *peer.NetworkManager
+	onPeerEndpointMatched func(context.Context, identity.NodeID, storage.PeerEndpoint)
+	onTicketEndpoint      func(context.Context, storage.PairedPeer, storage.PeerEndpoint)
 	onPeerAddrMatched     func(context.Context, identity.NodeID, string)
 	leaseAcquire          func(reason string) func()
 }
 
+// peerHTTPClient caches the immutable routes and trust binding used by a playback client.
 type peerHTTPClient struct {
 	certSHA256 string
+	pairedAt   time.Time
+	device     string
+	manager    *peer.NetworkManager
+	paths      []storage.PeerEndpoint
 	client     *http.Client
 }
 
@@ -71,7 +85,7 @@ type peerHTTPClient struct {
 func NewManager(localID peer.Identity) *Manager {
 	return &Manager{
 		localID:       localID,
-		tickets:       map[string]Ticket{},
+		tickets:       map[string]activeTicket{},
 		clients:       map[identity.NodeID]peerHTTPClient{},
 		activeStreams: map[identity.NodeID]map[uint64]context.CancelFunc{},
 	}
@@ -85,8 +99,28 @@ func (m *Manager) SetPeerLookup(fn func(context.Context, identity.NodeID) (stora
 	m.mu.Unlock()
 }
 
-// SetOnPeerAddrMatched registers an optional callback invoked when remote
-// stream failover switches to a healthy alternate peer endpoint.
+// SetNetworkManagerLookup supplies the current route owner for each playback request.
+func (m *Manager) SetNetworkManagerLookup(fn func() *peer.NetworkManager) {
+	m.mu.Lock()
+	m.networkLookup = fn
+	m.mu.Unlock()
+}
+
+// SetOnTicketEndpoint reports the original ticket pin alongside the authenticated path.
+func (m *Manager) SetOnTicketEndpoint(fn func(context.Context, storage.PairedPeer, storage.PeerEndpoint)) {
+	m.mu.Lock()
+	m.onTicketEndpoint = fn
+	m.mu.Unlock()
+}
+
+// SetOnPeerEndpointMatched reports authenticated fallback paths with their network identity.
+func (m *Manager) SetOnPeerEndpointMatched(fn func(context.Context, identity.NodeID, storage.PeerEndpoint)) {
+	m.mu.Lock()
+	m.onPeerEndpointMatched = fn
+	m.mu.Unlock()
+}
+
+// SetOnPeerAddrMatched reports unscoped fallback addresses to legacy callers.
 func (m *Manager) SetOnPeerAddrMatched(fn func(context.Context, identity.NodeID, string)) {
 	m.mu.Lock()
 	m.onPeerAddrMatched = fn
@@ -117,13 +151,21 @@ func (m *Manager) Issue(t Ticket, ttl time.Duration) string {
 	now := time.Now().UTC()
 	t.ID = string(identity.NewFileID())
 	t.ExpiresAt = now.Add(ttl)
+	entry := activeTicket{Ticket: t}
+	entry.matched.Addr = t.Peer.Address
+	for _, ep := range peer.PeerCandidates(t.Peer) {
+		if strings.EqualFold(ep.Addr, t.Peer.Address) {
+			entry.matched = ep
+			break
+		}
+	}
 	m.mu.Lock()
 	for id, existing := range m.tickets {
 		if now.After(existing.ExpiresAt) {
 			delete(m.tickets, id)
 		}
 	}
-	m.tickets[t.ID] = t
+	m.tickets[t.ID] = entry
 	m.mu.Unlock()
 	return t.ID
 }
@@ -148,7 +190,7 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	clients := m.clients
 	cancels := m.drainAllCancelsLocked()
-	m.tickets = map[string]Ticket{}
+	m.tickets = map[string]activeTicket{}
 	m.clients = map[identity.NodeID]peerHTTPClient{}
 	m.mu.Unlock()
 	for _, cancel := range cancels {
@@ -272,7 +314,7 @@ func (m *Manager) beginStream(parent context.Context, ticketID string) (Ticket, 
 		}
 		m.mu.Unlock()
 	}
-	return t, ctx, cleanup, true
+	return t.Ticket, ctx, cleanup, true
 }
 
 func (m *Manager) headerTimeout() time.Duration {
@@ -326,38 +368,35 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// clientForPeer retires cached routes when the peer, manager or ordered candidate set changes.
 func (m *Manager) clientForPeer(ctx context.Context, p storage.PairedPeer) *http.Client {
 	if ctx.Err() != nil {
 		return nil
 	}
 	m.mu.RLock()
-	pc, ok := m.clients[p.NodeID]
+	lookup := m.networkLookup
 	m.mu.RUnlock()
-	if ok && pc.certSHA256 == p.CertSHA256 && pc.client != nil {
-		return pc.client
+	var manager *peer.NetworkManager
+	if lookup != nil {
+		manager = lookup()
 	}
-	cli := peer.NewPinnedHTTPClient(m.localID, p.CertSHA256, 0)
-	// peer.NewPinnedHTTPClient substitutes a 10s whole-request timeout when
-	// timeout <= 0, which would abort long movies mid-body. Clear cli.Timeout
-	// and bound only TLS handshake and upstream response-header latency.
-	cli.Timeout = 0
-	if tr, ok := cli.Transport.(*http.Transport); ok {
-		tr.MaxIdleConns = 16
-		tr.MaxIdleConnsPerHost = 4
-		tr.IdleConnTimeout = 30 * time.Second
-		tr.ResponseHeaderTimeout = m.headerTimeout()
-		if tr.TLSHandshakeTimeout == 0 {
-			tr.TLSHandshakeTimeout = defaultTLSHandshakeTimeout
-		}
+	paths := peer.PeerCandidates(p)
+	if len(paths) == 0 {
+		// A pin alone supplies transport settings only. The proxy rejects empty routes.
+		return peer.NewPinnedStreamingHTTPClient(m.localID, p.CertSHA256, m.headerTimeout())
 	}
 	m.mu.Lock()
 	if ctx.Err() != nil {
 		m.mu.Unlock()
-		cli.CloseIdleConnections()
 		return nil
 	}
 	prev := m.clients[p.NodeID]
-	m.clients[p.NodeID] = peerHTTPClient{certSHA256: p.CertSHA256, client: cli}
+	if prev.client != nil && prev.certSHA256 == p.CertSHA256 && prev.pairedAt.Equal(p.PairedAt) && prev.manager == manager && prev.device == p.MyGoNodeID && slices.EqualFunc(prev.paths, paths, sameStreamPath) {
+		m.mu.Unlock()
+		return prev.client
+	}
+	cli := peer.NewPeerStreamingHTTPClient(m.localID, p, manager, m.headerTimeout())
+	m.clients[p.NodeID] = peerHTTPClient{certSHA256: p.CertSHA256, pairedAt: p.PairedAt, device: p.MyGoNodeID, manager: manager, paths: paths, client: cli}
 	m.mu.Unlock()
 	if prev.client != nil {
 		prev.client.CloseIdleConnections()
@@ -365,37 +404,9 @@ func (m *Manager) clientForPeer(ctx context.Context, p storage.PairedPeer) *http
 	return cli
 }
 
-func candidatePeerAddresses(p storage.PairedPeer) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(raw string) {
-		a := strings.TrimSpace(raw)
-		if a == "" {
-			return
-		}
-		key := strings.ToLower(a)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		out = append(out, a)
-	}
-	add(p.Address)
-	for _, a := range p.RankedEffectiveAddresses() {
-		add(a)
-	}
-	return out
-}
-
-func isTimeoutError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
+// sameStreamPath ignores measurement churn while retaining the routing policy.
+func sameStreamPath(a, b storage.PeerEndpoint) bool {
+	return a.Addr == b.Addr && a.NetworkID == b.NetworkID && a.Source == b.Source
 }
 
 type idleWatchdogReader struct {
@@ -414,47 +425,61 @@ func (ir *idleWatchdogReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (m *Manager) resolveTicketPeer(ctx context.Context, t Ticket) storage.PairedPeer {
+// resolveTicketPeer rejects a removed or replaced pairing without reviving ticket addresses.
+func (m *Manager) resolveTicketPeer(ctx context.Context, t Ticket) (storage.PairedPeer, bool) {
 	m.mu.RLock()
 	lookup := m.peerLookup
 	m.mu.RUnlock()
 	if lookup == nil || t.Peer.NodeID == "" {
-		return t.Peer
+		return t.Peer, t.Peer.CertSHA256 != ""
 	}
 	fresh, ok := lookup(ctx, t.Peer.NodeID)
-	if !ok || fresh.CertSHA256 == "" || (t.Peer.CertSHA256 != "" && !strings.EqualFold(fresh.CertSHA256, t.Peer.CertSHA256)) {
-		return t.Peer
+	if !ok || fresh.NodeID != t.Peer.NodeID || fresh.CertSHA256 == "" || !strings.EqualFold(fresh.CertSHA256, t.Peer.CertSHA256) || (!t.Peer.PairedAt.IsZero() && !fresh.PairedAt.Equal(t.Peer.PairedAt)) {
+		return storage.PairedPeer{}, false
 	}
-	if fresh.Address == "" && t.Peer.Address != "" {
-		fresh.Address = t.Peer.Address
-	}
-	return fresh
+	return fresh, true
 }
 
-func (m *Manager) recordMatchedTicketAddr(ctx context.Context, ticketID string, peerID identity.NodeID, addr string) {
-	var hook func(context.Context, identity.NodeID, string)
+// recordMatchedTicketAddr reports a change without converting a scoped route into a direct address.
+func (m *Manager) recordMatchedTicketAddr(ctx context.Context, ticketID string, peerID identity.NodeID, ep storage.PeerEndpoint) {
 	m.mu.Lock()
-	if cur, ok := m.tickets[ticketID]; ok && cur.Peer.Address != addr {
-		cur.Peer.Address = addr
-		m.tickets[ticketID] = cur
+	cur, ok := m.tickets[ticketID]
+	if !ok || ctx.Err() != nil || cur.Peer.NodeID != peerID || peerID == "" || ep.Addr == "" {
+		m.mu.Unlock()
+		return
 	}
-	hook = m.onPeerAddrMatched
+	if strings.EqualFold(cur.matched.Addr, ep.Addr) && cur.matched.NetworkID == ep.NetworkID {
+		m.mu.Unlock()
+		return
+	}
+	cur.matched = ep
+	m.tickets[ticketID] = cur
+	hook, scoped, ticket := m.onPeerAddrMatched, m.onPeerEndpointMatched, m.onTicketEndpoint
 	m.mu.Unlock()
-	if hook != nil && peerID != "" && addr != "" {
-		hook(ctx, peerID, addr)
+	if ticket != nil {
+		ticket(ctx, cur.Peer, ep)
+	} else if scoped != nil {
+		scoped(ctx, peerID, ep)
+	} else if hook != nil && ep.NetworkID == "" {
+		hook(ctx, peerID, ep.Addr)
 	}
 }
 
+// proxyRemoteRange submits one logical request and lets the paired transport select a path.
 func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r *http.Request, t Ticket) {
-	peerRec := m.resolveTicketPeer(ctx, t)
-	cli := m.clientForPeer(ctx, peerRec)
-	if cli == nil {
+	peerRec, ok := m.resolveTicketPeer(ctx, t)
+	if !ok {
 		http.Error(w, "stream ticket revoked", http.StatusUnauthorized)
 		return
 	}
-	addrs := candidatePeerAddresses(peerRec)
-	if len(addrs) == 0 {
+	paths := peer.PeerCandidates(peerRec)
+	if len(paths) == 0 {
 		http.Error(w, "remote peer unreachable", http.StatusBadGateway)
+		return
+	}
+	cli := m.clientForPeer(ctx, peerRec)
+	if cli == nil {
+		http.Error(w, "stream ticket revoked", http.StatusUnauthorized)
 		return
 	}
 	startMs := resolveStartMs(r, t)
@@ -495,56 +520,7 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 	reqCtx, reqCancel := context.WithCancel(ctx)
 	defer reqCancel()
 
-	var (
-		resp        *http.Response
-		err         error
-		matchedAddr string
-	)
-	for i, addr := range addrs {
-		if ctx.Err() != nil {
-			break
-		}
-		attemptCtx := reqCtx
-		var attemptCancel context.CancelFunc
-		if len(addrs) > 1 && i < len(addrs)-1 {
-			perTry := min(m.headerTimeout(), 6*time.Second)
-			if t.Mode == resolver.ModeDirectStream || t.Mode == resolver.ModeLiveTranscode {
-				perTry = min(m.headerTimeout(), 10*time.Second)
-			}
-			dialCtx, dialCancel := context.WithCancel(reqCtx)
-			dialTimer := time.AfterFunc(perTry, dialCancel)
-			resp, err = attemptAddr(dialCtx, addr)
-			dialTimer.Stop()
-			attemptCancel = dialCancel
-		} else {
-			resp, err = attemptAddr(attemptCtx, addr)
-			if err != nil && len(addrs) == 1 && ctx.Err() == nil && !isTimeoutError(err) {
-				// Evict stale half-open pooled connections and retry once on a fresh socket.
-				cli.CloseIdleConnections()
-				resp, err = attemptAddr(attemptCtx, addr)
-			}
-		}
-		if err == nil && resp != nil {
-			if resp.StatusCode >= 500 && len(addrs) > 1 && i < len(addrs)-1 {
-				resp.Body.Close()
-				if attemptCancel != nil {
-					attemptCancel()
-				}
-				cli.CloseIdleConnections()
-				resp = nil
-				continue
-			}
-			matchedAddr = addr
-			if attemptCancel != nil {
-				defer attemptCancel()
-			}
-			break
-		}
-		if attemptCancel != nil {
-			attemptCancel()
-		}
-		cli.CloseIdleConnections()
-	}
+	resp, err := attemptAddr(reqCtx, paths[0].Addr)
 
 	if err != nil || resp == nil {
 		if ctx.Err() != nil && r.Context().Err() == nil {
@@ -561,8 +537,8 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 		}
 		return
 	}
-	if matchedAddr != "" && matchedAddr != t.Peer.Address {
-		m.recordMatchedTicketAddr(ctx, t.ID, peerRec.NodeID, matchedAddr)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		m.recordMatchedTicketAddr(ctx, t.ID, peerRec.NodeID, peer.PeerResponseEndpoint(resp))
 	}
 
 	for _, hdr := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", domain.Header("Delivery-Mode"), domain.Header("Transcode-Height")} {

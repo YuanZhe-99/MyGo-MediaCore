@@ -1327,24 +1327,29 @@ func (s *Store) ListLibraries(ctx context.Context) ([]Library, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for i := range libs {
-		rrows, err := s.mediaDB.QueryContext(ctx, `SELECT root_path FROM library_roots WHERE library_id = ? ORDER BY root_path ASC`, string(libs[i].LibraryID))
-		if err != nil {
+	if len(libs) == 0 {
+		return libs, nil
+	}
+	index := make(map[identity.LibraryID]int, len(libs))
+	for i, l := range libs {
+		index[l.LibraryID] = i
+	}
+	roots, err := s.mediaDB.QueryContext(ctx, `SELECT library_id,root_path FROM library_roots ORDER BY library_id,root_path`)
+	if err != nil {
+		return nil, err
+	}
+	defer roots.Close()
+	for roots.Next() {
+		var id identity.LibraryID
+		var path string
+		if err := roots.Scan(&id, &path); err != nil {
 			return nil, err
 		}
-		for rrows.Next() {
-			var rp string
-			if err := rrows.Scan(&rp); err != nil {
-				_ = rrows.Close()
-				return nil, err
-			}
-			libs[i].Roots = append(libs[i].Roots, rp)
-		}
-		if err := rrows.Close(); err != nil {
-			return nil, err
+		if i, ok := index[id]; ok {
+			libs[i].Roots = append(libs[i].Roots, path)
 		}
 	}
-	return libs, nil
+	return libs, roots.Err()
 }
 
 // UpsertWork inserts or updates a work in media.db while preserving any field

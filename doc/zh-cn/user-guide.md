@@ -7,7 +7,7 @@
 在 Go `1.27.5+` 项目中引入当前发行版本：
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.2
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.3.0
 ```
 
 所有嵌入 `MyGo-MediaCore` 的进程均须遵循固定的四步启动顺序，以确保各类持久化标识符、三套 SQLite 数据库与对等监听端口的一致性：
@@ -16,6 +16,8 @@ go get github.com/YuanZhe-99/MyGo-MediaCore@v0.2.2
 2. **获取数据目录排他锁（`platform.LockDataDir`）**：防止桌面图形界面进程与 `--headless` 守护进程同时打开同一组 SQLite WAL 文件或争用对等端口。
 3. **打开核心节点（`core.Open`）**：加载或创建 `node.json`，校验并自动回滚上次未完成的数据库迁移（`db/.schema-upgrading`），打开 `catalog.db`、`media.db` 与 `userdata.db`，清理异常中断的残留任务与文件移动日志，按上限 `updater.DefaultMaxBackups`（`7` 份）自动清理旧 `upgrade-backup-*` 快照，并按配置启动文件监听与对等网络服务。
 4. **连接系统凭据存储、启动组网服务并启动下载服务**：通过 `node.SetSecretStore(&secrets)` 注入 `platform.NewSecretStore("")`，在 Android 原生桥接（如有）注册完成后调用 `node.StartNetwork(core.NetworkOptions{})`，并在凭据就绪后调用 `node.Downloads.Start`。
+
+应用启动时若不可见，使用 `core.OpenWithForeground(ctx, dir, clock, false)`。`core.Open` 默认按前台运行，适用于无界面节点。可见性变化时调用 `node.SetForeground`。若设置 `NetworkOptions.InitialForeground`，应保持一致。常规任务使用 `RunBackgroundWork`，或调用 `BackgroundWorkContext` 并在返回时执行取消函数。`RunNodeTask` 跟踪生命周期任务直至关机。回调须响应取消，不得等待 `Close`。
 
 ```go
 spec := domain.Default()
@@ -76,7 +78,7 @@ _ = report
 ```
 
 - **无损增量扫描（`scanner`）**：按宿主规则提取规范化目录编号（`domain.DomainSpec.Parse`）、容器/编码/分辨率技术参数（`probe`）、Kodi 兼容 `<movie>` XML 伴随文件（`nfo`）与同目录海报图片，绝不擅自移动或重命名用户文件。
-- **防抖稳定监听（`watcher`）**：`Node` 定时轮询已注册根目录，仅在连续多次观测到一致的变更签名后才触发增量重扫，避免 SMB/NFS 慢速拷贝过程中读到半成品文件。
+- **文件监听** — `watcher` 接收 fsnotify 目录事件，连续采样确认文件稳定后再安排增量扫描。每小时核对一次，弥补无事件挂载点的漏报。应用隐藏时取消常规监听，恢复前台后可重新核对。
 - **根目录健康检查与批量消失保护（`safefs.CheckRootHealth`）**：每个已初始化根目录都保存隐藏标记文件（`domain.Hidden("root-id")`）。一旦外置硬盘或网络共享掉线、标记不匹配、目录不可读或文件消失比例触发阈值，该库立即进入 `SyncLibraryGuard` 暂停保护状态，停止扫描、下载入库与节点同步，绝不将掉线误判为删除。本机保护不会在重启时自动解除；确认挂载恢复后请显式调用 `node.ResumeLibrarySync`。
 
 ### 预览式模板整理与整批撤销
@@ -160,27 +162,31 @@ page, err := node.QueryLibrary(ctx, core.LibraryQuery{
 
 ### 双向 TLS 1.3 设备配对与统一 `4x4` MyGo `NodeID`
 
-调用 `node.SetRemoteAccess(ctx, true, config.DefaultPeerListenAddr)` 启用对等监听（默认 `"0.0.0.0:0"`，通过 `MyGo-Network/endpoints.ListenDynamicTCP` 由操作系统动态分配空闲 TCP 端口并将实际端口持久化回 `node.json` 保持重启稳定、自动迁移退役的 `:42891` 默认配置，局域网发现则使用 `MyGo-Network/landisc` 共享 RFC 6762/6763 `_mygo._tcp.local.` mDNS，不占用任何私有 UDP 端口）。所有节点完整保留原有的 32 位十六进制数据库主键（`identity.NodeID`）与 Ed25519 双向 TLS 1.3 证书钉扎（`CertSHA256`），同时持久化并交换统一的 16 位十六进制 MyGo `NodeID`（`node.MyGoNodeIDFormatted()`，由 `MyGo-Network/nodeid` 格式化为 `xxxx xxxx xxxx xxxx`）。既有已配对节点在下一次已鉴权对等请求中自动回填 `mygo_node_id`，升级全程无需重新配对。
+调用 `node.SetRemoteAccess(ctx, true, config.DefaultPeerListenAddr)` 启用动态 TCP 端口，传入空地址则复用已保存的偏好。节点打开或切换监听后读取 `node.RemoteAccessError()`，也可查看 `GET /api/v1/status` 的 `remoteAccessError`（为空时省略）。空字符串表示未记录失败。`bind` 和 `persist` 失败保留原监听，`discovery` 失败仍可直连，`stop` 表示关闭出错。排除原因后重试。32 位十六进制应用 `NodeID` 和钉扎证书标识配对，16 位十六进制共享设备标识（`node.MyGoNodeIDFormatted()`）可能对应多个应用实例。
 
 1. 在设备 A 上调用 `invite, err := node.CreatePairingInvite(ctx)`（或 `POST /api/v1/peers/invite`），生成的配对 URI 携带一次性邀请码、钉扎指纹、排序端点及可选的 `mg=` MyGo `NodeID`，并严格控制在 `<= 340` 字节二维码预算内。
-2. 在设备 B 上使用 `peer.ParsePairingURIAll` 解析邀请链接，并调用 `node.PairWithPeerAddrs(ctx, addrs, code, certSHA256)`（或 `POST /api/v1/peers/pair`）完成双向认证。手动直连配对（`node.PairWithPeer`）支持直接输入裸 IP/主机名、`http://` / `https://` / `tcp://` URL、组网域名，或可由 `EasyTier MyGo` 应用网络助手解析的 `4x4` MyGo `NodeID`。
+2. 在设备 B 上将完整邀请传给 `node.PairWithPeer`，保留其中的身份约束。也支持手动地址、URL 和格式化设备标识。`PairWithPeerAddrs` 接收地址列表和预期指纹。
+3. 从发现卡片配对时，调用 `card.PairingIntent()` 保留旧版指纹提示。从 JSON 构造 `peer.PairingIntent` 时，从同一条观测复制 `source`、`nodeId`、`mygoNodeId`、`certSha256` 和 `networkId`，将 `peerAddr` 放入 `addresses`。局域网（`lan`）的网络标识留空，`assistant` 和 `easytier` 必须提供共享网络标识。用 `node.PreviewPairing` 预览单个地址，无需配对码。预览可补全缺失或仅含 16 位十六进制的证书提示。与对端核实应用标识及完整 SHA-256 指纹。编辑目标后须丢弃预览结果。
+4. 使用 `node.PairWithIntent` 提交已确认的配对意图和配对码。只有只读探测会并发竞争，配对码在选中的 TLS 连接上仅提交一次，全程共用 `peer.PairingTimeout` 时限。身份不符时重新选择。提交失败时先检查配对状态，再决定是否申请新邀请。
+
+`POST /api/v1/peers/pair` 接受旧式地址字段或 `intent`，两者互斥。预览时发送 `intent` 和 `preview=true`，省略 `code`。提交时发送返回的 `intent` 与 `code`，省略顶层地址和指纹字段。手动输入和旧邀请可省略身份字段。发现卡片在提交时必须提供应用标识与完整指纹。
 
 ### 三梯队端点选路与组网域名自动识别
 
-已配对节点将本机与远端地址过滤统一委托给 `MyGo-Network/netaddr`，自动剔除代理虚拟 TUN 网卡、本地化 Hyper-V/容器/虚拟机网桥、RFC 2544 Fake-IP 段（`198.18.0.0/15`）、`EasyTier MyGo` 融合哨兵地址（`100.100.100.1`、`100.100.100.2`、`100.100.100.53`、`fd4d:7947:6f00::/48`）、Android 蜂窝 CGNAT 接口（`rmnet`/`ccmni`）及裸组网 DNS 后缀（`et.net`、`<tailnet>.ts.net`、`mygo.internal`），并按严格三梯队维护端点：
+`PUT /api/v1/peers/{nodeID}/addresses` 只接受一个列表。`manualAddresses` 或 `addresses` 默认仅更新本机手动地址，空列表清空这些地址。只有同时提供 `addresses` 和 `replaceAll=true` 才替换所有路径。结构化端点须保留 `networkId`，它标识共享网络，与本机配置标识无关。地址过滤会排除代理接口、容器网桥、蜂窝适配器、合成地址与裸 DNS 域。
 
 | 梯队 | 地址来源 | 选路与更新行为 |
 |---|---|---|
 | **第一梯队（Tier 1）** | 本机手动覆盖地址（`node.SetPeerManualAddresses` / `PUT /api/v1/peers/{nodeID}/addresses`） | 在本机拥有最高拨号优先级，重新配对时自动保留 |
 | **第二梯队（Tier 2）** | 对端主动通告的手动地址（`node.SetPeerAdvertiseAddrs`） | 对端修改对外地址时通过 `POST /peer/v1/device/endpoints` 实时推送 |
-| **第三梯队（Tier 3）** | 自动识别的物理局域网 IP、经核验的 `<host>.local` mDNS、Tailscale `*.ts.net`、EasyTier `*.et.net`、内置独立 `no_tun` EasyTier 端点与 `EasyTier MyGo` 助手端点（`EndpointSourceBridge`） | 支持通过 `node.RefreshLocalEndpoints`（`POST /api/v1/peers/endpoints/refresh`）、助手实时推送与跨梯队自动故障切换刷新 |
+| **第三梯队（Tier 3）** | 自动发现的局域网和覆盖网络路径 | `node.RefreshLocalEndpoints`（`POST /api/v1/peers/endpoints/refresh`）刷新本机通告。主动发现对端使用 `node.RefreshDiscovery`。 |
 
 ### 异地组网：应用网络助手与内置独立 EasyTier
 
-调用 `node.StartNetwork(opts)` 后，节点以零后台轮询启用跨三通道的异地组网与统一设备发现（状态见 `node.NetworkStatus()` / `GET /api/v1/network/status`；Android 宿主在前后台切换 `OnShow`/`OnHide` 时调用 `node.SetForeground(fg)`，用户刷新设备列表时调用 `node.RefreshDiscovery(ctx)`）：
+调用 `node.StartNetwork(opts)` 后，通过 `node.NetworkStatus()`（`GET /api/v1/network/status`）和 `node.ListPeers().Discovered` 显示被动快照。读取卡片不会发起 DNS 探测或更新观测时间。前台显式刷新时调用 `node.RefreshDiscovery(ctx)`。应用隐藏时立即取消常规工作，获准传输可独立唤醒网络资源。
 
-- **`EasyTier MyGo` 应用网络助手（`node.SetUseAppAssistant` / `PUT /api/v1/network/assistant`，默认开启）**：由 `MyGo-Network/bridge.Manager` 统一驱动（Android `BackgroundSuspend` 在后台且无活跃传输租约满 15 秒后关闭 `OpWatch`、暂停独立 EasyTier 与局域网 mDNS 并回调 `Host.CloseBridge()` 解绑 `BridgeService` 以实现 0% 后台耗电；桌面端采用 `BackgroundPassiveInbound`），注册实际动态 mTLS 端口（`ServiceRegistration` 携带 `mygo_node_id`、`node_id`、`display_name`、`platform`、`cert_fp` 与 `cert_sha256`），在共享 EasyTier 与 Tailscale 网络中发现对端并合并至 `Node.ListPeers().Discovered` 与 `NetworkStatus.DiscoveredByNetwork`（`Source: "assistant"`），按 `4x4` `NodeID` 动态解析已配对节点（支持 `ResolveQuery{Refresh: true}`），在用户态 / Android Mode B 下经助手回环 SOCKS5 拨号出站、将助手转发的入站流直接注入 TLS 1.3 mTLS 监听器，并仅在活跃远端播放、文件同步或下载待发投递期间通过引用计数 `AcquireActivity` 持有唤醒租约。开启助手绝不抑制直连/自动同步地址通告：节点仍持续广播局域网 IP、`.local` mDNS、Tailscale/EasyTier 虚拟 IP 以及 `*.ts.net` / `*.et.net` 域名（且在二维码预算内优先于 `*.mygo.internal`），并照常接受未安装 `EasyTier MyGo` 的独立 Tailscale/EasyTier 已配对节点入站 mTLS 连接。
-- **内置独立 `no_tun` EasyTier（`node.UpsertEasyTierProfile`、`SetEasyTierProfileEnabled`、`DeleteEasyTierProfile`、`/api/v1/network/easytier/profiles`）**：通过 `peerdisc.FormatMeshHostname` 将 `(service, mygoNodeID, dynamicPort)` 编码进组网主机名。在 Windows、macOS 与 Linux（含无头 NAS）上，启用配置后经 `MyGo-Network/etcores` 按需下载并校验 `easytier-core v2.7.2`，以无特权 `--no-tun` 模式启动临时 `127.0.0.1` SOCKS5 代理与 `--tcp-whitelist` 转发，并通过 `ET_NETWORK_SECRET` 环境变量隔离密钥；在 Android 上，直接通过 `dlopen` 进程内运行随包内置的 16 KB 页对齐 `libeasytier_ffi.so`（`v2.7.2`，由 `tools/build_android_easytier.sh` 构建），启用 `no_tun = true`、`use_smoltcp = true`、临时回环 `socks5_proxy` 与 `tcp_whitelist` 入站转发，全程不占用系统 `VpnService`（`EasyTierCoreStatus.Bundled = true`）。全平台只写密钥均存于系统 `SecretStore` 或独立 `0600` 私有文件（绝不写入 `node.json` 或 SQLite），且 `MyGo-Network/arbitrator`（`Arbitrator.ManagerHook`）自动暂停（`delegatedToAssistant: true`）与 `EasyTier MyGo` 活跃网络拥有相同 `PublicNetID` 的内置配置，并在助手断连 3 秒防抖后自动接管恢复。
+- **应用网络助手** — `node.SetUseAppAssistant`（`PUT /api/v1/network/assistant`）控制实际监听端口注册、共享网络发现和用户态 SOCKS5 路由。转发入站连接仍须通过 mTLS 认证。局域网直连和独立覆盖网络路径可同时使用。
+- **内置独立 `no_tun` EasyTier（`node.UpsertEasyTierProfile`、`SetEasyTierProfileEnabled`、`DeleteEasyTierProfile`、`/api/v1/network/easytier/profiles`）**：通过 `peerdisc.FormatMeshHostname` 将 `(service, mygoNodeID, dynamicPort)` 编码进组网主机名。在 Windows、macOS 与 Linux（含无头 NAS）上，启用配置后经 `MyGo-Network/etcores` 按需下载并校验 `easytier-core v2.7.2`，以无特权 `--no-tun` 模式启动临时 `127.0.0.1` SOCKS5 代理与 `--tcp-whitelist` 转发，并通过 `ET_NETWORK_SECRET` 环境变量隔离密钥；在 Android 上，直接通过 `dlopen` 进程内运行随包内置的 16 KB 页对齐 `libeasytier_ffi.so`（`v2.7.2`，由 `tools/build_android_easytier.sh` 构建），启用 `no_tun = true`、`use_smoltcp = true`、临时回环 `socks5_proxy` 与 `tcp_whitelist` 入站转发，全程不占用系统 `VpnService`（`EasyTierCoreStatus.Bundled = true`）。全平台只写密钥均存于系统 `SecretStore` 或独立 `0600` 私有文件（绝不写入 `node.json` 或 SQLite）。重叠的配置可由助手接管，断连防抖后恢复。
 
 ### 配对默认授权与双向文件同步边界
 
@@ -195,7 +201,7 @@ page, err := node.QueryLibrary(ctx, core.LibraryQuery{
 配对生命周期与双向同步一致性保障：
 - **断点续传与双向实时进度**：拉取大文件时通过 `.part` 与 `.meta` 分片断点续传，经 `node.SyncProgress()`（`GET /api/v1/sync/progress`）输出收发双向实时吞吐与进度，并支持按 `(libraryID, peerID)` 调用 `node.CancelPeerLibrarySync`（`POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`）取消当前传输。
 - **绑定请求重试与取消**：对端离线导致绑定请求投递失败时会记录 `last_error`，既会在重连或同步周期自动补发，也可手动调用 `node.RetrySyncLibraryRequest` 或 `node.CancelSyncLibraryRequest`。
-- **双向解绑、对称移除与重配对重置**：将已绑定媒体库从 `sync` 降级回 `stream`（`node.UnlinkPeerLibrary` 或 `node.DowngradePeerAllSyncToStream`）会双向通知解绑并完整保留双方本地文件；`node.RevokePeer` 会先发送 `POST /peer/v1/unpair` 在线通知（离线节点后续收到经证书钉扎核验的 `403 peer_revoked` 后自动收敛清理）；重新配对握手则自动对称重置旧同步权限、游标、挂起操作与请求记录。
+- **解绑与移除配对** — `node.UnlinkPeerLibrary` 和 `node.DowngradePeerAllSyncToStream` 保留本地文件。`node.RevokePeer` 尝试发送经过认证的 `POST /peer/v1/unpair`。离线后自动移除须使用当前配对的钉扎证书重新确认。旧对端若只返回 `403 peer_revoked`，请与对端核实后在本机显式解除配对。重新配对会重置旧同步权限、请求、游标和延迟操作。
 
 ### 多节点备份与加密元数据导出包
 
@@ -221,7 +227,7 @@ Android 客户端通过两个 `//mygo:native` Kotlin 原生模块接入系统能
   - 枚举 `MediaCodecList` 中的 AV1/HEVC/H.264 8-bit 与 10-bit 硬件解码器（`Host.Decoders`），直接供 `resolver.ClientCaps` 选源使用。
   - 内嵌 AndroidX Media3 `ExoPlayerView` 原生视频视图，支持音轨/字幕切换、缓冲与进度回调、全屏沉浸式刘海延展（`Host.SetImmersive`）、仅作用于当前播放器的音量增益（`ExoPlayerView.SetVolume` 0–100%）以及仅作用于当前窗口的亮度调节（`Host.SystemBrightness`、`Host.SetWindowBrightness` 1–100%，传负值恢复跟随系统），全程无需申请修改系统设置权限。
   - 提供 Android 12+ Material You 动态取色（`Host.DynamicPalette`）、Jetpack Window 折叠屏铰链姿态监听（`Host.WatchPosture`）、Android Keystore 封装的 32 字节主密钥（`Host.MasterKey`）、生物识别与锁屏凭据认证（`Host.AuthenticateDevice`）以及 ZXing 相机二维码扫描（`Host.ScanQRCode`）。
-  - 提供跨应用 MyGo 网络桥接（`androidhost.RegisterNetworkBridge(host, onNodeIDChanged)`）：通过 `Host.ResolveNodeID`、`Host.WatchNodeID`、`Host.OpenBridgeFD`、`Host.CloseBridge` 与 `Host.LinkSnapshotsJSON` 注册 `MyGo-Network/nodeid`、`bridge`、`androidbridge.BridgeIdleSuspender` 与 `netaddr` 回调。内置 `AndroidManifest.xml` 导出 `${applicationId}.mygo.netid`（`MyGoIdentityProvider`，内置 `MyGoCertAllowlist.kt` 的四枚官方签名 SHA-256 指纹白名单，支持 10 分钟冷却缓存并以无锁、绑定本机 `ANDROID_ID` 的双向 `最早时间戳胜出` 协议收敛）并声明 `EasyTier MyGo` Binder IPC 所需的 `<queries>` 条目。请将 Activity 前后台事件转发至 `node.SetForeground(bool)`，使应用退入后台且无活跃传输满 15 秒时自动解绑 `BridgeService` 而活跃传输保持在线。请在 Android 宿主应用的自动备份规则（`android:fullBackupContent` / `android:dataExtractionRules`）中排除 `mygo_node_id.json` 与 `no_backup` 身份文件，防止换机恢复克隆其他设备的 `NodeID`。
+  - 提供跨应用 MyGo 网络桥接（`androidhost.RegisterNetworkBridge(host, onNodeIDChanged)`）：通过 `Host.ResolveNodeID`、`Host.WatchNodeID`、`Host.OpenBridgeFD`、`Host.CloseBridge` 与 `Host.LinkSnapshotsJSON` 注册 `MyGo-Network/nodeid`、`bridge`、`androidbridge.BridgeIdleSuspender` 与 `netaddr` 回调。内置 `AndroidManifest.xml` 导出 `${applicationId}.mygo.netid`（`MyGoIdentityProvider`，内置 `MyGoCertAllowlist.kt` 的四枚官方签名 SHA-256 指纹白名单，支持 10 分钟冷却缓存并以无锁、绑定本机 `ANDROID_ID` 的双向 `最早时间戳胜出` 协议收敛）并声明 `EasyTier MyGo` Binder IPC 所需的 `<queries>` 条目。请将 Activity 前后台事件转发至 `node.SetForeground(bool)`，以应用所配置的空闲策略。请在 Android 宿主应用的自动备份规则（`android:fullBackupContent` / `android:dataExtractionRules`）中排除 `mygo_node_id.json` 与 `no_backup` 身份文件，防止换机恢复克隆其他设备的 `NodeID`。
 - **`transferhost.NewHost()`**：
   - 提供非计费 Wi-Fi 状态监听（`Host.WiFi`、`Host.Watch`）、仅在本地下载活跃时展示的前台服务通知（`Host.Foreground`），以及基于 Storage Access Framework 持久化目录树授权的校验归档导出（`Host.ChooseTree`、`Host.Archive`）。
   - 统一全功能 Android 构建通过 `bash tools/build_android_aria2.sh` 与 `bash tools/build_android_easytier.sh` 将 16 KB 页对齐的 Bionic PIE `libaria2c.so` 与进程内 `libeasytier_ffi.so` 输出至 `MEDIA_JNI_LIBS`（或 `MEDIA_ARIA_JNI`，默认 `build/full/jniLibs`）打包。

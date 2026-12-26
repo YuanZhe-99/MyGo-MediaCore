@@ -92,7 +92,8 @@ func decodeBody(body io.Reader, dst any) error {
 	return nil
 }
 
-// Remote uses the host's existing mutually authenticated transport and selected peer address.
+// Remote uses the host's authenticated transport. Address seeds the request URL.
+// The transport owns path selection and must never replay a submitted operation.
 type Remote struct {
 	Client  *http.Client
 	Address string
@@ -300,7 +301,7 @@ func (q *Queue) Dispatch(ctx context.Context, peer string, r Request) (Task, err
 		return Task{}, e
 	}
 	if offered(targets, r.LibraryID) != nil {
-		targets, e = q.Refresh(ctx, peer)
+		targets, e = q.refreshForDispatch(ctx, peer)
 		if e != nil {
 			return Task{}, e
 		}
@@ -324,6 +325,16 @@ func (q *Queue) Dispatch(ctx context.Context, peer string, r Request) (Task, err
 		return Task{}, ErrConflict
 	}
 	return q.deliver(ctx, peer, r.RequestID)
+}
+
+// refreshForDispatch protects explicit target discovery without waking for UI refreshes.
+func (q *Queue) refreshForDispatch(ctx context.Context, peer string) ([]Target, error) {
+	ctx, finish, err := q.beginTransfer(ctx, "download-delegation")
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	return q.Refresh(ctx, peer)
 }
 
 // Pending identifies the destination of an undelivered task without revealing its contents.
@@ -369,6 +380,11 @@ func (q *Queue) deliver(ctx context.Context, peer, id string) (Task, error) {
 	if e != nil {
 		return Task{}, e
 	}
+	ctx, finish, e := q.beginTransfer(ctx, "download-delegation")
+	if e != nil {
+		return t, e
+	}
+	defer finish()
 	targets, e := q.Refresh(ctx, peer)
 	if errors.Is(e, ErrOffline) {
 		return t, nil

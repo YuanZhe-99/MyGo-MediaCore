@@ -27,4 +27,7 @@ jobs:
       - run: go test -race -timeout=45m ./...
       - run: CGO_ENABLED=0 go test ./...
       - run: go run ./tools/checkdocs
+      - name: Verify Android bridge templates
+        shell: pwsh
+        run: ./tools/check-androidbridge.ps1 -NetworkRoot (go list -m -f '{{.Dir}}' github.com/YuanZhe-99/MyGo-Network)
       - run: go tool mygo vet .

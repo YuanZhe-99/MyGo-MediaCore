@@ -417,7 +417,11 @@ func ApplyMirrorDelete(ctx context.Context, store *storage.Store, localID peer.I
 	for _, c := range cands {
 		allowed[c.CopyID] = c
 	}
-	cli := peer.NewPinnedHTTPClient(localID, targetPeer.CertSHA256, 30*time.Second)
+	cli, addr, err := backupClient(localID, targetPeer, 30*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer cli.CloseIdleConnections()
 	trashed := 0
 	for _, cid := range copyIDs {
 		cp, ok := allowed[cid]
@@ -425,7 +429,8 @@ func ApplyMirrorDelete(ctx context.Context, store *storage.Store, localID peer.I
 			continue
 		}
 		payload, _ := json.Marshal(map[string]any{"copyId": cp.CopyID, "originFileId": cp.SrcFileID})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+targetPeer.Address+"/peer/v1/backup/trash/"+string(cp.RemoteFileID), bytes.NewReader(payload))
+		delete(allowed, cid)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/peer/v1/backup/trash/"+string(cp.RemoteFileID), bytes.NewReader(payload))
 		if err != nil {
 			return trashed, err
 		}
@@ -471,9 +476,13 @@ func ArchiveFileToPeer(ctx context.Context, store *storage.Store, localID peer.I
 			}
 		}
 	}
-	cli := peer.NewPinnedHTTPClient(localID, targetPeer.CertSHA256, 5*time.Minute)
+	cli, addr, err := backupClient(localID, targetPeer, 5*time.Minute)
+	if err != nil {
+		return "", "", err
+	}
+	defer cli.CloseIdleConnections()
 	tid := deterministicTransferID("archive:"+string(mf.FileID), hash)
-	remoteFileID, _, err := uploadAndCommit(ctx, cli, targetPeer.Address, "", tid, absPath, 0, commitRequest{
+	remoteFileID, _, err := uploadAndCommit(ctx, cli, addr, "", tid, absPath, 0, commitRequest{
 		MediaID:      mf.MediaID,
 		EditionID:    mf.EditionID,
 		OriginFileID: mf.FileID,
@@ -497,7 +506,7 @@ func ArchiveFileToPeer(ctx context.Context, store *storage.Store, localID peer.I
 	}
 	// Independently confirm the archived file's live SHA-256 on the target node
 	// before allowing the caller to remove or replace the local original.
-	vReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+targetPeer.Address+"/peer/v1/backup/verify/"+string(remoteFileID), nil)
+	vReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+"/peer/v1/backup/verify/"+string(remoteFileID), nil)
 	if err != nil {
 		return "", "", err
 	}

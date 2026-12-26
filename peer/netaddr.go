@@ -2,9 +2,8 @@ package peer
 
 import (
 	"context"
+	"errors"
 	"net"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,9 +18,6 @@ const (
 	TailscaleQuad100Addr = netaddr.TailscaleQuad100Addr
 	// EasyTierMagicDNSAddr is EasyTier's default device-local MagicDNS resolver.
 	EasyTierMagicDNSAddr = netaddr.EasyTierMagicDNSAddr
-
-	maxAdvertisedEndpoints = 16
-	localEndpointCacheTTL  = 2 * time.Minute
 )
 
 // ErrFakeIPBlocked reports that a peer hostname resolved exclusively to a
@@ -40,58 +36,32 @@ type AdvertisedEndpoint struct {
 	NetworkID string `json:"networkId,omitempty"`
 }
 
-// netInterfaceSnapshot is an immutable snapshot of one OS network interface
-// used for deterministic cross-platform filtering and unit tests.
-type netInterfaceSnapshot struct {
-	Name      string
-	Flags     net.Flags
-	HasHWAddr bool
-	Cellular  bool
-	Addrs     []net.IPNet
-}
-
 // MeshProbeResult carries verified local overlay and mDNS domain discoveries.
-type MeshProbeResult struct {
-	TailscaleIPs     map[string]bool
-	EasyTierIPs      map[string]bool
-	TailscaleDomains []string
-	EasyTierDomains  []string
-	MDNSHostname     string
-}
+type MeshProbeResult netaddr.MeshProbeResult
 
+// overlayDialMatch binds proxy selection and DNS to the same manager generation.
 type overlayDialMatch struct {
+	generation context.Context
+	runner     *standaloneRunner
+	err        error
 	opener     dialer.ProxyConnOpener
 	hubDNSAddr string
 	resolvedIP string
 	forceProxy bool
 }
 
-type overlayDialMatcher interface {
-	matchOverlayDial(host string) (overlayDialMatch, bool)
-	hubDNSAddress() string
-}
-
 var (
-	netProbeMu            sync.RWMutex
-	tailscaleDNSServer    = TailscaleQuad100Addr
-	easyTierDNSServer     = EasyTierMagicDNSAddr
-	dnsOverrideActive     bool
-	systemLookupIPFn      = defaultSystemLookupIP
-	tailscaleCLIProbeFn   func(context.Context) (string, []string)
-	easyTierCLIProbeFn    func(context.Context) (string, []string)
-	localMDNSHostnameFn   func(context.Context) string
-	localInterfacesSnapFn func() ([]netInterfaceSnapshot, error)
+	netProbeMu         sync.RWMutex
+	tailscaleDNSServer = TailscaleQuad100Addr
+	easyTierDNSServer  = EasyTierMagicDNSAddr
+	systemLookupIPFn   = netaddr.LookupSystemIP
 
 	overlayRoutersMu sync.RWMutex
-	overlayRouters   []overlayDialMatcher
-
-	localCacheMu        sync.Mutex
-	localCacheKey       string
-	localCacheAt        time.Time
-	localCacheEndpoints []AdvertisedEndpoint
+	overlayRouters   []*NetworkManager
 )
 
-func registerOverlayMatcher(m overlayDialMatcher) {
+// registerOverlayMatcher registers a started manager for unscoped compatibility calls.
+func registerOverlayMatcher(m *NetworkManager) {
 	if m == nil {
 		return
 	}
@@ -106,7 +76,8 @@ func registerOverlayMatcher(m overlayDialMatcher) {
 	overlayRoutersMu.Unlock()
 }
 
-func unregisterOverlayMatcher(m overlayDialMatcher) {
+// unregisterOverlayMatcher withdraws the exact owner before waiting for shutdown.
+func unregisterOverlayMatcher(m *NetworkManager) {
 	if m == nil {
 		return
 	}
@@ -120,67 +91,28 @@ func unregisterOverlayMatcher(m overlayDialMatcher) {
 	overlayRoutersMu.Unlock()
 }
 
-func matchActiveOverlayDial(host string) (overlayDialMatch, bool) {
+// onlyNetworkManager restricts legacy implicit routing to a single active owner.
+func onlyNetworkManager() *NetworkManager {
 	overlayRoutersMu.RLock()
 	defer overlayRoutersMu.RUnlock()
-	for _, m := range overlayRouters {
-		if res, ok := m.matchOverlayDial(host); ok {
-			return res, true
-		}
+	if len(overlayRouters) == 1 {
+		return overlayRouters[0]
 	}
-	return overlayDialMatch{}, false
+	return nil
 }
 
-func activeOverlayHubDNS() string {
-	overlayRoutersMu.RLock()
-	defer overlayRoutersMu.RUnlock()
-	for _, m := range overlayRouters {
-		if dns := strings.TrimSpace(m.hubDNSAddress()); dns != "" {
-			return dns
-		}
-	}
-	return ""
-}
-
-func defaultSystemLookupIP(ctx context.Context, host string) ([]net.IP, error) {
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]net.IP, 0, len(addrs))
-	for _, a := range addrs {
-		if a.IP != nil {
-			out = append(out, a.IP)
-		}
-	}
-	return out, nil
-}
-
-// InvalidateLocalEndpointCache clears the cached local interface and domain
-// discovery snapshot so the next call re-probes immediately.
+// InvalidateLocalEndpointCache revokes both system lookups and generation-bound probes on link changes.
 func InvalidateLocalEndpointCache() {
 	netaddr.InvalidateLocalCache()
-	localCacheMu.Lock()
-	localCacheKey = ""
-	localCacheAt = time.Time{}
-	localCacheEndpoints = nil
-	localCacheMu.Unlock()
-}
-
-func toNetAddrSnapshots(ifaces []netInterfaceSnapshot) []netaddr.InterfaceSnapshot {
-	out := make([]netaddr.InterfaceSnapshot, 0, len(ifaces))
-	for _, iface := range ifaces {
-		out = append(out, netaddr.InterfaceSnapshot{
-			Name:      iface.Name,
-			Flags:     iface.Flags,
-			HasHWAddr: iface.HasHWAddr,
-			Cellular:  iface.Cellular,
-			Addrs:     iface.Addrs,
-		})
+	overlayRoutersMu.RLock()
+	list := append([]*NetworkManager(nil), overlayRouters...)
+	overlayRoutersMu.RUnlock()
+	for _, m := range list {
+		m.InvalidateDiscovery()
 	}
-	return out
 }
 
+// fromNetAddrAdvertised preserves the advertised network scope.
 func fromNetAddrAdvertised(in []netaddr.AdvertisedEndpoint) []AdvertisedEndpoint {
 	if len(in) == 0 {
 		return nil
@@ -197,6 +129,7 @@ func fromNetAddrAdvertised(in []netaddr.AdvertisedEndpoint) []AdvertisedEndpoint
 	return out
 }
 
+// toNetAddrAdvertised passes wire evidence to the shared validator.
 func toNetAddrAdvertised(in []AdvertisedEndpoint) []netaddr.AdvertisedEndpoint {
 	if len(in) == 0 {
 		return nil
@@ -213,6 +146,7 @@ func toNetAddrAdvertised(in []AdvertisedEndpoint) []netaddr.AdvertisedEndpoint {
 	return out
 }
 
+// toNetAddrEndpoints projects stored paths for explicit diagnostics.
 func toNetAddrEndpoints(in []storage.PeerEndpoint) []netaddr.Endpoint {
 	if len(in) == 0 {
 		return nil
@@ -220,7 +154,7 @@ func toNetAddrEndpoints(in []storage.PeerEndpoint) []netaddr.Endpoint {
 	out := make([]netaddr.Endpoint, 0, len(in))
 	for _, ep := range in {
 		out = append(out, netaddr.Endpoint{
-			Addr:           ep.Addr,
+			Addr: ep.Addr, NetworkID: ep.NetworkID,
 			Kind:           ep.Kind,
 			Source:         ep.Source,
 			Reachable:      ep.Reachable,
@@ -231,6 +165,7 @@ func toNetAddrEndpoints(in []storage.PeerEndpoint) []netaddr.Endpoint {
 	return out
 }
 
+// fromNetAddrEndpoints normalizes validated paths for storage.
 func fromNetAddrEndpoints(in []netaddr.Endpoint) []storage.PeerEndpoint {
 	if len(in) == 0 {
 		return nil
@@ -238,7 +173,7 @@ func fromNetAddrEndpoints(in []netaddr.Endpoint) []storage.PeerEndpoint {
 	out := make([]storage.PeerEndpoint, 0, len(in))
 	for _, ep := range in {
 		out = append(out, storage.PeerEndpoint{
-			Addr:           ep.Addr,
+			Addr: ep.Addr, NetworkID: ep.NetworkID,
 			Kind:           ep.Kind,
 			Source:         ep.Source,
 			Reachable:      ep.Reachable,
@@ -247,20 +182,6 @@ func fromNetAddrEndpoints(in []netaddr.Endpoint) []storage.PeerEndpoint {
 		})
 	}
 	return storage.NormalizePeerEndpoints(out)
-}
-
-// classifyInterfaces delegates interface filtering (proxy TUN adapters,
-// Fake-IP/Fusion-sentinel/reserved ranges, cellular carrier CGNAT adapters, and
-// local VM/container bridges) and endpoint ranking to MyGo-Network/netaddr.
-func classifyInterfaces(ifaces []netInterfaceSnapshot, port string, mesh MeshProbeResult) []AdvertisedEndpoint {
-	eps := netaddr.ClassifyInterfaces(toNetAddrSnapshots(ifaces), port, netaddr.MeshProbeResult{
-		TailscaleIPs:     mesh.TailscaleIPs,
-		EasyTierIPs:      mesh.EasyTierIPs,
-		TailscaleDomains: mesh.TailscaleDomains,
-		EasyTierDomains:  mesh.EasyTierDomains,
-		MDNSHostname:     mesh.MDNSHostname,
-	})
-	return fromNetAddrAdvertised(eps)
 }
 
 // LookupPTRAt executes a bounded pure-Go reverse DNS (PTR) lookup against a
@@ -282,270 +203,22 @@ func detectAdvertiseEndpoints(port string) []AdvertisedEndpoint {
 	return detectAdvertiseEndpointsWithBridge(port, nil)
 }
 
-func detectAdvertiseEndpointsWithBridge(port string, hubStatus *bridge.Status) []AdvertisedEndpoint {
-	netProbeMu.RLock()
-	snapFn := localInterfacesSnapFn
-	override := dnsOverrideActive
-	netProbeMu.RUnlock()
-
-	if snapFn == nil && !override {
-		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-		defer cancel()
-		return fromNetAddrAdvertised(netaddr.DetectLocalEndpoints(ctx, port, hubStatus))
+// detectAdvertiseEndpointsWithBridge projects interface and bridge snapshots without probing names.
+func detectAdvertiseEndpointsWithBridge(port string, hub *bridge.Status) []AdvertisedEndpoint {
+	if hub != nil {
+		st := *hub
+		st.Networks = append([]bridge.NetworkStatus(nil), hub.Networks...)
+		for i := range st.Networks {
+			st.Networks[i].ID = st.Networks[i].PublicNetID
+		}
+		hub = &st
 	}
-
-	var ifaces []netInterfaceSnapshot
-	var err error
-	if snapFn != nil {
-		ifaces, err = snapFn()
-	} else {
-		ifaces, err = snapshotLocalInterfaces()
-	}
-	if err != nil {
-		return fromNetAddrAdvertised(netaddr.MergeBridgeStatus(nil, port, hubStatus))
-	}
-
-	fp := interfaceFingerprint(ifaces, port)
-	localCacheMu.Lock()
-	var base []AdvertisedEndpoint
-	if localCacheKey == fp && time.Since(localCacheAt) < localEndpointCacheTTL && localCacheEndpoints != nil {
-		base = append([]AdvertisedEndpoint(nil), localCacheEndpoints...)
-	}
-	localCacheMu.Unlock()
-
-	if base == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-		defer cancel()
-		mesh := probeLocalMeshDomains(ctx, ifaces)
-		base = classifyInterfaces(ifaces, port, mesh)
-
-		localCacheMu.Lock()
-		localCacheKey = fp
-		localCacheAt = time.Now()
-		localCacheEndpoints = append([]AdvertisedEndpoint(nil), base...)
-		localCacheMu.Unlock()
-	}
-	return fromNetAddrAdvertised(netaddr.MergeBridgeStatus(toNetAddrAdvertised(base), port, hubStatus))
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	return fromNetAddrAdvertised(netaddr.DetectLocalEndpoints(ctx, port, hub))
 }
 
-func snapshotLocalInterfaces() ([]netInterfaceSnapshot, error) {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]netInterfaceSnapshot, 0, len(ifaces))
-	for _, iface := range ifaces {
-		rawAddrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		var nets []net.IPNet
-		for _, a := range rawAddrs {
-			if ipNet, ok := a.(*net.IPNet); ok && ipNet != nil && ipNet.IP != nil {
-				nets = append(nets, *ipNet)
-			}
-		}
-		out = append(out, netInterfaceSnapshot{
-			Name:      iface.Name,
-			Flags:     iface.Flags,
-			HasHWAddr: len(iface.HardwareAddr) > 0,
-			Cellular:  netaddr.IsCellularInterfaceName(iface.Name),
-			Addrs:     nets,
-		})
-	}
-	return out, nil
-}
-
-func interfaceFingerprint(ifaces []netInterfaceSnapshot, port string) string {
-	var parts []string
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		for _, n := range iface.Addrs {
-			if v4 := n.IP.To4(); v4 != nil {
-				ones, _ := n.Mask.Size()
-				parts = append(parts, iface.Name+"|"+v4.String()+"/"+string(rune('0'+ones)))
-			}
-		}
-	}
-	sort.Strings(parts)
-	return port + "::" + strings.Join(parts, ";")
-}
-
-func probeLocalMeshDomains(ctx context.Context, ifaces []netInterfaceSnapshot) MeshProbeResult {
-	res := MeshProbeResult{
-		TailscaleIPs: map[string]bool{},
-		EasyTierIPs:  map[string]bool{},
-	}
-	netProbeMu.RLock()
-	tsDNS := tailscaleDNSServer
-	etDNS := easyTierDNSServer
-	lookupIP := systemLookupIPFn
-	tsCLI := tailscaleCLIProbeFn
-	etCLI := easyTierCLIProbeFn
-	mdnsHostFn := localMDNSHostnameFn
-	override := dnsOverrideActive
-	netProbeMu.RUnlock()
-
-	lanIPs := map[string]bool{}
-	var cgnatIPs []string
-	var virtualIPs []string
-	hasTailscaleHint := override
-	hasEasyTierHint := override
-
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		lower := strings.ToLower(strings.TrimSpace(iface.Name))
-		if netaddr.IsProxyTUNName(lower) || netaddr.IsLocalVirtualBridgeName(lower) || iface.Cellular || netaddr.IsCellularInterfaceName(lower) {
-			continue
-		}
-		p2p := (iface.Flags&net.FlagPointToPoint != 0 && iface.Flags&net.FlagBroadcast == 0 && !iface.HasHWAddr) ||
-			strings.HasPrefix(lower, "utun") || strings.HasPrefix(lower, "tun") || strings.Contains(lower, "wintun")
-		if strings.Contains(lower, "tailscale") {
-			hasTailscaleHint = true
-		}
-		if strings.Contains(lower, "easytier") || strings.HasPrefix(lower, "et_") || strings.HasPrefix(lower, "et-") || p2p {
-			hasEasyTierHint = true
-		}
-		for _, ipNet := range iface.Addrs {
-			ip := ipNet.IP.To4()
-			if ip == nil || ip.IsLoopback() || netaddr.IsInvalidProxyOrReservedIP(ip) {
-				continue
-			}
-			s := ip.String()
-			if netaddr.IsCGNATIP(ip) {
-				cgnatIPs = append(cgnatIPs, s)
-				hasTailscaleHint = true
-				virtualIPs = append(virtualIPs, s)
-			} else if p2p {
-				ones, bits := ipNet.Mask.Size()
-				if !(bits == 32 && ones >= 30) && !(bits == 32 && ones >= 28 && ip[0] == 172 && ip[1] == 19) {
-					virtualIPs = append(virtualIPs, s)
-				}
-			} else if ip.IsPrivate() {
-				lanIPs[s] = true
-			}
-		}
-	}
-
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-
-	if hasTailscaleHint && len(cgnatIPs) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			foundTS := false
-			for _, ip := range cgnatIPs {
-				names, err := LookupPTRAt(ctx, tsDNS, ip)
-				if err != nil {
-					continue
-				}
-				for _, name := range names {
-					if strings.HasSuffix(name, ".ts.net") {
-						mu.Lock()
-						res.TailscaleIPs[ip] = true
-						res.TailscaleDomains = appendUniqueString(res.TailscaleDomains, name)
-						mu.Unlock()
-						foundTS = true
-					}
-				}
-			}
-			if !foundTS && tsCLI != nil {
-				if domain, ips := tsCLI(ctx); domain != "" || len(ips) > 0 {
-					mu.Lock()
-					for _, ip := range ips {
-						res.TailscaleIPs[ip] = true
-					}
-					if domain != "" {
-						res.TailscaleDomains = appendUniqueString(res.TailscaleDomains, domain)
-					}
-					mu.Unlock()
-				}
-			}
-		}()
-	}
-
-	if hasEasyTierHint && len(virtualIPs) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			foundET := false
-			for _, ip := range virtualIPs {
-				names, err := LookupPTRAt(ctx, etDNS, ip)
-				if err != nil {
-					continue
-				}
-				for _, name := range names {
-					if !strings.HasSuffix(name, ".ts.net") && !strings.HasSuffix(name, ".local") {
-						mu.Lock()
-						res.EasyTierIPs[ip] = true
-						res.EasyTierDomains = appendUniqueString(res.EasyTierDomains, name)
-						mu.Unlock()
-						foundET = true
-					}
-				}
-			}
-			if !foundET && etCLI != nil {
-				if domain, ips := etCLI(ctx); domain != "" || len(ips) > 0 {
-					mu.Lock()
-					for _, ip := range ips {
-						res.EasyTierIPs[ip] = true
-					}
-					if domain != "" {
-						res.EasyTierDomains = appendUniqueString(res.EasyTierDomains, domain)
-					}
-					mu.Unlock()
-				}
-			}
-		}()
-	}
-
-	if len(lanIPs) > 0 && mdnsHostFn != nil && lookupIP != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			cand := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(mdnsHostFn(ctx)), "."))
-			if cand == "" || !strings.HasSuffix(cand, ".local") {
-				return
-			}
-			lctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
-			defer cancel()
-			ips, err := lookupIP(lctx, cand)
-			if err != nil {
-				return
-			}
-			for _, ip := range ips {
-				if v4 := ip.To4(); v4 != nil && !netaddr.IsFakeIP(v4) && !netaddr.IsInvalidProxyOrReservedIP(v4) && lanIPs[v4.String()] {
-					mu.Lock()
-					res.MDNSHostname = cand
-					mu.Unlock()
-					return
-				}
-			}
-		}()
-	}
-
-	wg.Wait()
-	return res
-}
-
-func appendUniqueString(list []string, val string) []string {
-	for _, x := range list {
-		if strings.EqualFold(x, val) {
-			return list
-		}
-	}
-	return append(list, val)
-}
-
-// FilterRemoteEndpoints converts a peer's advertised endpoints into sanitized
-// storage.PeerEndpoint entries via MyGo-Network/netaddr, discarding proxy
-// Fake-IP, EasyTier MyGo Fusion sentinels, reserved ranges, non-loopback
-// self-IP collisions, and remote loopback entries unless allowLoopback is true.
+// FilterRemoteEndpoints applies shared address and loopback validation.
 func FilterRemoteEndpoints(in []AdvertisedEndpoint, allowLoopback bool) []storage.PeerEndpoint {
 	filtered := netaddr.FilterRemoteEndpoints(toNetAddrAdvertised(in), netaddr.FilterOptions{
 		AllowLoopback: allowLoopback,
@@ -554,158 +227,38 @@ func FilterRemoteEndpoints(in []AdvertisedEndpoint, allowLoopback bool) []storag
 	return fromNetAddrEndpoints(filtered)
 }
 
-func filterRemoteEndpointsWithLocalIPs(in []AdvertisedEndpoint, allowLoopback bool, localIPs map[string]bool) []storage.PeerEndpoint {
-	filtered := netaddr.FilterRemoteEndpoints(toNetAddrAdvertised(in), netaddr.FilterOptions{
-		AllowLoopback: allowLoopback,
-		LocalIPs:      localIPs,
-		DefaultPort:   storage.DefaultPeerPort,
-	})
-	return fromNetAddrEndpoints(filtered)
-}
-
-// EnrichPeerEndpointsByLocalPTR checks this host's local Tailscale
-// (100.100.100.100:53), EasyTier (100.100.100.101:53), and any active Hub DNS
-// server for reverse PTR names of remote peer IP endpoints, verifying forward A
-// resolution matches before appending local_ptr domain endpoints.
+// EnrichPeerEndpointsByLocalPTR runs an explicit, forward-confirmed diagnostic only.
 func EnrichPeerEndpointsByLocalPTR(ctx context.Context, eps []storage.PeerEndpoint) []storage.PeerEndpoint {
-	if len(eps) == 0 {
-		return nil
+	if ctx == nil || len(eps) == 0 {
+		return eps
 	}
-	netProbeMu.RLock()
-	tsDNS := tailscaleDNSServer
-	etDNS := easyTierDNSServer
-	override := dnsOverrideActive
-	netProbeMu.RUnlock()
-
-	hubDNS := activeOverlayHubDNS()
-	if !override {
-		var extra []string
-		if hubDNS != "" {
-			extra = append(extra, hubDNS)
+	var dns []string
+	if m := onlyNetworkManager(); m != nil {
+		if !m.allowActive() {
+			return eps
 		}
-		return fromNetAddrEndpoints(netaddr.EnrichEndpointsByLocalPTR(ctx, toNetAddrEndpoints(eps), extra...))
-	}
-
-	// Deterministic test override path using custom mock MagicDNS ports.
-	out := append([]storage.PeerEndpoint(nil), eps...)
-	var added []storage.PeerEndpoint
-	for i := range out {
-		ep := &out[i]
-		host, port, err := net.SplitHostPort(storage.NormalizePeerAddress(ep.Addr))
-		if err != nil {
-			continue
-		}
-		ip := net.ParseIP(host)
-		if ip == nil {
-			continue
-		}
-		v4 := ip.To4()
-		if v4 == nil || v4.IsLoopback() || netaddr.IsInvalidProxyOrReservedIP(v4) {
-			continue
-		}
-		ipStr := v4.String()
-
-		tryPTR := func(dnsAddr, kind string, suffixCheck func(string) bool) bool {
-			names, err := LookupPTRAt(ctx, dnsAddr, ipStr)
-			if err != nil {
-				return false
-			}
-			for _, fqdn := range names {
-				if !suffixCheck(fqdn) {
-					continue
-				}
-				fwdIPs, ferr := LookupHostAt(ctx, dnsAddr, fqdn)
-				if ferr != nil {
-					continue
-				}
-				matched := false
-				for _, fi := range fwdIPs {
-					if fv4 := fi.To4(); fv4 != nil && fv4.String() == ipStr {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-				if ep.Source != storage.EndpointSourcePeerManual {
-					ep.Kind = kind
-				}
-				added = append(added, storage.PeerEndpoint{
-					Addr:   net.JoinHostPort(fqdn, port),
-					Kind:   kind,
-					Source: storage.EndpointSourceLocalPTR,
-				})
-				return true
-			}
-			return false
-		}
-
-		if netaddr.IsCGNATIP(v4) {
-			if tryPTR(tsDNS, storage.EndpointKindTailscale, func(d string) bool { return strings.HasSuffix(d, ".ts.net") }) {
-				continue
-			}
-		}
-		if v4.IsPrivate() || netaddr.IsCGNATIP(v4) {
-			_ = tryPTR(etDNS, storage.EndpointKindEasyTier, func(d string) bool {
-				return !strings.HasSuffix(d, ".ts.net") && !strings.HasSuffix(d, ".local")
-			})
+		if st := m.BridgeStatus(); st != nil && st.DNSAddr != "" {
+			dns = append(dns, st.DNSAddr)
 		}
 	}
-	if len(added) == 0 {
-		return out
-	}
-	return storage.NormalizePeerEndpoints(append(out, added...))
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return fromNetAddrEndpoints(netaddr.EnrichEndpointsByLocalPTR(ctx, toNetAddrEndpoints(eps), dns...))
 }
 
-// peerDialContext returns a DialContext function backed by MyGo-Network/dialer
-// that blocks proxy Fake-IPs (198.18.0.0/15), transparently falls back to Hub
-// DNS / Tailscale Quad100 / EasyTier MagicDNS, and routes overlay targets
-// through active EasyTier MyGo userspace SOCKS5 or standalone no_tun EasyTier
-// SOCKS5 proxies when needed.
-func peerDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	if base == nil {
-		base = &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
-	}
+// peerDialContext preserves legacy address-only calls and honors an explicit manager and network scope.
+func peerDialContext(base *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return base.DialContext(ctx, network, addr)
+		route, _ := ctx.Value(peerRouteKey{}).(peerRoute)
+		m := route.manager
+		if m == nil {
+			m = onlyNetworkManager()
 		}
-		// Loopback targets (including local test servers) always dial directly.
-		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			if netaddr.IsEasyTierSentinelIP(ip) {
-				return nil, ErrFakeIPBlocked
-			}
-			return base.DialContext(ctx, network, addr)
+		if m == nil && route.endpoint.NetworkID != "" {
+			return nil, errors.New("peer: scoped network unavailable")
 		}
-		if strings.EqualFold(host, "localhost") {
-			return base.DialContext(ctx, network, addr)
-		}
-
-		netProbeMu.RLock()
-		lookupIP := systemLookupIPFn
-		tsDNS := tailscaleDNSServer
-		etDNS := easyTierDNSServer
-		netProbeMu.RUnlock()
-
-		cfg := dialer.Config{
-			Base:             base,
-			HubDNSAddr:       activeOverlayHubDNS(),
-			TailscaleDNSAddr: tsDNS,
-			EasyTierDNSAddr:  etDNS,
-			SystemLookupIP:   lookupIP,
-		}
-		if match, ok := matchActiveOverlayDial(host); ok {
-			cfg.OpenProxyConn = match.opener
-			if match.hubDNSAddr != "" {
-				cfg.HubDNSAddr = match.hubDNSAddr
-			}
-			cfg.ForceProxy = match.forceProxy
-			if match.resolvedIP != "" {
-				addr = net.JoinHostPort(match.resolvedIP, port)
-			}
-		}
-		return dialer.New(cfg).DialContext(ctx, network, addr)
+		ep := route.endpoint
+		ep.Addr = addr
+		return m.dialEndpoint(ctx, network, ep, base)
 	}
 }

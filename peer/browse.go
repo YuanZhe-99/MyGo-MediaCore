@@ -72,13 +72,13 @@ func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
 
 // BrowseMetadata requests bounded, on-demand keys over the same pinned channel as other metadata.
 func BrowseMetadata(ctx context.Context, local Identity, p storage.PairedPeer, in BrowseRequest) (BrowseResult, error) {
-	cli := NewPinnedHTTPClient(local, p.CertSHA256, 6*time.Second)
+	cli := NewPeerHTTPClient(local, p, nil, 6*time.Second)
 	defer cli.CloseIdleConnections()
 	b, err := json.Marshal(in)
 	if err != nil {
 		return BrowseResult{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+p.Address+"/peer/v1/metadata/browse", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+peerAddress(p)+"/peer/v1/metadata/browse", bytes.NewReader(b))
 	if err != nil {
 		return BrowseResult{}, err
 	}

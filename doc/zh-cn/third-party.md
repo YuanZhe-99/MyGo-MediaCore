@@ -12,6 +12,7 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）采用 **AGPL-3.0-only
 | `github.com/YuanZhe-99/MyGo-Network` | MIT | 统一 `4x4` `NodeID`、`mygo-netbridge/v1` 应用网络助手客户端、去重仲裁、按需 EasyTier 核心缓存、端点净化、覆盖网 SOCKS5 拨号与 Android 桥接辅助 |
 | `github.com/YuanZhe-99/MyGo-Helper` | MIT | 由 `MyGo-Network` 传递使用的原子文件系统与认证本机 IPC 工具 |
 | `modernc.org/sqlite` | BSD-3-Clause | 支撑 `catalog.db`、`media.db` 与 `userdata.db` 的纯 Go SQLite 驱动 |
+| `github.com/fsnotify/fsnotify` v1.8.0 | BSD-3-Clause | `watcher` 直接依赖，用于接收文件系统事件 |
 | `github.com/ulikunitz/xz` | BSD-3-Clause | 用于 Linux 桌面端按需解压托管 FFmpeg `.tar.xz` 归档的纯 Go 解压库 |
 | `golang.org/x/sys`、`golang.org/x/text`、Go 标准库 | BSD-3-Clause | 底层系统调用（原子防覆盖重命名、内核文件锁）与 Unicode 规范化处理 |
 

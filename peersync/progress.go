@@ -55,6 +55,9 @@ type TransferProgress struct {
 	Percent               int                `json:"percent"`
 	StartedAt             time.Time          `json:"startedAt,omitempty"`
 	UpdatedAt             time.Time          `json:"updatedAt,omitempty"`
+	// Keep the last send completion distinct for in-process subscribers even
+	// when the clock and byte counts have not advanced. Never sent on the wire.
+	retained bool
 }
 
 type transferKey struct {
@@ -169,8 +172,24 @@ func computeProgressPercent(p TransferProgress) int {
 	return -1
 }
 
-// ActiveTransfers returns a sorted, privacy-safe snapshot of all currently
-// active inbound (receiving) and outbound (sending) sync transfers.
+// HasActiveTransfer reports whether a receive pass or an outbound chunk is
+// running. A send row retained between requests does not count as activity.
+func (e *Engine) HasActiveTransfer() bool {
+	e.progressMu.Lock()
+	defer e.progressMu.Unlock()
+	if e.closed {
+		return false
+	}
+	for key, lt := range e.transfers {
+		if lt.inFlight > 0 || (key.direction == TransferDirectionReceive && lt.snap.Phase != TransferPhasePaused) {
+			return true
+		}
+	}
+	return false
+}
+
+// ActiveTransfers returns privacy-safe display progress, including recently
+// idle sends. Use HasActiveTransfer for power management.
 // Returns: slice of TransferProgress sorted by library, peer, and direction.
 func (e *Engine) ActiveTransfers() []TransferProgress {
 	e.progressMu.Lock()
@@ -202,6 +221,7 @@ func (e *Engine) snapshotTransfersLocked(now time.Time) []TransferProgress {
 			continue
 		}
 		cp := lt.snap
+		cp.retained = k.direction == TransferDirectionSend && lt.inFlight == 0
 		if cp.TotalFiles > 0 {
 			rem := cp.TotalFiles - cp.CompletedFiles
 			if rem < 0 {

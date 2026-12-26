@@ -28,6 +28,7 @@ type DownloadService struct {
 	node      *Node
 	mu        sync.Mutex
 	started   bool
+	starting  *downloadStart
 	replaying map[identity.NodeID]bool
 }
 
@@ -39,7 +40,8 @@ func (n *Node) newDownloads() *DownloadService {
 	}
 	offline := filepath.Join(state, "cache", "offline")
 	q := n.store.NewDownloadQueue(download.Host{
-		StateDir: state, Staging: domain.Hidden("staging"),
+		BeginTransfer: n.BeginNetworkTask,
+		StateDir:      state, Staging: domain.Hidden("staging"),
 		Libraries: func(ctx context.Context, caller string) ([]download.Library, error) {
 			all, e := n.store.DownloadLibraries(ctx, caller)
 			if e != nil {
@@ -128,63 +130,126 @@ func (n *Node) downloadPeer(ctx context.Context, id string) (download.Remote, er
 	if errors.Is(e, sql.ErrNoRows) {
 		return download.Remote{}, download.ErrForbidden
 	}
-	if e != nil || p.Address == "" || p.CertSHA256 == "" {
+	paths := peer.PeerCandidates(p)
+	if e != nil || len(paths) == 0 || p.CertSHA256 == "" {
 		return download.Remote{}, download.ErrOffline
 	}
-	return download.Remote{Address: p.Address, Client: peer.NewPinnedHTTPClient(n.peerID, p.CertSHA256, 18*time.Second)}, nil
+	return download.Remote{Address: paths[0].Addr, Client: peer.NewPeerHTTPClient(n.PeerIdentity(), p, n.networkManager(), 18*time.Second)}, nil
 }
 
-// Start attaches the platform once and joins running jobs during Node.Close.
+// downloadStart publishes one initialization result to all waiting callers.
+type downloadStart struct {
+	done chan struct{}
+	err  error
+}
+
+// Start waits for platform attachment. The first caller owns setup cancellation.
+// A published scheduler belongs to the node until shutdown, independent of the view.
 // Inputs: a localized name for device storage and a thread-safe provider of generic notification copy.
 func (d *DownloadService) Start(ctx context.Context, localName string, notification func() (string, string)) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.started {
-		return nil
-	}
-	if e := d.node.bgCtx.Err(); e != nil {
-		return e
-	}
-	var closer io.Closer
-	if d.Engine.Mobile {
+	return d.start(ctx, func(ctx context.Context) (io.Closer, error) {
+		if !d.Engine.Mobile {
+			return nil, nil
+		}
 		if localName == "" || notification == nil {
-			return download.ErrInvalid
+			return nil, download.ErrInvalid
 		}
 		dir := filepath.Join(d.node.dir, "downloads")
 		if e := os.MkdirAll(dir, 0700); e != nil {
-			return download.ErrStorage
+			return nil, download.ErrStorage
 		}
 		if _, found, e := d.node.findOfflineLibrary(ctx, dir); e != nil {
-			return e
+			return nil, e
 		} else if !found {
 			if _, e = d.node.CreateLibrary(ctx, CreateLibraryInput{Name: localName, Roots: []string{dir}}); e != nil {
-				return e
+				return nil, e
 			}
 		}
-		var e error
-		closer, e = d.bindDevice(notification)
-		if e != nil {
-			return e
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return d.bindDevice(notification)
+	})
+}
+
+// start reserves a single attempt before touching disk or native services. The same
+// tracked worker owns setup, scheduler and teardown so Close cannot miss a binding.
+func (d *DownloadService) start(ctx context.Context, prepare func(context.Context) (io.Closer, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.node.bgCtx.Err(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if d.started {
+		d.mu.Unlock()
+		return nil
+	}
+	if attempt := d.starting; attempt != nil {
+		d.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-attempt.done:
+			return attempt.err
 		}
 	}
-	d.started = true
-	d.node.runTrackedBg(func(bg context.Context) {
-		if closer != nil {
-			defer closer.Close()
+	attempt := &downloadStart{done: make(chan struct{})}
+	d.starting = attempt
+	d.mu.Unlock()
+	finish := func(err error) {
+		d.mu.Lock()
+		d.starting = nil
+		d.started = err == nil
+		attempt.err = err
+		close(attempt.done)
+		d.mu.Unlock()
+	}
+	if !d.node.RunNodeTask(func(bg context.Context) {
+		setup, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(bg, cancel)
+		var closer io.Closer
+		err := setup.Err()
+		if err == nil {
+			closer, err = prepare(setup)
 		}
+		if err == nil {
+			err = setup.Err()
+		}
+		if err == nil {
+			err = bg.Err()
+		}
+		stop()
+		cancel()
+		if err != nil {
+			if closer != nil {
+				_ = closer.Close()
+			}
+			finish(err)
+			return
+		}
+		finish(nil)
 		if pending, e := d.Queue.Outbox(bg, ""); e == nil {
 			for _, p := range pending {
 				d.replay(identity.NodeID(p.Peer))
 			}
 		}
-		if e := d.Queue.Run(bg, d.Engine); e != nil && bg.Err() == nil {
-			d.mu.Lock()
-			d.started = false
-			d.mu.Unlock()
+		err = d.Queue.Run(bg, d.Engine)
+		if closer != nil {
+			_ = closer.Close()
+		}
+		d.mu.Lock()
+		d.started = false
+		d.mu.Unlock()
+		if err != nil && bg.Err() == nil {
 			d.node.notify()
 		}
-	})
-	return nil
+	}) {
+		finish(context.Canceled)
+	}
+	<-attempt.done
+	return attempt.err
 }
 
 // replay coalesces concurrent discovery and probe events without delaying the peer health check.
@@ -199,19 +264,20 @@ func (d *DownloadService) replay(id identity.NodeID) {
 	}
 	d.replaying[id] = true
 	d.mu.Unlock()
-	d.node.runTrackedBg(func(bg context.Context) {
-		defer func() { d.mu.Lock(); delete(d.replaying, id); d.mu.Unlock() }()
+	clearReplay := func() { d.mu.Lock(); delete(d.replaying, id); d.mu.Unlock() }
+	if !d.node.RunNodeTask(func(bg context.Context) {
+		defer clearReplay()
 		ctx, cancel := context.WithTimeout(bg, 45*time.Second)
 		defer cancel()
 		pending, e := d.Queue.Outbox(ctx, string(id))
 		if e != nil || len(pending) == 0 {
 			return
 		}
-		releaseLease := d.node.AcquireNetworkLease("download-delegation")
-		defer releaseLease()
 		_ = d.Queue.Replay(ctx, string(id))
 		d.node.notify()
-	})
+	}) {
+		clearReplay()
+	}
 }
 
 // SetDownloadGrant preserves API compatibility; paired devices always have

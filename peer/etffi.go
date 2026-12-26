@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/config"
@@ -36,25 +38,31 @@ type easyTierFFILib interface {
 	Collect() (map[string]string, error)
 }
 
+// ffiInstanceRegistry serializes the process-wide native retain set.
 type ffiInstanceRegistry struct {
 	mu     sync.Mutex
-	active map[string]bool
+	active map[string]*ffiEasyTierProcess
 }
 
+// newFFIInstanceRegistry creates an empty library ownership table.
 func newFFIInstanceRegistry() *ffiInstanceRegistry {
-	return &ffiInstanceRegistry{active: map[string]bool{}}
+	return &ffiInstanceRegistry{active: map[string]*ffiEasyTierProcess{}}
 }
 
 // defaultFFIRegistry serializes process-wide calls to the real libeasytier_ffi.so
 // shared library on Android across all concurrent standalone EasyTier profiles.
 var defaultFFIRegistry = newFFIInstanceRegistry()
 
+var ffiManagerSequence atomic.Uint64
+
+// ffiInstanceName namespaces exact profile identifiers by manager lifetime.
+func (m *NetworkManager) ffiInstanceName(id string) string {
+	return easyTierFFIInstanceName(strconv.FormatUint(m.ffiOwner, 10) + "/" + id)
+}
+
+// easyTierFFIInstanceName encodes the original identifier without hostname normalization.
 func easyTierFFIInstanceName(profileID string) string {
-	clean := sanitizeStandaloneHostname(profileID)
-	if clean == "" {
-		return "mygo-et-default"
-	}
-	return "mygo-et-" + clean
+	return fmt.Sprintf("mygo-et-%x", sha256.Sum256([]byte(profileID)))
 }
 
 // tomlQuote formats s as a strict RFC TOML basic string literal.
@@ -148,10 +156,12 @@ func BuildStandaloneEasyTierTOML(
 	return b.String()
 }
 
+// ffiIPAddr decodes the native numeric IPv4 representation.
 type ffiIPAddr struct {
 	Addr uint32 `json:"addr"`
 }
 
+// toIPv4 converts a nonzero native address to network byte order.
 func (a ffiIPAddr) toIPv4() net.IP {
 	if a.Addr == 0 {
 		return nil
@@ -159,16 +169,19 @@ func (a ffiIPAddr) toIPv4() net.IP {
 	return net.IPv4(byte(a.Addr>>24), byte(a.Addr>>16), byte(a.Addr>>8), byte(a.Addr))
 }
 
+// ffiIPCIDR represents an address and prefix from the native snapshot.
 type ffiIPCIDR struct {
 	Address       ffiIPAddr `json:"address"`
 	NetworkLength int       `json:"network_length"`
 }
 
+// ffiFeatureFlag identifies routes that must not be advertised as peers.
 type ffiFeatureFlag struct {
 	IsPublicServer     bool   `json:"is_public_server"`
 	OverlayOwnerPeerID uint32 `json:"overlay_owner_peer_id"`
 }
 
+// ffiRunningInfo selects the relevant fields of a native instance report.
 type ffiRunningInfo struct {
 	MyNodeInfo *struct {
 		VirtualIPv4 *ffiIPCIDR `json:"virtual_ipv4"`
@@ -188,6 +201,7 @@ type ffiRunningInfo struct {
 	ErrorMsg *string `json:"error_msg"`
 }
 
+// parseEasyTierFFIInfo validates addresses and filters non-peer routes.
 func parseEasyTierFFIInfo(rawJSON string) (selfIP, selfDomain string, peers []standalonePeerInfo, running bool, errMsg string, ok bool) {
 	var info ffiRunningInfo
 	if err := json.Unmarshal([]byte(rawJSON), &info); err != nil {
@@ -236,6 +250,7 @@ func parseEasyTierFFIInfo(rawJSON string) (selfIP, selfDomain string, peers []st
 	return selfIP, selfDomain, peers, running, errMsg, true
 }
 
+// ffiEasyTierProcess owns one native registration and its observation loop.
 type ffiEasyTierProcess struct {
 	lib          easyTierFFILib
 	reg          *ffiInstanceRegistry
@@ -245,16 +260,18 @@ type ffiEasyTierProcess struct {
 	cancel       context.CancelFunc
 	onUpdate     func()
 
-	mu      sync.RWMutex
-	snap    standaloneSnapshot
-	stopped bool
-	wg      sync.WaitGroup
+	mu   sync.RWMutex
+	snap standaloneSnapshot
+
+	wg sync.WaitGroup
 }
 
+// startFFIEasyTierProcess reserves a native name until a successful retention check.
 func startFFIEasyTierProcess(
 	parent context.Context,
 	lib easyTierFFILib,
 	reg *ffiInstanceRegistry,
+	instanceName string,
 	prof config.EasyTierProfile,
 	secret, hostname string,
 	localPeerPort uint16,
@@ -271,7 +288,6 @@ func startFFIEasyTierProcess(
 	if err != nil {
 		return nil, fmt.Errorf("peer: allocate easytier ffi socks5 port: %w", err)
 	}
-	instanceName := easyTierFFIInstanceName(prof.ID)
 	doc := BuildStandaloneEasyTierTOML(instanceName, prof, secret, StandaloneRunOptions{
 		Hostname:      hostname,
 		Socks5Port:    socksPort,
@@ -279,16 +295,18 @@ func startFFIEasyTierProcess(
 	})
 
 	reg.mu.Lock()
+	if parent.Err() != nil {
+		reg.mu.Unlock()
+		return nil, parent.Err()
+	}
+	if reg.active[instanceName] != nil {
+		reg.mu.Unlock()
+		return nil, errors.New("peer: native instance still owned")
+	}
 	if err := lib.Parse(doc); err != nil {
 		reg.mu.Unlock()
-		return nil, fmt.Errorf("peer: invalid easytier config: %s", storage.RedactLog(err.Error()))
+		return nil, errors.New("peer: invalid easytier config")
 	}
-	if err := lib.Run(doc); err != nil {
-		reg.mu.Unlock()
-		return nil, fmt.Errorf("peer: start easytier ffi: %s", storage.RedactLog(err.Error()))
-	}
-	reg.active[instanceName] = true
-	reg.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(parent)
 	if pollInterval <= 0 {
@@ -304,11 +322,17 @@ func startFFIEasyTierProcess(
 		cancel:       cancel,
 		onUpdate:     onUpdate,
 		snap: standaloneSnapshot{
-			State:      "running",
-			Socks5Addr: socksAddr,
+			State: "starting",
 		},
 	}
 
+	reg.active[instanceName] = fp
+	if err := lib.Run(doc); err != nil {
+		reg.mu.Unlock()
+		cancel()
+		return fp, errors.New("peer: native startup failed")
+	}
+	reg.mu.Unlock()
 	fp.wg.Add(1)
 	go func() {
 		defer fp.wg.Done()
@@ -317,6 +341,7 @@ func startFFIEasyTierProcess(
 	return fp, nil
 }
 
+// Snapshot returns a defensive copy of the last readiness sample.
 func (p *ffiEasyTierProcess) Snapshot() standaloneSnapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -325,91 +350,71 @@ func (p *ffiEasyTierProcess) Snapshot() standaloneSnapshot {
 	return cp
 }
 
-func (p *ffiEasyTierProcess) Stop() {
-	p.mu.Lock()
-	if p.stopped {
-		p.mu.Unlock()
-		return
-	}
-	p.stopped = true
-	p.mu.Unlock()
+// Stop satisfies standaloneProcess. The orchestrator calls Close to observe errors.
+func (p *ffiEasyTierProcess) Stop() { _ = p.Close() }
 
+// Close keeps the exact reservation on native failure so the owner can retry.
+func (p *ffiEasyTierProcess) Close() error {
 	p.cancel()
 	p.wg.Wait()
-
 	p.reg.mu.Lock()
-	delete(p.reg.active, p.instanceName)
-	keep := make([]string, 0, len(p.reg.active))
+	defer p.reg.mu.Unlock()
+	if p.reg.active[p.instanceName] != p {
+		return nil
+	}
+	var keep []string
 	for name := range p.reg.active {
-		keep = append(keep, name)
+		if name != p.instanceName {
+			keep = append(keep, name)
+		}
 	}
 	sort.Strings(keep)
-	_ = p.lib.Retain(keep...)
-	p.reg.mu.Unlock()
+	if err := p.lib.Retain(keep...); err != nil {
+		return errors.New("peer: native shutdown failed")
+	}
+	infos, err := p.lib.Collect()
+	if _, exists := infos[p.instanceName]; err != nil || exists {
+		return errors.New("peer: native shutdown unconfirmed")
+	}
+	delete(p.reg.active, p.instanceName)
+	return nil
 }
 
+// pollLoop expires unavailable instances even when the native error string is empty.
 func (p *ffiEasyTierProcess) pollLoop(ctx context.Context) {
-	pollOnce := func() {
-		p.reg.mu.Lock()
-		infos, err := p.lib.Collect()
-		p.reg.mu.Unlock()
-		if err != nil {
-			return
-		}
-		raw, exists := infos[p.instanceName]
-		if !exists {
-			return
-		}
-		selfIP, selfDomain, peers, running, errMsg, ok := parseEasyTierFFIInfo(raw)
-		if !ok {
-			return
-		}
-
-		nextState := "running"
-		nextErr := ""
-		if !running && errMsg != "" {
-			nextState = "error"
-			nextErr = storage.RedactLog(errMsg)
-		}
-
-		p.mu.Lock()
-		changed := p.snap.State != nextState ||
-			p.snap.LastError != nextErr ||
-			p.snap.VirtualIPv4 != selfIP ||
-			p.snap.VirtualDomain != selfDomain ||
-			p.snap.PeerCount != len(peers)
-		p.snap.State = nextState
-		p.snap.LastError = nextErr
-		p.snap.VirtualIPv4 = selfIP
-		p.snap.VirtualDomain = selfDomain
-		p.snap.Peers = peers
-		p.snap.PeerCount = len(peers)
-		p.mu.Unlock()
-
-		if changed && p.onUpdate != nil {
-			p.onUpdate()
-		}
-	}
-
-	initWait := defaultFFIPollInitialWait
-	if p.pollInterval < initWait {
-		initWait = p.pollInterval
-	}
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(initWait):
-		pollOnce()
-	}
-
-	ticker := time.NewTicker(p.pollInterval)
-	defer ticker.Stop()
+	delay := min(defaultFFIPollInitialWait, p.pollInterval)
+	misses := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			pollOnce()
+		case <-time.After(delay):
+		}
+		delay = p.pollInterval
+		p.reg.mu.Lock()
+		infos, err := p.lib.Collect()
+		p.reg.mu.Unlock()
+		ip, domain, peers, running, msg, ok := parseEasyTierFFIInfo(infos[p.instanceName])
+		next := standaloneSnapshot{State: "starting"}
+		if err == nil && ok && running && msg == "" && ip != "" && (p.reg != defaultFFIRegistry || standaloneProxyReady(ctx, p.socks5Addr)) {
+			misses = 0
+			next = standaloneSnapshot{State: "running", VirtualIPv4: ip, VirtualDomain: domain, Socks5Addr: p.socks5Addr, Peers: peers, PeerCount: len(peers)}
+		} else {
+			misses++
+			if misses >= 3 || msg != "" {
+				next.State = "error"
+				next.LastError = "native instance unavailable"
+			}
+		}
+		p.mu.Lock()
+		changed := snapshotChanged(p.snap, next)
+		p.snap = next
+		p.mu.Unlock()
+		if changed && p.onUpdate != nil {
+			p.onUpdate()
+		}
+		if next.State == "error" {
+			return
 		}
 	}
 }

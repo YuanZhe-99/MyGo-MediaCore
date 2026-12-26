@@ -31,6 +31,8 @@ A library paused under a root-health guard rejects incoming task writes with HTT
 
 Outgoing peer delegations are encrypted at rest in `download_outbox` until acknowledged by the target device. Before transmission, the origin refreshes the target's live library list and permissions. An unsent outbox entry can be moved atomically to local execution; once transmission has started, any ambiguous network error reconciles against the target using the original `clientRequestId` so tasks are never duplicated.
 
+`download.Host.BeginTransfer` admits downloads, delegation attempts and target refreshes for dispatch. The queue uses the returned context and calls the completion function on termination or denied admission. Queue inspection, UI refresh and local publication do not request their own leases. `core.Node` wires this callback to `Node.BeginNetworkTask`.
+
 ## Execution
 
 The bearer-authenticated local API exposes `/api/v1/downloads/` with `targets`, `tasks`, and `outbox`, accepting an optional `peer` query parameter to dispatch or control remote tasks:

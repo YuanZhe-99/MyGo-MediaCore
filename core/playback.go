@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/backup"
@@ -202,35 +201,14 @@ func (n *Node) ResolvePlaybackSourcesWithCaps(ctx context.Context, mediaID ident
 	if peerIDs, err := n.store.ListPeerNodesForMedia(ctx, mediaID); err == nil {
 		for _, pid := range peerIDs {
 			p, err := n.store.GetPairedPeer(ctx, pid)
-			if err != nil || !p.Online || p.Address == "" {
+			if err != nil || !p.Online || len(peer.PeerCandidates(p)) == 0 {
 				continue
 			}
 			start := time.Now()
-			rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			remote, err := peer.FetchRemoteWorkDetail(rctx, n.peerID, p, mediaID)
+			routeCtx := n.peerRequestContext(ctx, p)
+			rctx, cancel := context.WithTimeout(routeCtx, 3*time.Second)
+			remote, err := peer.FetchRemoteWorkDetail(rctx, n.PeerIdentity(), p, mediaID)
 			cancel()
-			if err != nil && len(p.EffectiveAddresses()) > 1 {
-				localName := strings.TrimSpace(n.Config().DisplayName)
-				pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
-				info, perr := peer.PingPeerInfoWithName(pctx, n.peerID, localName, p)
-				pcancel()
-				if perr == nil {
-					if n.applyPeerDisplayName(ctx, p.NodeID, p.DisplayName, info.DisplayName) {
-						p.DisplayName = strings.TrimSpace(info.DisplayName)
-						n.notify()
-					}
-					if localName != "" && info.NameHeaderSeen {
-						n.markDisplayNameAnnounced(p.NodeID, localName)
-					}
-					if info.MatchedAddr != "" && info.MatchedAddr != p.Address {
-						_ = n.store.TouchPeerSeen(ctx, p.NodeID, info.MatchedAddr)
-						p.Address = info.MatchedAddr
-						rctx2, cancel2 := context.WithTimeout(ctx, 3*time.Second)
-						remote, err = peer.FetchRemoteWorkDetail(rctx2, n.peerID, p, mediaID)
-						cancel2()
-					}
-				}
-			}
 			if err != nil {
 				continue
 			}
@@ -454,7 +432,7 @@ func (n *Node) pullUserdataFromPeerBounded(ctx context.Context, p storage.Paired
 		return
 	}
 	uctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-	applied, err := backup.SyncUserdataFromPeer(uctx, n.store, n.peerID, p)
+	applied, err := backup.SyncUserdataFromPeer(n.peerRequestContext(uctx, p), n.store, n.PeerIdentity(), p)
 	cancel()
 	if err == nil && applied > 0 {
 		n.notify()

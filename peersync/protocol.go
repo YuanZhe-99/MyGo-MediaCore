@@ -1068,6 +1068,12 @@ func (e *Engine) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "file unavailable", http.StatusNotFound)
 		return
 	}
+	r, cw, finish, ok := e.beginSend(w, r)
+	if !ok {
+		return
+	}
+	defer finish()
+	ctx = r.Context()
 	sha := strings.ToLower(strings.TrimSpace(mf.ContentHash))
 	if sha == "" {
 		if computed, herr := safefs.HashFile(ctx, absPath); herr == nil && computed != "" {
@@ -1087,21 +1093,48 @@ func (e *Engine) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	hint, hasHint := parseSyncProgressHint(r.Header.Get(domain.Header("Sync-Progress")))
 	e.beginSendChunk(caller.NodeID, mf.LibraryID, mf.SyncFileID, filepath.Base(absPath), st.Size(), rangeStart, hint, hasHint)
 	defer e.endSendChunk(caller.NodeID, mf.LibraryID)
-	cw := &syncCountingWriter{
-		ResponseWriter: w,
-		onWrite: func(n int64) {
-			e.addSendBytes(caller.NodeID, mf.LibraryID, n)
-		},
+	cw.onWrite = func(n int64) {
+		e.addSendBytes(caller.NodeID, mf.LibraryID, n)
 	}
 	http.ServeContent(cw, r, filepath.Base(absPath), st.ModTime(), f)
 }
 
-type syncCountingWriter struct {
-	http.ResponseWriter
-	onWrite func(int64)
+// beginSend tracks an authorized response and interrupts blocked writes on shutdown.
+func (e *Engine) beginSend(w http.ResponseWriter, r *http.Request) (*http.Request, *syncCountingWriter, func(), bool) {
+	ctx, finish, err := e.beginTransfer(r.Context(), "sync-send")
+	if err != nil {
+		http.Error(w, "transfer unavailable", http.StatusServiceUnavailable)
+		return nil, nil, nil, false
+	}
+	controller := http.NewResponseController(w)
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = controller.SetWriteDeadline(time.Now())
+	})
+	return r.WithContext(ctx), &syncCountingWriter{ResponseWriter: w, ctx: ctx, controller: controller}, func() {
+		if !stop() {
+			<-done
+		}
+		_ = controller.SetWriteDeadline(time.Time{})
+		finish()
+	}, true
 }
 
+// syncCountingWriter bounds each write and reports successful bytes when requested.
+type syncCountingWriter struct {
+	http.ResponseWriter
+	ctx        context.Context
+	controller *http.ResponseController
+	onWrite    func(int64)
+}
+
+// Write stops sending once the request or its owning task has been canceled.
 func (w *syncCountingWriter) Write(p []byte) (int, error) {
+	_ = w.controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
 	n, err := w.ResponseWriter.Write(p)
 	if n > 0 && w.onWrite != nil {
 		w.onWrite(int64(n))
@@ -1169,7 +1202,12 @@ func (e *Engine) handleDownloadSidecar(w http.ResponseWriter, r *http.Request) {
 	if sc.ContentHash != "" {
 		w.Header().Set(domain.Header("SHA256"), sc.ContentHash)
 	}
-	http.ServeContent(w, r, filepath.Base(absPath), st.ModTime(), f)
+	r, cw, finish, ok := e.beginSend(w, r)
+	if !ok {
+		return
+	}
+	defer finish()
+	http.ServeContent(cw, r, filepath.Base(absPath), st.ModTime(), f)
 }
 
 func (e *Engine) handleMetadataChanges(w http.ResponseWriter, r *http.Request) {
@@ -1299,7 +1337,12 @@ func (e *Engine) handleDownloadAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	http.ServeFile(w, r, absPath)
+	r, cw, finish, ok := e.beginSend(w, r)
+	if !ok {
+		return
+	}
+	defer finish()
+	http.ServeFile(cw, r, absPath)
 }
 
 func (e *Engine) handleNotify(w http.ResponseWriter, r *http.Request) {

@@ -139,8 +139,16 @@ func TestTransferLifecycle(t *testing.T) {
 				t.Fatal(e)
 			}
 			data := bytes.Repeat([]byte("video data"), 8000)
-			var hits, imports atomic.Int32
+			var hits, imports, active, starts atomic.Int32
+			q.host.BeginTransfer = func(ctx context.Context, reason string) (context.Context, context.CancelFunc, bool) {
+				starts.Add(1)
+				active.Add(1)
+				return ctx, func() { active.Add(-1) }, true
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if active.Load() != 1 {
+					t.Error("unprotected download")
+				}
 				hits.Add(1)
 				w.Header().Set("ETag", `"media"`)
 				http.ServeContent(w, r, "movie.mp4", time.Time{}, bytes.NewReader(data))
@@ -153,6 +161,9 @@ func TestTransferLifecycle(t *testing.T) {
 			stage := filepath.Join(lib.Root, q.host.Staging, "downloads", task.ID, "movie.mp4")
 			var published string
 			q.host.Imported = func(ctx context.Context, id string, paths []string) error {
+				if active.Load() != 0 {
+					t.Error("import retained completed transfer")
+				}
 				if len(paths) != 1 || id != "main" {
 					return ErrInvalid
 				}
@@ -182,7 +193,7 @@ func TestTransferLifecycle(t *testing.T) {
 				t.Fatal(e)
 			}
 			awaitTask(t, q, task.ID, Completed)
-			if before == 0 || hits.Load() != before || imports.Load() != 2 {
+			if before == 0 || hits.Load() != before || imports.Load() != 2 || starts.Load() != 1 || active.Load() != 0 {
 				t.Fatal("unexpected transfer on retry")
 			}
 			if _, e = q.Control(ctx, "caller", task.ID, "delete"); e != nil {

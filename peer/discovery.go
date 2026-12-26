@@ -2,8 +2,11 @@ package peer
 
 import (
 	"context"
+	"errors"
 	"net"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,14 +15,114 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
+	"github.com/YuanZhe-99/MyGo-Network/bridge"
 	"github.com/YuanZhe-99/MyGo-Network/landisc"
+	"github.com/YuanZhe-99/MyGo-Network/netaddr"
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
+	"github.com/YuanZhe-99/MyGo-Network/peerdisc"
 )
 
-// DefaultDiscoveryPort is the standard RFC 6762 shared mDNS UDP port (5353)
-// used by MyGo-Network/landisc (_mygo._tcp.local.), eliminating legacy private
-// fixed UDP discovery ports.
-const DefaultDiscoveryPort = landisc.DefaultPort
+// AdvertisedBridgeStatus returns inbound networks and legacy address hints for Server.SetBridgeStatusFunc.
+// Endpoint merging uses ID as the wire scope. Prefer a shared identity when
+// available and preserve legacy scopes when the bridge supplies no replacement.
+func (m *NetworkManager) AdvertisedBridgeStatus() *bridge.Status {
+	var port uint16
+	var loop bool
+	if m.cfg.LocalListenerFunc != nil {
+		port, loop = m.localListener()
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || m.suspended || !m.useAppAssistant || !m.bridgeConnected || m.bridgeStatus == nil || !m.bridgeServiceReg {
+		return nil
+	}
+	if m.cfg.LocalListenerFunc != nil && (port != m.listenerPort || loop != m.listenerLoopback) {
+		return nil
+	}
+	st := m.inboundStatusLocked(false)
+	// Old desktop hubs supplied only a global proxy and overlay addresses.
+	// Preserve hints for paired peers without promoting them for arbitration.
+	legacyHints := st.Dataplane == bridge.DataplaneUserspaceSOCKS5 && m.listenerLoopback && m.listenerPort != 0 && m.bridgeRegisteredPort == m.listenerPort && !slices.ContainsFunc(st.Networks, func(n bridge.NetworkStatus) bool { return n.CapabilitiesKnown })
+	st.Networks = slices.DeleteFunc(st.Networks, func(n bridge.NetworkStatus) bool {
+		return !n.Connected || !n.InboundTCP && (n.CapabilitiesKnown || !m.bridgeReady && !legacyHints)
+	})
+	for i := range st.Networks {
+		if shared := strings.TrimSpace(st.Networks[i].PublicNetID); shared != "" {
+			st.Networks[i].ID = shared
+		}
+	}
+	return st
+}
+
+// BridgeDiscoverySnapshot copies one passive view. A nil peer list means that
+// the watch has supplied status only. An explicit empty list permits withdrawal.
+func (m *NetworkManager) BridgeDiscoverySnapshot() (*bridge.Status, []bridge.PeerRecord) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || m.suspended || !m.useAppAssistant || !m.bridgeConnected || m.bridgeStatus == nil {
+		return nil, nil
+	}
+	st := m.inboundStatusLocked(false)
+	// Both fields belong to the same publication. A nil table is still pending.
+	return st, cloneBridgePeers(m.bridgePeers)
+}
+
+// DiscoveryEndpoints projects one indexed device without querying the bridge,
+// LAN or standalone runners. Candidates still require pinned TLS authentication.
+func (m *NetworkManager) DiscoveryEndpoints(st *bridge.Status, records []bridge.PeerRecord, pin string) []storage.PeerEndpoint {
+	eps, _ := m.BridgeProjection(st, records, pin)
+	return eps
+}
+
+// BridgeProjection reports whether the supplied device paths can replace stored
+// bridge evidence. A conflict withdraws the path. Cancellation preserves it.
+func (m *NetworkManager) BridgeProjection(st *bridge.Status, records []bridge.PeerRecord, pin string) ([]storage.PeerEndpoint, bool) {
+	if records == nil || st == nil || !validCertificateHex(pin, 64) || !m.allowActive() {
+		return nil, false
+	}
+	if len(records) == 0 {
+		return nil, true
+	}
+	target := records[0].NodeID
+	records = m.discoveryBridgeRecords(records, pin)
+	if len(records) == 0 {
+		return nil, true
+	}
+	in := peerdisc.Input{PassiveOnly: true, HubStatus: st, BridgePeers: records, LANPeers: []landisc.Peer{}}
+	resolved, err := m.disc.ResolveNodeID(nil, target, nil, in)
+	if err != nil {
+		return nil, errors.Is(err, peerdisc.ErrPeerNotFound)
+	}
+	var out []storage.PeerEndpoint
+	for _, r := range resolved {
+		if r.Channel != peerdisc.ChannelBridge || r.NodeID != target || r.Port == 0 || !matchingDiscoveryIdentity(r.Meta, target, pin) {
+			continue
+		}
+		// Unidentified legacy hints may be tried during recovery, but never stored here.
+		if strings.TrimSpace(r.Meta["cert_sha256"]) == "" && strings.TrimSpace(r.Meta["cert_fp"]) == "" {
+			continue
+		}
+		addr := storage.NormalizePeerAddress(r.Addr)
+		if addr == "" || netaddr.IsInvalidProxyOrReservedAddress(addr) || netaddr.IsBareOverlayZone(r.Host) || netaddr.IsLoopbackAddress(addr) {
+			continue
+		}
+		kind := storage.InferEndpointKind(addr)
+		for _, network := range st.Networks {
+			if network.ID == r.NetworkID {
+				kind = storage.NormalizeEndpointKind(network.Kind, addr)
+				break
+			}
+		}
+		out = append(out, storage.PeerEndpoint{Addr: addr, NetworkID: r.PublicNetID, Kind: kind, Source: storage.EndpointSourceBridge, RTTMs: max(0, r.RTTMs)})
+	}
+	return storage.NormalizePeerEndpoints(out), true
+}
+
+// DefaultMDNSPort is the shared RFC 6762 multicast UDP port.
+const DefaultMDNSPort = landisc.DefaultPort
+
+// Deprecated: use DefaultMDNSPort for multicast UDP only.
+const DefaultDiscoveryPort = DefaultMDNSPort
 
 // Discovery source tags identifying where a DiscoveredPeer was found.
 const (
@@ -42,18 +145,23 @@ type DiscoveredPeer struct {
 	Platform        string          `json:"platform"`
 	Source          string          `json:"source,omitempty"`
 	NetworkName     string          `json:"networkName,omitempty"`
+	NetworkID       string          `json:"networkId,omitempty"` // Public network identity, empty for LAN.
 	LastSeen        time.Time       `json:"lastSeen"`
+	certPrefix      string          // Legacy discovery hint, never used as a pairing pin.
 }
 
-// MergeDiscoveredPeers deduplicates discovered peers across Channel 3 (LAN),
-// Channel 1 (EasyTier MyGo Assistant), and Channel 2 (built-in EasyTier) by
-// canonical NodeID and unified 16-hex MyGoNodeID while excluding this node
-// itself and keeping the richest verified metadata and freshest reachable address.
+// MergeDiscoveredPeers selects whole observations per application instance and certificate.
+// A device alone cannot identify an application, so anonymous paths stay separate.
 func MergeDiscoveredPeers(localNodeID identity.NodeID, localMyGoNodeID string, groups ...[]DiscoveredPeer) []DiscoveredPeer {
 	selfMyGo := identity.NormalizeMyGoNodeID(localMyGoNodeID)
 	var out []DiscoveredPeer
-	byNode := map[identity.NodeID]int{}
-	byMyGo := map[string]int{}
+	// instance identifies a certificate owner or a single incomplete observation.
+	type instance struct {
+		node                        identity.NodeID
+		device, cert, addr, network string
+	}
+	seen := make(map[instance]int)
+	full := make(map[instance]bool)
 
 	discoverySourcePriority := func(src string) int {
 		switch strings.ToLower(strings.TrimSpace(src)) {
@@ -68,50 +176,20 @@ func MergeDiscoveredPeers(localNodeID identity.NodeID, localMyGoNodeID string, g
 		}
 	}
 
-	mergeInto := func(dst *DiscoveredPeer, cand DiscoveredPeer) {
-		if dst.ProtocolVersion == 0 && cand.ProtocolVersion > 0 {
-			dst.ProtocolVersion = cand.ProtocolVersion
+	prefer := func(a, b DiscoveredPeer) bool {
+		if (a.PeerAddr == "") != (b.PeerAddr == "") {
+			return a.PeerAddr != ""
 		}
-		if !identity.ValidID(string(dst.NodeID)) && identity.ValidID(string(cand.NodeID)) {
-			dst.NodeID = cand.NodeID
+		if x, y := discoverySourcePriority(a.Source), discoverySourcePriority(b.Source); x != y {
+			return x < y
 		}
-		if dst.MyGoNodeID == "" && cand.MyGoNodeID != "" {
-			dst.MyGoNodeID = cand.MyGoNodeID
+		if !a.LastSeen.Equal(b.LastSeen) {
+			return a.LastSeen.After(b.LastSeen)
 		}
-		if dst.CertSHA256 == "" && cand.CertSHA256 != "" {
-			dst.CertSHA256 = cand.CertSHA256
+		if a.NetworkID != b.NetworkID {
+			return a.NetworkID < b.NetworkID
 		}
-		if dst.DisplayName == "" && cand.DisplayName != "" {
-			dst.DisplayName = cand.DisplayName
-		}
-		if dst.Platform == "" && cand.Platform != "" {
-			dst.Platform = cand.Platform
-		}
-		// Prefer richer/fresher reachable PeerAddr (with higher-priority source).
-		replaceAddr := false
-		if dst.PeerAddr == "" && cand.PeerAddr != "" {
-			replaceAddr = true
-		} else if cand.PeerAddr != "" {
-			dp := discoverySourcePriority(dst.Source)
-			cp := discoverySourcePriority(cand.Source)
-			if cp < dp || (cp == dp && cand.LastSeen.After(dst.LastSeen)) {
-				replaceAddr = true
-			}
-		}
-		if replaceAddr {
-			dst.PeerAddr = cand.PeerAddr
-			if cand.Source != "" {
-				dst.Source = cand.Source
-			}
-			if cand.NetworkName != "" {
-				dst.NetworkName = cand.NetworkName
-			}
-		} else if dst.NetworkName == "" && cand.NetworkName != "" {
-			dst.NetworkName = cand.NetworkName
-		}
-		if cand.LastSeen.After(dst.LastSeen) {
-			dst.LastSeen = cand.LastSeen
-		}
+		return a.PeerAddr < b.PeerAddr
 	}
 
 	for _, grp := range groups {
@@ -123,44 +201,42 @@ func MergeDiscoveredPeers(localNodeID identity.NodeID, localMyGoNodeID string, g
 			if p.NodeID != "" && localNodeID != "" && p.NodeID == localNodeID {
 				continue
 			}
-			if p.MyGoNodeID != "" && selfMyGo != "" && p.MyGoNodeID == selfMyGo {
+			if p.NodeID != "" && !identity.ValidID(string(p.NodeID)) {
 				continue
 			}
-			if !identity.ValidID(string(p.NodeID)) && p.MyGoNodeID == "" {
+			if p.NodeID == "" && (p.MyGoNodeID == "" || p.MyGoNodeID == selfMyGo) {
 				continue
 			}
-			idx := -1
-			if identity.ValidID(string(p.NodeID)) {
-				if i, ok := byNode[p.NodeID]; ok {
-					idx = i
-				}
+			p.CertSHA256 = strings.ToLower(strings.TrimSpace(p.CertSHA256))
+			if p.CertSHA256 != "" && !validCertificateHex(p.CertSHA256, 64) {
+				continue
 			}
-			if idx < 0 && p.MyGoNodeID != "" {
-				if i, ok := byMyGo[p.MyGoNodeID]; ok {
-					idx = i
-				}
+			key := instance{node: p.NodeID, device: p.MyGoNodeID, cert: p.CertSHA256}
+			if p.CertSHA256 == "" {
+				key.cert = p.certPrefix
+				key.addr, key.network = p.PeerAddr, p.NetworkID
+			} else if p.NodeID != "" && p.PeerAddr != "" {
+				full[instance{node: p.NodeID, device: p.MyGoNodeID, cert: p.CertSHA256[:16]}] = true
 			}
-			if idx >= 0 {
-				mergeInto(&out[idx], p)
-				if identity.ValidID(string(out[idx].NodeID)) {
-					byNode[out[idx].NodeID] = idx
-				}
-				if out[idx].MyGoNodeID != "" {
-					byMyGo[out[idx].MyGoNodeID] = idx
+			if i, ok := seen[key]; ok {
+				if prefer(p, out[i]) {
+					out[i] = p
 				}
 				continue
 			}
-			idx = len(out)
+			seen[key] = len(out)
 			out = append(out, p)
-			if identity.ValidID(string(p.NodeID)) {
-				byNode[p.NodeID] = idx
-			}
-			if p.MyGoNodeID != "" {
-				byMyGo[p.MyGoNodeID] = idx
-			}
 		}
 	}
-	return out
+	// Suppress a matching prefix-only advertisement without transferring its address.
+	result := out[:0]
+	for _, p := range out {
+		if p.CertSHA256 == "" && full[instance{node: p.NodeID, device: p.MyGoNodeID, cert: p.certPrefix}] {
+			continue
+		}
+		result = append(result, p)
+	}
+	return result
 }
 
 // Discovery runs unified zero-custom-port RFC 6762 / RFC 6763 LAN mDNS / DNS-SD
@@ -170,6 +246,10 @@ func MergeDiscoveredPeers(localNodeID identity.NodeID, localMyGoNodeID string, g
 // goodbye packet on Stop, Close, or background idle suspend.
 type Discovery struct {
 	mu          sync.Mutex
+	advertiseMu sync.Mutex
+	advertised  *landisc.Advertisement
+	parentEpoch uint64
+	closed      bool
 	localID     Identity
 	mygoNodeID  string
 	name        string
@@ -183,13 +263,13 @@ type Discovery struct {
 
 // NewDiscovery constructs a LAN Discovery service backed by MyGo-Network/landisc
 // (_mygo._tcp.local.) using domain-neutral defaults from domain.Current().
-// The port parameter is kept for signature compatibility; when port <= 0 or
-// port == DefaultDiscoveryPort (5353), standard RFC 6762 224.0.0.251:5353 is used.
-func NewDiscovery(localID Identity, displayName string, port int, addrFn func() string) *Discovery {
+// mdnsPort overrides only the multicast UDP destination. The advertised TCP
+// service port always comes from the live listener returned by addrFn.
+func NewDiscovery(localID Identity, displayName string, mdnsPort int, addrFn func() string) *Discovery {
 	spec := domain.Current()
 	var cfg landisc.Config
-	if port > 0 && port != DefaultDiscoveryPort {
-		cfg.MulticastAddr = net.JoinHostPort(landisc.DefaultMulticastIP, strconv.Itoa(port))
+	if mdnsPort > 0 && mdnsPort != DefaultMDNSPort {
+		cfg.MulticastAddr = net.JoinHostPort(landisc.DefaultMulticastIP, strconv.Itoa(mdnsPort))
 	}
 	return NewDiscoveryWithConfig(localID, displayName, spec.Scheme+"-peer", spec.AppID, addrFn, &cfg)
 }
@@ -329,6 +409,12 @@ func (d *Discovery) SetSuspended(suspended bool) {
 // port changes.
 func (d *Discovery) Start(parent context.Context) error {
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return context.Canceled
+	}
+	d.parentEpoch++
+	epoch := d.parentEpoch
 	d.running = true
 	if d.stopParent != nil {
 		d.stopParent()
@@ -336,7 +422,7 @@ func (d *Discovery) Start(parent context.Context) error {
 	}
 	if parent != nil {
 		d.stopParent = context.AfterFunc(parent, func() {
-			d.Stop()
+			d.stop(epoch)
 		})
 	}
 	d.mu.Unlock()
@@ -346,20 +432,46 @@ func (d *Discovery) Start(parent context.Context) error {
 // RefreshAdvertisement updates the active _mygo._tcp.local. advertisement with
 // the current dynamic TCP port, NodeID, and display name.
 func (d *Discovery) RefreshAdvertisement() error {
+	d.advertiseMu.Lock()
+	defer d.advertiseMu.Unlock()
 	d.mu.Lock()
-	running := d.running
-	ad := d.buildAdvertisementLocked()
-	d.mu.Unlock()
-	if !running || ad == nil {
-		return d.lan.StopResponder()
+	var ad *landisc.Advertisement
+	if d.running && !d.closed {
+		ad = d.buildAdvertisementLocked()
 	}
-	return d.lan.SetAdvertising(ad)
+	d.mu.Unlock()
+	if reflect.DeepEqual(ad, d.advertised) {
+		return nil
+	}
+	var err error
+	if ad == nil {
+		err = d.lan.StopResponder()
+	} else {
+		err = d.lan.SetAdvertising(ad)
+	}
+	if err == nil {
+		d.advertised = ad
+	}
+	return err
 }
 
 // Stop halts LAN mDNS advertising immediately, sending a 1-shot TTL=0 goodbye
 // packet and closing the responder UDP socket.
 func (d *Discovery) Stop() {
+	d.stop(0)
+}
+
+// stop ignores a parent cancellation delivered after a later Start.
+func (d *Discovery) stop(epoch uint64) {
+	d.advertiseMu.Lock()
+	defer d.advertiseMu.Unlock()
 	d.mu.Lock()
+	if epoch != 0 && epoch != d.parentEpoch || d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.parentEpoch++
+	d.advertised = nil
 	d.running = false
 	if d.stopParent != nil {
 		d.stopParent()
@@ -371,7 +483,11 @@ func (d *Discovery) Stop() {
 
 // Close permanently tears down the underlying landisc.Service.
 func (d *Discovery) Close() {
+	d.advertiseMu.Lock()
+	defer d.advertiseMu.Unlock()
 	d.mu.Lock()
+	d.closed = true
+	d.advertised = nil
 	d.running = false
 	if d.stopParent != nil {
 		d.stopParent()
@@ -458,12 +574,16 @@ func (d *Discovery) buildAdvertisementLocked() *landisc.Advertisement {
 	}
 }
 
+// convertLandiscPeers validates the identity claims on each individual LAN announcement.
 func convertLandiscPeers(localNodeID identity.NodeID, localMyGo string, in []landisc.Peer) []DiscoveredPeer {
 	if len(in) == 0 {
 		return nil
 	}
 	out := make([]DiscoveredPeer, 0, len(in))
 	for _, p := range in {
+		if !matchingDiscoveryIdentity(p.Meta, p.NodeID, "") {
+			continue
+		}
 		dp := DiscoveredPeer{
 			ProtocolVersion: PeerProtocolVersion,
 			MyGoNodeID:      identity.NormalizeMyGoNodeID(p.NodeID.Hex()),
@@ -473,6 +593,7 @@ func convertLandiscPeers(localNodeID identity.NodeID, localMyGo string, in []lan
 			Source:          DiscoverySourceLAN,
 			NetworkName:     "LAN",
 			LastSeen:        p.SeenAt.UTC(),
+			certPrefix:      strings.ToLower(strings.TrimSpace(p.Meta["cert_fp"])),
 		}
 		if rawProto := strings.TrimSpace(p.Meta["protocol"]); rawProto != "" {
 			if n, err := strconv.Atoi(rawProto); err == nil && n > 0 {

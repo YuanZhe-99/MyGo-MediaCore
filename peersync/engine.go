@@ -25,18 +25,21 @@ import (
 // Notes: Only Store and LocalID are required; all callbacks default to safe
 // no-ops or standard storage/peer helpers so unit tests stay self-contained.
 type Options struct {
-	Store               *storage.Store
-	LocalID             peer.Identity
-	Config              func() config.NodeConfig
-	Clock               func() time.Time
-	IsPlaybackActive    func() bool
-	CoverAssetPath      func(name string) (string, error)
-	SyncUserdata        func(ctx context.Context, peerID identity.NodeID) error
-	OnNotify            func(libraryID identity.LibraryID, kind string)
-	OnWarning           func(guard storage.SyncLibraryGuard)
-	OnFileMutated       func(libraryID identity.LibraryID, absPath string, removed bool)
-	OnStateChanged      func()
-	OnProgress          func([]TransferProgress)
+	Store            *storage.Store
+	LocalID          peer.Identity
+	Config           func() config.NodeConfig
+	Clock            func() time.Time
+	IsPlaybackActive func() bool
+	CoverAssetPath   func(name string) (string, error)
+	SyncUserdata     func(ctx context.Context, peerID identity.NodeID) error
+	OnNotify         func(libraryID identity.LibraryID, kind string)
+	OnWarning        func(guard storage.SyncLibraryGuard)
+	OnFileMutated    func(libraryID identity.LibraryID, absPath string, removed bool)
+	OnStateChanged   func()
+	OnProgress       func([]TransferProgress)
+	// BeginTransfer returns the task context, its completion callback and admission.
+	// The engine calls completion once even on refusal, outside engine locks.
+	BeginTransfer       func(context.Context, string) (context.Context, context.CancelFunc, bool)
 	OnPeerRevokedRemote func(peerID identity.NodeID)
 	ChunkSize           int64
 	ClientFactory       func(localID peer.Identity, remote storage.PairedPeer) *peer.SyncClient
@@ -86,6 +89,22 @@ func NewEngine(opts Options) *Engine {
 
 // Store returns the underlying storage.Store.
 func (e *Engine) Store() *storage.Store { return e.store }
+
+// beginTransfer admits one network operation independently of progress snapshots.
+func (e *Engine) beginTransfer(ctx context.Context, reason string) (context.Context, context.CancelFunc, error) {
+	if ctx.Err() != nil || e.opts.BeginTransfer == nil {
+		return ctx, func() {}, ctx.Err()
+	}
+	task, finish, ok := e.opts.BeginTransfer(ctx, reason)
+	if err := task.Err(); err != nil || !ok {
+		finish()
+		if err == nil {
+			err = context.Canceled
+		}
+		return ctx, func() {}, err
+	}
+	return task, finish, nil
+}
 
 func (e *Engine) now() time.Time {
 	if e.opts.Clock != nil {
@@ -161,16 +180,35 @@ func (e *Engine) emitWarning(g storage.SyncLibraryGuard) {
 	}
 }
 
+// notifyRemotePeerRevoked treats an ID-only file RPC result as a hint. Check
+// the current pin independently before dispatching any destructive callback.
 func (e *Engine) notifyRemotePeerRevoked(ctx context.Context, peerID identity.NodeID) {
 	if peerID == "" {
 		return
 	}
-	if e.opts.OnPeerRevokedRemote != nil {
-		e.opts.OnPeerRevokedRemote(peerID)
+	rec, session, err := e.store.BeginPeerSession(ctx, peerID)
+	if err != nil {
 		return
 	}
-	e.OnPeerRevoked(ctx, peerID)
-	_ = e.store.RemovePairedPeer(ctx, peerID)
+	defer session.Close()
+	// The original RPC carried no generation, so it cannot count as either
+	// observation. Require two fresh misses in this session, as ProbePeer does.
+	for range 2 {
+		if peer.ConfirmPeerRevocation(ctx, e.localID, rec) != nil {
+			return
+		}
+	}
+	_ = session.Apply(ctx, func() error {
+		if e.opts.OnPeerRevokedRemote != nil {
+			e.opts.OnPeerRevokedRemote(peerID)
+			return nil
+		}
+		if err := e.store.RemovePairedPeer(ctx, peerID); err != nil {
+			return err
+		}
+		e.OnPeerRevoked(ctx, peerID)
+		return nil
+	})
 }
 
 // Startup recovers any interrupted sync_move_journal entries and purges expired
@@ -952,6 +990,11 @@ func (e *Engine) reconcileRemotePausedState(ctx context.Context, lib storage.Lib
 	if err != nil || len(peerRec.EffectiveAddresses()) == 0 {
 		return false, false
 	}
+	ctx, end, err := e.beginTransfer(ctx, "sync-guard")
+	if err != nil {
+		return false, false
+	}
+	defer end()
 	cli := e.clientFor(peerRec)
 	defer cli.CloseIdleConnections()
 	var offers SyncLibrariesResponse
@@ -1114,6 +1157,11 @@ func (e *Engine) SyncPeerLibrary(ctx context.Context, libraryID identity.Library
 		return ErrLibraryPaused
 	}
 
+	pctx, end, err := e.beginTransfer(pctx, "library-sync")
+	if err != nil {
+		return err
+	}
+	defer end()
 	cli := e.clientFor(peerRec)
 	defer cli.CloseIdleConnections()
 

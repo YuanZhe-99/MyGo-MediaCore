@@ -484,6 +484,101 @@ func TestAsymmetricChannel1HostToChannel3StandalonePeerAutoSync(t *testing.T) {
 	}
 }
 
+// TestBackgroundOverviewDoesNotProbe exercises both assistant settings with and without a listener.
+func TestBackgroundOverviewDoesNotProbe(t *testing.T) {
+	ctx := t.Context()
+	n, err := OpenWithForeground(ctx, t.TempDir(), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	var dials, reads atomic.Int32
+	client := bridge.NewClient(func(context.Context) (net.Conn, error) { dials.Add(1); return nil, bridge.ErrUnavailable })
+	if err = n.StartNetwork(NetworkOptions{BackgroundPolicy: bridge.BackgroundSuspend, BridgeClient: client}); err != nil {
+		t.Fatal(err)
+	}
+	n.peerSrv.SetExtraEndpointsFunc(func(string) []peer.AdvertisedEndpoint { reads.Add(1); return nil })
+	for _, listen := range []bool{false, true} {
+		if listen {
+			if err = n.peerSrv.Start("127.0.0.1:0"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, enabled := range []bool{false, true} {
+			if _, err = n.SetUseAppAssistant(ctx, enabled); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				n.SyncCycle(ctx)
+				n.notify()
+				if _, err = n.ListPeers(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	if reads.Load() != 0 || dials.Load() != 0 {
+		t.Fatalf("hidden overview projections=%d bridge dials=%d", reads.Load(), dials.Load())
+	}
+}
+
+// TestHiddenManagerReplacement checks the shared LAN service and bridge admission across rebuilds.
+func TestHiddenManagerReplacement(t *testing.T) {
+	n, err := OpenWithForeground(t.Context(), t.TempDir(), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	var attempts atomic.Int32
+	options := NetworkOptions{BackgroundPolicy: bridge.BackgroundSuspend, BridgeClient: bridge.NewClient(func(context.Context) (net.Conn, error) { attempts.Add(1); return nil, bridge.ErrUnavailable })}
+	for range 2 {
+		if err = n.StartNetwork(options); err != nil {
+			t.Fatal(err)
+		}
+		if !n.NetworkStatus().Suspended || !n.discovery.LANService().IsSuspended() || attempts.Load() != 0 {
+			t.Fatal("background replacement activated a transport")
+		}
+	}
+	finish := n.AcquireNetworkLease("transfer")
+	defer finish()
+	if err = n.StartNetwork(options); err != nil {
+		t.Fatal(err)
+	}
+	if n.NetworkStatus().Suspended || n.discovery.LANService().IsSuspended() {
+		t.Fatal("transfer lost demand across replacement")
+	}
+	finish()
+	if err = n.StartNetwork(options); err != nil {
+		t.Fatal(err)
+	}
+	if !n.NetworkStatus().Suspended || !n.discovery.LANService().IsSuspended() {
+		t.Fatal("retired lease revived background transport")
+	}
+}
+
+// TestOfflineProfileSnapshot verifies that reading configured intent never claims a running startup.
+func TestOfflineProfileSnapshot(t *testing.T) {
+	n, err := Open(t.Context(), t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if _, err = n.UpsertEasyTierProfile(t.Context(), EasyTierProfileInput{Name: "configured", Enabled: true, Peers: []string{"tcp://example.invalid:1234"}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		st := n.NetworkStatus()
+		if len(st.EasyTierProfiles) != 1 {
+			t.Fatal("missing profile")
+		}
+		p := st.EasyTierProfiles[0]
+		if !p.Enabled || p.State != "inactive" || len(p.Peers) != 1 || p.Peers[0] != "tcp://example.invalid:1234" {
+			t.Fatalf("offline state=%q peer count=%d", p.State, len(p.Peers))
+		}
+		p.Peers[0] = "mutated"
+	}
+}
+
 func TestNetworkStatusAndListPeersBeforeStartNetworkNeverNotify(t *testing.T) {
 	ctx := context.Background()
 	node, err := Open(ctx, t.TempDir(), nil)

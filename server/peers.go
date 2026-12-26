@@ -2,10 +2,12 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
+	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
@@ -47,14 +49,19 @@ func (s *Server) handlePeerInvite(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, inv)
 }
 
+// handlePeerPair accepts a legacy address or one explicit selection, never both.
 func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Address    string   `json:"address"`
-		Addresses  []string `json:"addresses"`
-		Code       string   `json:"code"`
-		CertSHA256 string   `json:"certSha256"`
+		Intent     *peer.PairingIntent `json:"intent"`
+		Preview    bool                `json:"preview"`
+		Address    string              `json:"address"`
+		Addresses  []string            `json:"addresses"`
+		Code       string              `json:"code"`
+		CertSHA256 string              `json:"certSha256"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || dec.Decode(new(any)) != io.EOF {
 		WriteJSONError(w, http.StatusBadRequest, "invalid pair payload")
 		return
 	}
@@ -62,7 +69,26 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 		rec storage.PairedPeer
 		err error
 	)
-	if len(body.Addresses) > 0 && body.Address == "" {
+	if body.Preview && body.Intent == nil || body.Intent != nil && (body.Address != "" || len(body.Addresses) > 0 || body.CertSHA256 != "") {
+		WriteJSONError(w, http.StatusBadRequest, "invalid pairing selection")
+		return
+	}
+	if body.Preview {
+		if body.Code != "" {
+			WriteJSONError(w, http.StatusBadRequest, "preview does not accept a code")
+			return
+		}
+		intent, err := s.node.PreviewPairing(r.Context(), *body.Intent)
+		if err != nil {
+			WriteJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		WriteJSON(w, http.StatusOK, intent)
+		return
+	}
+	if body.Intent != nil {
+		rec, err = s.node.PairWithIntent(r.Context(), *body.Intent, body.Code)
+	} else if len(body.Addresses) > 0 && body.Address == "" {
 		rec, err = s.node.PairWithPeerAddrs(r.Context(), body.Addresses, body.Code, body.CertSHA256)
 	} else {
 		rawAddr := body.Address
@@ -78,6 +104,7 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, rec)
 }
 
+// handlePeerAddresses preserves remote paths unless addresses and replaceAll are explicit.
 func (s *Server) handlePeerAddresses(w http.ResponseWriter, r *http.Request) {
 	nid := identity.NodeID(r.PathValue("nodeID"))
 	if !identity.ValidID(string(nid)) {
@@ -85,10 +112,13 @@ func (s *Server) handlePeerAddresses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Addresses       []string  `json:"addresses"`
+		Addresses       *[]string `json:"addresses"`
 		ManualAddresses *[]string `json:"manualAddresses"`
+		ReplaceAll      bool      `json:"replaceAll"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || dec.Decode(new(any)) != io.EOF {
 		WriteJSONError(w, http.StatusBadRequest, "invalid addresses payload")
 		return
 	}
@@ -96,10 +126,18 @@ func (s *Server) handlePeerAddresses(w http.ResponseWriter, r *http.Request) {
 		updated storage.PairedPeer
 		err     error
 	)
-	if body.ManualAddresses != nil {
-		updated, err = s.node.SetPeerManualAddresses(r.Context(), nid, *body.ManualAddresses)
+	if (body.Addresses == nil) == (body.ManualAddresses == nil) || body.ReplaceAll && body.Addresses == nil {
+		WriteJSONError(w, http.StatusBadRequest, "provide exactly one address list. replaceAll requires addresses")
+		return
+	}
+	if body.ReplaceAll {
+		updated, err = s.node.SetPeerAddresses(r.Context(), nid, *body.Addresses)
 	} else {
-		updated, err = s.node.SetPeerAddresses(r.Context(), nid, body.Addresses)
+		manual := body.ManualAddresses
+		if manual == nil {
+			manual = body.Addresses
+		}
+		updated, err = s.node.SetPeerManualAddresses(r.Context(), nid, *manual)
 	}
 	if err != nil {
 		WriteJSONError(w, http.StatusBadRequest, err.Error())

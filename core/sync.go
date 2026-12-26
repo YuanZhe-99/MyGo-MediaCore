@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/backup"
@@ -261,6 +263,11 @@ func (n *Node) DismissOrphanedLibraryGuard(ctx context.Context, libraryID identi
 // Inputs: ctx, optional libraryID, and optional peerID.
 // Returns: the first non-paused sync error encountered, if any.
 func (n *Node) SyncPeerLibraryNow(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID) error {
+	return n.syncPeerLibraryNow(ctx, libraryID, peerID)
+}
+
+// syncPeerLibraryNow lets the engine admit each transfer after local checks and pair serialization.
+func (n *Node) syncPeerLibraryNow(ctx context.Context, libraryID identity.LibraryID, peerID identity.NodeID) error {
 	if libraryID != "" && peerID != "" {
 		return n.peersync.SyncPeerLibrary(ctx, libraryID, peerID)
 	}
@@ -300,10 +307,10 @@ func (n *Node) ListRemotePeerLibraries(ctx context.Context, peerID identity.Node
 	if err != nil {
 		return peersync.SyncLibrariesResponse{}, err
 	}
-	if len(rec.EffectiveAddresses()) == 0 {
+	if len(peer.PeerCandidates(rec)) == 0 {
 		return peersync.SyncLibrariesResponse{}, errors.New("core: peer has no address")
 	}
-	cli := peer.NewSyncClient(n.peerID, rec)
+	cli := peer.NewSyncClientWithManager(n.PeerIdentity(), rec, n.networkManager())
 	defer cli.CloseIdleConnections()
 	var resp peersync.SyncLibrariesResponse
 	if err := cli.GetSyncLibraries(ctx, &resp); err != nil {
@@ -446,6 +453,7 @@ func (n *Node) DeleteLibrary(ctx context.Context, libraryID identity.LibraryID, 
 	if err != nil {
 		return guard, err
 	}
+	n.watcher.RootsChanged()
 	n.notify()
 	return guard, nil
 }
@@ -507,6 +515,7 @@ func (n *Node) AddLibraryRoot(ctx context.Context, libraryID identity.LibraryID,
 	if tok, present, merr := safefs.EnsureRootMarker(clean); merr == nil {
 		_ = n.store.UpdateLibraryRootMarker(ctx, libraryID, clean, tok, present, n.clock().UTC())
 	}
+	n.watcher.RootsChanged()
 	n.notify()
 	return lib, nil
 }
@@ -525,6 +534,7 @@ func (n *Node) RemoveLibraryRoot(ctx context.Context, libraryID identity.Library
 	if err := n.store.RemoveLibraryRoot(ctx, libraryID, rootPath); err != nil {
 		return err
 	}
+	n.watcher.RootsChanged()
 	n.notify()
 	return nil
 }
@@ -738,6 +748,11 @@ func (n *Node) runPeerSyncCycle(ctx context.Context) error {
 	if n.peersync == nil {
 		return nil
 	}
+	ctx, cancel, ok := n.BackgroundWorkContext(ctx)
+	defer cancel()
+	if !ok {
+		return ctx.Err()
+	}
 	return n.peersync.SyncCycle(ctx)
 }
 
@@ -749,11 +764,44 @@ type activeSyncTask struct {
 	lastPct    int
 	lastDetail string
 	lastWrite  time.Time
-	cancelled  bool
+	cancelled  atomic.Bool
 }
 
-func (n *Node) onPeerSyncProgress(transfers []peersync.TransferProgress) {
+// onPeerSyncProgress serializes delivery and persistence, resampling the engine
+// so a late callback can never restore a stale display snapshot or wake a lease.
+func (n *Node) onPeerSyncProgress(_ []peersync.TransferProgress) {
+	n.syncTaskMu.Lock()
+	if n.syncTaskRunning {
+		n.syncTaskPending = true
+		n.syncTaskMu.Unlock()
+		return
+	}
+	n.syncTaskRunning = true
+	for {
+		n.syncTaskPending = false
+		n.syncTaskMu.Unlock()
+		transfers := n.SyncProgress()
+		n.publishSyncProgress(transfers)
+		if !n.reconcileSyncTasks(transfers) {
+			n.scheduleSyncTaskRetry()
+		}
+		n.syncTaskMu.Lock()
+		if !n.syncTaskPending {
+			n.syncTaskRunning = false
+			n.syncTaskMu.Unlock()
+			return
+		}
+	}
+}
+
+// publishSyncProgress sends each distinct snapshot once to current subscribers.
+func (n *Node) publishSyncProgress(transfers []peersync.TransferProgress) {
 	n.syncProgMu.Lock()
+	if reflect.DeepEqual(n.lastSyncProgress, transfers) {
+		n.syncProgMu.Unlock()
+		return
+	}
+	n.lastSyncProgress = transfers
 	subs := make([]func([]peersync.TransferProgress), 0, len(n.syncProgSubs))
 	for _, fn := range n.syncProgSubs {
 		subs = append(subs, fn)
@@ -764,29 +812,35 @@ func (n *Node) onPeerSyncProgress(transfers []peersync.TransferProgress) {
 		cp := append([]peersync.TransferProgress(nil), transfers...)
 		fn(cp)
 	}
-	n.updateSyncTransferLease(len(transfers) > 0)
-	n.reconcileSyncTasks(transfers)
 }
 
-func (n *Node) updateSyncTransferLease(active bool) {
-	var toRelease func()
-	n.syncLeaseMu.Lock()
-	if active && n.syncLeaseRelease == nil {
-		n.syncLeaseRelease = n.AcquireNetworkLease("peer-sync-transfer")
-	} else if !active && n.syncLeaseRelease != nil {
-		toRelease = n.syncLeaseRelease
-		n.syncLeaseRelease = nil
-	}
-	n.syncLeaseMu.Unlock()
-	if toRelease != nil {
-		toRelease()
-	}
-}
-
-func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
-	if n.store == nil || (n.bgCtx != nil && n.bgCtx.Err() != nil) {
+// scheduleSyncTaskRetry allows one delayed retry per failed write burst.
+func (n *Node) scheduleSyncTaskRetry() {
+	n.syncTaskMu.Lock()
+	defer n.syncTaskMu.Unlock()
+	if n.syncTaskRetry {
 		return
 	}
+	n.syncTaskRetry = n.RunNodeTask(func(ctx context.Context) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			n.onPeerSyncProgress(nil)
+		}
+		n.syncTaskMu.Lock()
+		n.syncTaskRetry = false
+		n.syncTaskMu.Unlock()
+	})
+}
+
+// reconcileSyncTasks runs on the single progress owner, without holding locks over SQL.
+func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) bool {
+	if n.store == nil || n.bgCtx == nil || n.bgCtx.Err() != nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(n.bgCtx, 3*time.Second)
+	defer cancel()
+	written := true
 	now := n.clock().UTC()
 	active := make(map[string]peersync.TransferProgress, len(transfers))
 	for _, tr := range transfers {
@@ -798,7 +852,6 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 	}
 
 	var notifyTasks bool
-	n.syncTaskMu.Lock()
 	if n.syncTasks == nil {
 		n.syncTasks = map[string]*activeSyncTask{}
 	}
@@ -815,8 +868,8 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 		detail := formatSyncTaskDetail(tr)
 		rec, exists := n.syncTasks[key]
 		if !exists {
-			title := n.syncTaskTitle(tr)
-			created, err := n.store.CreateTask(context.Background(), storage.TaskRecord{
+			title := n.syncTaskTitle(ctx, tr)
+			created, err := n.store.CreateTask(ctx, storage.TaskRecord{
 				Kind:        "sync",
 				Title:       storage.RedactLog(title),
 				Detail:      storage.RedactLog(detail),
@@ -825,6 +878,7 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 				LibraryID:   string(tr.LibraryID),
 			})
 			if err != nil || created.TaskID == "" {
+				written = false
 				continue
 			}
 			rec = &activeSyncTask{
@@ -848,11 +902,7 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 					n.taskLibs = map[string]identity.LibraryID{}
 				}
 				n.taskCancels[tid] = func() {
-					n.syncTaskMu.Lock()
-					if cur := n.syncTasks[key]; cur != nil && cur.taskID == tid {
-						cur.cancelled = true
-					}
-					n.syncTaskMu.Unlock()
+					rec.cancelled.Store(true)
 					if n.peersync != nil {
 						n.peersync.CancelPeerLibrary(peerID, libID)
 					}
@@ -863,12 +913,22 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 			notifyTasks = true
 			continue
 		}
+		if rec.cancelled.Load() {
+			continue
+		}
 		if pct != rec.lastPct && (pct-rec.lastPct >= 2 || rec.lastPct-pct >= 2 || now.Sub(rec.lastWrite) >= time.Second) ||
 			(detail != rec.lastDetail && now.Sub(rec.lastWrite) >= time.Second) {
+			if err := n.store.UpdateTask(ctx, rec.taskID, "running", storage.RedactLog(detail), pct, ""); err != nil {
+				written = false
+				continue
+			}
+			if rec.cancelled.Load() {
+				_ = n.store.UpdateTask(ctx, rec.taskID, "cancelled", "Cancelled", -1, "")
+				continue
+			}
 			rec.lastPct = pct
 			rec.lastDetail = detail
 			rec.lastWrite = now
-			_ = n.store.UpdateTask(context.Background(), rec.taskID, "running", storage.RedactLog(detail), pct, "")
 		}
 	}
 
@@ -877,7 +937,6 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 		if _, stillActive := active[key]; stillActive {
 			continue
 		}
-		delete(n.syncTasks, key)
 		n.taskMu.Lock()
 		delete(n.taskCancels, rec.taskID)
 		delete(n.taskPaused, rec.taskID)
@@ -885,7 +944,8 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 		delete(n.taskLibs, rec.taskID)
 		n.taskMu.Unlock()
 
-		if rec.cancelled {
+		if rec.cancelled.Load() {
+			delete(n.syncTasks, key)
 			notifyTasks = true
 			continue
 		}
@@ -893,7 +953,10 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 		pct := 100
 		detail := "Completed"
 		if rec.direction == peersync.TransferDirectionReceive {
-			if st, found, err := n.store.GetSyncPeerLibraryState(context.Background(), rec.peerID, rec.libID); err == nil && found {
+			if st, found, err := n.store.GetSyncPeerLibraryState(ctx, rec.peerID, rec.libID); err != nil {
+				written = false
+				continue
+			} else if found {
 				switch st.State {
 				case storage.SyncStatePaused, storage.SyncStatePausedWarning:
 					status = "paused"
@@ -910,26 +973,30 @@ func (n *Node) reconcileSyncTasks(transfers []peersync.TransferProgress) {
 				}
 			}
 		}
-		_ = n.store.UpdateTask(context.Background(), rec.taskID, status, detail, pct, "")
+		if err := n.store.UpdateTask(ctx, rec.taskID, status, detail, pct, ""); err != nil {
+			written = false
+			continue
+		}
+		delete(n.syncTasks, key)
 		if status == "completed" {
-			_ = n.store.ResolveSyncTasksForLibrary(context.Background(), rec.libID, "")
+			_ = n.store.ResolveSyncTasksForLibrary(ctx, rec.libID, "")
 		}
 		notifyTasks = true
 	}
-	n.syncTaskMu.Unlock()
-
 	if notifyTasks {
 		n.notify()
 	}
+	return written
 }
 
-func (n *Node) syncTaskTitle(tr peersync.TransferProgress) string {
+// syncTaskTitle resolves display names within the current write budget.
+func (n *Node) syncTaskTitle(ctx context.Context, tr peersync.TransferProgress) string {
 	libName := ""
-	if lib, err := n.store.GetLibrary(context.Background(), tr.LibraryID); err == nil {
+	if lib, err := n.store.GetLibrary(ctx, tr.LibraryID); err == nil {
 		libName = strings.TrimSpace(lib.Name)
 	}
 	peerName := ""
-	if pr, err := n.store.GetPairedPeer(context.Background(), tr.PeerNodeID); err == nil {
+	if pr, err := n.store.GetPairedPeer(ctx, tr.PeerNodeID); err == nil {
 		peerName = strings.TrimSpace(pr.DisplayName)
 	}
 	arrow := "←"
@@ -992,14 +1059,18 @@ func formatSyncBytes(n int64) string {
 }
 
 func (n *Node) notifyPeersIfReady(ctx context.Context, libraryID identity.LibraryID, kind string) {
-	if n.peersync == nil || libraryID == "" {
+	ctx, cancel, ok := n.BackgroundWorkContext(ctx)
+	defer cancel()
+	if n.peersync == nil || libraryID == "" || !ok {
 		return
 	}
 	n.peersync.NotifyPeers(ctx, libraryID, kind)
 }
 
 func (n *Node) notifyPeersForMedia(ctx context.Context, mediaID identity.MediaID, kind string) {
-	if n.peersync == nil || mediaID == "" {
+	ctx, cancel, ok := n.BackgroundWorkContext(ctx)
+	defer cancel()
+	if n.peersync == nil || mediaID == "" || !ok {
 		return
 	}
 	files, err := n.store.ListMediaFiles(ctx, mediaID)
@@ -1018,13 +1089,13 @@ func (n *Node) notifyPeersForMedia(ctx context.Context, mediaID identity.MediaID
 
 func (n *Node) syncUserdataForPeer(ctx context.Context, peerID identity.NodeID) error {
 	peerRec, err := n.store.GetPairedPeer(ctx, peerID)
-	if err != nil || len(peerRec.EffectiveAddresses()) == 0 {
+	if err != nil || len(peer.PeerCandidates(peerRec)) == 0 {
 		return err
 	}
-	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	sctx, cancel := context.WithTimeout(n.peerRequestContext(ctx, peerRec), 15*time.Second)
 	defer cancel()
-	applied, pullErr := backup.SyncUserdataFromPeer(sctx, n.store, n.peerID, peerRec)
-	_, pushErr := backup.PushUserdataToPeer(sctx, n.store, n.peerID, peerRec)
+	applied, pullErr := backup.SyncUserdataFromPeer(sctx, n.store, n.PeerIdentity(), peerRec)
+	_, pushErr := backup.PushUserdataToPeer(sctx, n.store, n.PeerIdentity(), peerRec)
 	if applied > 0 {
 		n.notify()
 	}
@@ -1035,6 +1106,10 @@ func (n *Node) syncUserdataForPeer(ctx context.Context, peerID identity.NodeID) 
 }
 
 func (n *Node) onPeerSyncNotify(libraryID identity.LibraryID, _ string) {
+	bg, _ := n.workGeneration()
+	if bg == nil {
+		return
+	}
 	n.syncWakeMu.Lock()
 	if n.syncWakeClosed || n.bgCtx == nil || n.bgCtx.Err() != nil {
 		n.syncWakeMu.Unlock()
@@ -1048,7 +1123,6 @@ func (n *Node) onPeerSyncNotify(libraryID identity.LibraryID, _ string) {
 		return
 	}
 	n.syncWakePending[libraryID] = true
-	bg := n.bgCtx
 	n.syncWakeWg.Add(1)
 	n.syncWakeMu.Unlock()
 
@@ -1061,7 +1135,7 @@ func (n *Node) onPeerSyncNotify(libraryID identity.LibraryID, _ string) {
 		}()
 		if libraryID != "" {
 			if _, err := n.store.GetLibrary(bg, libraryID); err == nil {
-				_ = n.SyncPeerLibraryNow(bg, libraryID, "")
+				_ = n.syncPeerLibraryNow(bg, libraryID, "")
 				return
 			}
 		}

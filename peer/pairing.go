@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -20,6 +21,7 @@ import (
 
 // PairingInvite is a single-use, time-bounded pairing code + QR URI.
 type PairingInvite struct {
+	lifetime            context.Context
 	Code                string               `json:"code"`
 	URI                 string               `json:"uri"`
 	PeerAddr            string               `json:"peerAddr"`
@@ -31,12 +33,59 @@ type PairingInvite struct {
 	ExpiresAt           time.Time            `json:"expiresAt"`
 }
 
+// OnInvalidated schedules fn once on expiration, consumption or replacement of a local invitation.
+// Call the returned function to detach a closed view. Serialized invitations have no live subscription.
+func (inv PairingInvite) OnInvalidated(fn func()) func() bool {
+	if inv.lifetime == nil {
+		return func() bool { return false }
+	}
+	return context.AfterFunc(inv.lifetime, fn)
+}
+
 type pairingManager struct {
+	cancel   context.CancelFunc
 	mu       sync.Mutex
 	code     string
 	expires  time.Time
 	failures int
 	used     bool
+}
+
+// InviteActive checks the current single-use code without enumerating interfaces or contacting peers.
+func (s *Server) InviteActive(inv PairingInvite) bool {
+	if !s.Running() || inv.MyGoNodeID != s.MyGoNodeID() {
+		return false
+	}
+	pm := s.pairing
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	return !pm.used && pm.code != "" && pm.code == inv.Code && pm.expires.Equal(inv.ExpiresAt) && time.Now().Before(pm.expires)
+}
+
+// InvalidateInvite withdraws invitations bound to an old listener or address set.
+func (s *Server) InvalidateInvite() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidateInviteLocked()
+}
+
+// invalidateInviteLocked rejects pending projections and any already issued code under s.mu.
+func (s *Server) invalidateInviteLocked() {
+	s.inviteGeneration++
+	pm := s.pairing
+	pm.mu.Lock()
+	pm.invalidateLocked()
+	pm.mu.Unlock()
+}
+
+// invalidateLocked retires the code and wakes local presentation subscribers.
+func (pm *pairingManager) invalidateLocked() {
+	pm.used = true
+	pm.code = ""
+	if pm.cancel != nil {
+		pm.cancel()
+		pm.cancel = nil
+	}
 }
 
 const (
@@ -117,8 +166,11 @@ func (pm *pairingManager) issue(nodeID identity.NodeID, mygoNodeID string, endpo
 	}
 	code := fmt.Sprintf("%06d", n.Int64())
 	exp := time.Now().UTC().Add(ttl)
+	lifetime, cancel := context.WithDeadline(context.Background(), exp)
 
 	pm.mu.Lock()
+	pm.invalidateLocked()
+	pm.cancel = cancel
 	pm.code = code
 	pm.expires = exp
 	pm.failures = 0
@@ -157,6 +209,7 @@ func (pm *pairingManager) issue(nodeID identity.NodeID, mygoNodeID string, endpo
 		}
 	}
 	return PairingInvite{
+		lifetime:            lifetime,
 		Code:                code,
 		URI:                 prefix + q.Encode(),
 		PeerAddr:            primary,
@@ -185,13 +238,11 @@ func (pm *pairingManager) verifyAndConsume(code string, clientDER, serverDER []b
 	if err != nil || clean != pm.code || !hmac.Equal(gotProof, expectedProof) {
 		pm.failures++
 		if pm.failures >= maxPairingFailures {
-			pm.used = true
-			pm.code = ""
+			pm.invalidateLocked()
 		}
 		return errors.New("peer: invalid pairing code or TLS binding proof")
 	}
-	pm.used = true
-	pm.code = ""
+	pm.invalidateLocked()
 	return nil
 }
 

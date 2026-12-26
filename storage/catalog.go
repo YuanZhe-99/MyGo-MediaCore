@@ -600,7 +600,7 @@ func (s *Store) SetPeerOnline(ctx context.Context, peerNode identity.NodeID, onl
 	_, err := s.catalogDB.ExecContext(ctx, `
 		INSERT INTO peer_cursors (node_id, last_seq, last_sync_at, online)
 		VALUES (?, 0, ?, ?)
-		ON CONFLICT (node_id) DO UPDATE SET online = excluded.online`,
+		ON CONFLICT (node_id) DO UPDATE SET online = excluded.online WHERE peer_cursors.online <> excluded.online`,
 		string(peerNode), s.nowUnix(), onlineInt,
 	)
 	return err

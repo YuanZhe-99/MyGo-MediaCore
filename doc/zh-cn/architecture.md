@@ -10,6 +10,8 @@ MyGo-MediaCore 提供领域中立的本地媒体库存储、无损增量扫描�
 
 `core.Open` 通过 `MyGo-Network/nodeid` 计算并持久化本设备的统一 64 位 `4x4` MyGo `NodeID`，同时完整保留既有 32 位十六进制 `identity.NodeID` 数据库主键与 Ed25519 TLS 1.3 证书指纹钉扎以实现无感升级。它在启动双向 TLS 监听前挂载全部受认证保护的 `/peer/v1/*` 路由，恢复异常中断的任务与文件移动日志，并启动后台文件监听与周期同步协程。连接 `platform.SecretStore` 及移动端的 Android 原生桥接（`androidhost.RegisterNetworkBridge`）后再调用 `node.StartNetwork` 与 `node.Downloads.Start`。`server.NewWithToken` 将 `/api/v1/*`（含 `/api/v1/network/*`）与宿主自定义扩展路由统一置于进程级回环 Bearer 令牌校验之下；跨设备请求一律经过 `peer.Server.HandleAuthenticated`（双向 TLS 1.3 与 Ed25519 证书指纹钉扎，并在每次请求/响应中交换 `HeaderMyGoNodeID` 自动填充与热更新已配对节点的 `mygo_node_id`）及按操作细分的媒体库授权检查。`Node.Close` 依次取消在途任务与后台调度、释放唤醒租约与独立 EasyTier 子进程、等待工作协程与对端连接退出，最后安全关闭三个 SQLite 数据库句柄。
 
+在 `StartNetwork` 之前，`Node.NetworkStatus` 直接读取已保存的配置。已启用的配置在启动前显示为 `inactive`。快照提供平台支持情况和固定版本，安装状态由管理器启动时确认。读取快照不会打开原生库、连接助手或扫描安装目录。
+
 ## 升级边界
 
 `storage.Store` 在 `<dataDir>/db` 下将节点状态物理隔离为三个启用 WAL 模式的 SQLite 数据库：
@@ -28,17 +30,65 @@ MyGo-MediaCore 提供领域中立的本地媒体库存储、无损增量扫描�
 
 ## 扫描、同步与播放
 
+`Server.ListenerTCP` 从同一个套接字获取监听端口和 IPv4 回环覆盖情况，`NetworkConfig.LocalListenerFunc` 将其提供给网络仲裁。原生回环转交要求服务注册回执与监听端口一致，且对应代理网络允许转交该端口。即使端口不变，监听范围变化也会使旧判断失效。保留局域网监听，所有入站对端仍须通过双向 TLS 认证。
+
+旧桌面代理完全没有逐网能力字段时，若注册回执端口与当前回环监听一致，可以继续向配对端提供地址提示。单凭提示不能暂停内置网络。明确标为仅出站的网络不提供入站地址。
+
+目录和子路径同时变化时，监听器在每个静默间隔只采样一次该子树。同一批文件系统事件不能单独证明文件已经稳定。
+
+前台恢复与周期同步共用同一个调度循环。每轮维护完成后重新计算一分钟期限，期间收到的多次就绪更新会合并为一次补刷。电源请求使用 `Engine.HasActiveTransfer` 判断实际活动。`ActiveTransfers` 还包含为界面短暂保留的发送记录。
+
+界面隐藏时，设备概览只展示手动配置的地址，不枚举网络接口。已经运行的监听器仍按宿主策略处理获授权的入站请求。只有远端内置网络路径改变时，`NetworkConfig.OnStandalonePeers` 仅通知受影响的设备 ID。`OnStandaloneUpdate` 处理本机端点变化。两类信号分别合并，远端更换端口不会触发向全部配对节点重新广播。
+
+配对邀请与签发时的监听器、宣告设置和设备身份绑定。替换任意一项都会使旧码失效，正在生成二维码的请求也受此约束。常规 Ping 会给最近一分钟已验证的自动 IP 留出 150 毫秒的优先尝试时间，失败后立即尝试其他候选。手填地址优先级保持不变。
+
 ### 目录检索与按需远端元数据浏览
 
 `Node.QueryLibrary` 在分页前统一执行设备范围、媒体库浏览授权、本地/远端可用性、视频编码/AV1、全文关键词与实体筛选，并按更新时间、名称、发行年份（未知年份排在末尾）或固定随机种子对去重结果排序，仅对当前可见页加载完整摘要。`POST /peer/v1/metadata/browse` 按需分批返回作品 ID 与指定排序键值，或返回可搜索的实体筛选项分页；服务端对所有请求（含空关键词检索）均与当前浏览授权取交集，客户端不将远端排序键写入 `catalog.db`，缺少缓存元数据的离线条目则自动回退显示目录编号并将年份标为未知。
 
 ### 文件稳定监听、根目录保护与双向媒体库同步
 
-`watcher.Watcher.Poll` 要求连续多次观测到一致的变更签名后才触发增量扫描，一旦目录状态回到基线即重置计数；`scanner` 遍历期间新登记或移除的文件优先于更早的轮询观测。当根目录缺失、不可读、标记文件不匹配或消失文件数触发批量删除阈值（`safefs.CheckRootHealth`）时，媒体库立即进入 `SyncLibraryGuard` 暂停保护，绝不据此删除数据库记录；本机保护不会在重启后自动恢复，必须待人工核实挂载后显式解除。`organize` 与 `peersync` 优先在本地复用摘要一致的既有文件，全程记录可恢复移动日志，并在跨卷提交失败时保留原文件。
+`Watcher.Run` 通过 fsnotify 注册目录，在事件平息后对变更路径采样，每小时核对根目录以弥补漏报。`RootsChanged` 通知根目录变更。事件溢出或注册失败时会安排限频修复。只有确切的路径不存在结果或完整且健康的遍历才能作为文件消失的依据。`watcher.Watcher.Poll` 要求连续多次观测到一致的变更签名后才触发增量扫描，一旦目录状态回到基线即重置计数；`scanner` 遍历期间新登记或移除的文件优先于更早的轮询观测。当根目录缺失、不可读、标记文件不匹配或消失文件数触发批量删除阈值（`safefs.CheckRootHealth`）时，媒体库立即进入 `SyncLibraryGuard` 暂停保护，绝不据此删除数据库记录；本机保护不会在重启后自动恢复，必须待人工核实挂载后显式解除。`organize` 与 `peersync` 优先在本地复用摘要一致的既有文件，全程记录可恢复移动日志，并在跨卷提交失败时保留原文件。
 
-桌面节点之间的双向文件同步以持久化 `sync_requests` 绑定请求为起点：发起方指定源媒体库（`Engine.RequestLibrarySync`），接收方必须显式选定本机目标媒体库（`Engine.AcceptSyncRequest`），双方随后才会写入 `sync` 权限。投递失败的待发请求会记录 `last_error`，支持通过 `Engine.RetrySyncRequest`、`Engine.CancelSyncRequest`、对端重连与后台同步周期自动补发，以及 `peer.SyncClient` 在第一/二/三梯队端点间的多地址故障切换自动恢复。`peer.Server.Start` 通过 `MyGo-Network/endpoints.ListenDynamicTCP` 绑定操作系统动态分配并持久化的 TCP 端口（端口冲突时自动回退 `:0`，零硬编码 `:42891` 假设）；`peer.NetworkManager` 基于 `MyGo-Network`（`bridge.Manager`、`peerdisc.Engine` 与 `landisc`）以零后台轮询协同调度三层连通能力：（1）可选的 **`EasyTier MyGo` 应用网络助手**（经 `bridge.Manager` 在 Android 端启用 15 秒空闲解绑 `BackgroundSuspend`、在桌面端启用 `BackgroundPassiveInbound`，注册实际动态 mTLS 端口及 `mygo_node_id`、`node_id`、`display_name`、`platform`、`cert_fp` 与 `cert_sha256`，按 `4x4` `NodeID` 解析已配对节点至 `EndpointSourceBridge`，在用户态 / Android 模式 B 共存下经 SOCKS5 拨号并通过 `bridge.ListenInbound` + `Server.InjectRawConn` 直注入站流以避免回环源地址伪装，并仅在同步/下载/远端串流活跃期间通过引用计数 `AcquireActivity` 持有唤醒租约）；（2）零提权 **`no_tun` 独立 EasyTier**（桌面端经 `etcores` 按需下载校验 `easytier-core v2.7.2`，Android 端通过 `dlopen` 进程内运行随包内置 `libeasytier_ffi.so v2.7.2`，统一启用 `no_tun = true`、`use_smoltcp = true`、`peerdisc.FormatMeshHostname` 动态端口组网主机名、支持多配置精确 `<peer>.et.net` IPv4 解析的随机 `127.0.0.1` SOCKS5、`tcp_whitelist` 端口放行、只写密钥隔离以及带 3 秒断连防抖的 `arbitrator.Arbitrator.ManagerHook` 去重仲裁）；（3）零私有端口 Channel 3 局域网 mDNS（经 `MyGo-Network/landisc` 复用共享 `:5353` 的 `_mygo._tcp.local.`，挂起/停止时发送 `TTL=0` 告别包并关闭套接字，接入 `peerdisc.Engine` 实现 `<450ms` 并行 `RefreshDiscovery` 与 `ResolveNodeID` 解析）及经 `MyGo-Network/netaddr` 净化的直连 IP/URL 端点，自动剔除代理 TUN 网卡、本地化 Hyper-V/容器网桥、蜂窝 CGNAT 网卡（`rmnet`/`ccmni`）、`198.18.0.0/15` Fake-IP、EasyTier MyGo 融合哨兵地址（`100.100.100.1`、`100.100.100.2`、`100.100.100.53`、`fd4d:7947:6f00::/48`）及裸域名后缀，并补全 `*.local`、`*.ts.net`、`*.et.net` 与 `*.mygo.internal` 完整主机域名。
+桌面节点之间的双向文件同步以持久化 `sync_requests` 绑定请求为起点：发起方指定源媒体库（`Engine.RequestLibrarySync`），接收方必须显式选定本机目标媒体库（`Engine.AcceptSyncRequest`），双方随后才会写入 `sync` 权限。投递失败的待发请求会记录 `last_error`，支持通过 `Engine.RetrySyncRequest`、`Engine.CancelSyncRequest`、对端重连与后台同步周期自动补发，以及 `peer.SyncClient` 在第一/二/三梯队端点间的多地址故障切换自动恢复。
 
-将已绑定媒体库从 `sync` 降级为 `stream` 时会向对端发送双向解绑通知（`GuardActionUnlinked`），离线对端也会在重连后自动收敛。移除配对设备时会先经钉扎 mTLS 发送 `POST /peer/v1/unpair` 在线通知，离线节点在后续同步收到经证书钉扎核验的 `403 peer_revoked` 时自动清理信任与绑定；重新配对握手则通过 `Store.ResetPeerSessionOnPair` 对称清空双方残留的同步权限、游标、请求与挂起项。远端源头的 `paused_warning` 镜像会在重连时与对端实时保护状态对账自愈；路径冲突审核解决或同步恢复正常后会自动清理过期的 `sync_deferred_ops` 与同步异常任务，任务中心亦支持单条移除（`Node.DismissTask`）或批量清除需关注提醒（`Node.ClearAttentionTasks`）。拉取传输依托暂存 `.part` 与 `.meta` 实现断点续传（对快速指纹扫描的文件在首块即回写发送端校验后的 SHA-256，并在首次同步拉取文件前持久化 `InitialDedupDone`），节流推送接收与发送双向 `TransferProgress` 实时进度并联动任务中心，同时开放 `GET /api/v1/sync/progress` 与 `POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`。
+### 网络生命周期与监听切换
+
+`OpenWithForeground` 在常规循环启动前设定可见性。进入后台立即取消本代常规工作，文件监听、自动抓取和定期同步等待下一次进入前台。恢复前台、身份更新和路由就绪等信号会合并处理。启用远程访问且已有配对时，节点会启动同步。只有配对节点完全缺少候选地址时才会触发恢复扫描，同一前台周期内每 30 秒最多一次。用户仍可手动刷新。有接收目标时才生成端点公告。桌面默认使用 `BackgroundPassiveInbound` 保留被动入站服务。Android 默认使用 `BackgroundSuspend`，若启动时已在后台且空闲，管理器直接挂起。此后进入空闲状态时，资源可保留至宽限期结束，但主动发现立即受限，只有处于前台或持有传输租约时才允许发起。
+
+列表和标签查询按目录归属向在线节点请求缺失的元数据，每批最多 100 个不同的 ID。已成功取得的条目从后续请求中移除。没有目录归属的条目仍可通过已认证的节点补齐。网络管理器退出时会在下一实例启动前释放自己持有的原生绑定。
+
+`Node.SetRemoteAccess` 通过 `endpoints.ListenStoredTCP` 预留套接字，保存实际地址，再由 `Server.ReplaceListener` 发布新监听并退役旧监听。绑定或保存失败时保留原有监听。局域网发现的生命周期归节点管理，发起请求结束后仍有效。发现启动失败时新监听仍可用。关闭远程访问时先停止发现，再限时等待请求结束。`Node.RemoteAccessError` 只报告最近一次切换的失败阶段，不含路径。
+
+`NetworkManager` 协调局域网 mDNS、可选助手和独立 EasyTier。助手可接管重叠网络，单凭断连不能清除已保存的桥接路径。独立实例根据运行状态判断是否就绪。桌面安装租约持续至子进程和 CLI 退出，Android 按管理器和配置区分原生实例。路由变化会使在途探测和拨号失效。关闭时停止接收新任务，取消重试并等待资源释放。宿主回调在管理器锁外执行。转发连接通过 `Server.InjectRawConn` 接受常规 mTLS 校验，拒绝接收的连接会关闭。
+
+`Node.SubscribeChanges` 提供节点内递增的版本号。界面线程合并待处理的变更种类，再读取最新状态。`NetworkChanged` 只从内存更新可见网络信息。`DataChanged` 涵盖持久数据和旧版事件。`Node.Subscribe` 仍接收两类通知。不需要目录统计时使用 `Store.ListPeerBindings`。`Store.PeerPermissions` 批量读取有效授权，无法确认根目录归属时返回错误。
+
+`NetworkOptions.LegacyProbePort` 是可选的旧版 TCP 探测端口。仅当新值为零时才读取已弃用的 `DiscoverPort`。这两个参数均不改变 mDNS 端口或服务实际监听端口。本地邀请被消费、替换或到期时，可通过 `PairingInvite.OnInvalidated` 通知界面。持有完整证书指纹的邀请可在提交配对码前利用两个设备标识恢复地址。提交后不会自动重发。
+
+### 发现记录与端点路由
+
+地址通告和发现视图使用接口与服务快照，不主动查询 DNS 补全名称。显式诊断 `EnrichPeerEndpointsByLocalPTR` 要求正向解析复核。`RefreshDiscovery` 按需发起有界探测。`ResolvePeerEndpoints` 接收空上下文时只读快照，`ResolveAfterFailure` 定向查找未尝试的路径。发现记录将应用实例、设备、证书、地址与网络作为整体保留。`PeerCandidates` 按本机手动、对端手动、自动端点排序。规范化地址与区分大小写的公开 `NetworkID` 共同标识路径，同一路径可以有独立来源。按网络作用域隔离 HTTP 连接池，通过 `WithPeerEndpoint` 将代理选择与 DNS 限定在原管理器内。旧式隐式路由要求只有一个活动管理器且路由无歧义。
+
+自动记录的 `.local` 地址须匹配当前 LAN 服务记录的主机和端口，且归属明确。记录缺失时，该候选不会触发系统 DNS 查询。手填名称仍可正常解析。配对传输按设备、证书和网络代次共享恢复任务，即使最后一个已知地址撤回也可恢复。单次查询限时 3 秒，失败后从 5 秒逐步退避至 60 秒。同一优先级内可优先复用最近成功的自动 IP，最长 1 分钟，显式指定的网络优先。
+
+`NetworkManager.BridgeProjection` 区分不完整的列表和确认撤回。完整快照可撤销桥接来源，同时保留独立的 LAN 与手填路径。每条已存路径可有多个来源，保留上限按 16 条不同路径计算。节点在关闭存储前等待已取消的请求处理器释放数据库引用。
+
+同一设备上的多个应用实例不能仅凭设备标识合并。`MergeDiscoveredPeers` 选择整条记录，无完整指纹时还区分地址与网络。局域网卡片按套接字查找原始 DNS-SD 记录，核对设备、元数据和应用归属后才采用名称、平台与观测时间。未验证的独立实例使用运行时采样时间。名称和平台只用于展示。
+
+### 配对代次与撤销确认
+
+`Store.BeginPeerSession` 按打开的存储实例和对端获取证书指纹与配对代次。网络操作在提交锁外执行，本地修改通过 `PeerSession.Apply` 提交，最后调用 `Close`。回调内不可再次进入同一配对。即使用同一证书重新配对，也会使旧结果失效。桥接更新还会核对设备映射。并发目录请求共享一次后续刷新。完整快照的各页须与同一清单和摘要相符才能发布。
+
+**撤销确认** — 经过认证的 `POST /peer/v1/unpair` 只作用于其所属配对代次。确认证书无登记时返回 `403`，携带 `error=peer_revoked` 和 `confirmed=true`，查询故障返回 `503`。间接撤销信号必须来自不超过 4096 字节的完整 JSON 拒绝响应，错误码须精确匹配。`ConfirmPeerRevocation` 使用钉扎证书独立探测对端各路径。只有复查得到明确确认且配对代次仍有效时才移除。探测成功、拒绝含义不明、取消或旧版响应缺少确认时均保留信任。旧客户端仍可读取原错误码。显式移除时先删除信任再清理缓存，未重新配对时可重试未完成的清理。
+
+### 传输租约与入站回调
+
+`BeginNetworkTask` 返回上下文、幂等完成函数和准入标志，即使被拒也应延迟调用完成函数。逻辑租约跨管理器切换保留。`Node.Close` 取消任务并等待完成后再关闭存储。进度事件不控制租约。`peersync.Options.BeginTransfer` 覆盖获准的同步操作和授权发送。`Server.RegisterStreamRouteWithTransfer` 在权限和路径校验通过后接收入站播放任务，直至文件关闭或转码进程退出。每次写入单独设置阻塞时限。远程播放使用 `Manager.SetLeaseAcquireFunc`，离线响应在读到末尾、读取失败或关闭时释放租约。 `RegisterStreamRoute` 保留不带回调的调用方式。提供回调时即使拒绝也须返回可调用的完成函数，拒绝或上下文已取消时返回 `503`。
+
+### 同步降级与断点续传
+
+将已绑定媒体库从 `sync` 降级为 `stream` 时会向对端发送双向解绑通知（`GuardActionUnlinked`），离线对端也会在重连后自动收敛。重新配对会通过 `Store.ResetPeerSessionOnPair` 对称清空双方残留的同步权限、游标、请求与挂起项。远端源头的 `paused_warning` 镜像会在重连时与对端实时保护状态对账自愈；路径冲突审核解决或同步恢复正常后会自动清理过期的 `sync_deferred_ops` 与同步异常任务，任务中心亦支持单条移除（`Node.DismissTask`）或批量清除需关注提醒（`Node.ClearAttentionTasks`）。拉取传输依托暂存 `.part` 与 `.meta` 实现断点续传（对快速指纹扫描的文件在首块即回写发送端校验后的 SHA-256，并在首次同步拉取文件前持久化 `InitialDedupDone`），节流推送接收与发送双向 `TransferProgress` 实时进度并联动任务中心，同时开放 `GET /api/v1/sync/progress` 与 `POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`。
 
 ### 个人资料重放、FFmpeg 串流、AV1 优化与诊断导出
 

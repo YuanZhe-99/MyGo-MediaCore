@@ -1,5 +1,13 @@
 # Version history
 
+## v0.3.0
+
+- Added `PreviewPairing` and `PairWithIntent` for explicit confirmation of a discovered peer. Invitations expire with the listener or identity that issued them. Automatic cleanup requires a verified revocation from the current pairing.
+- Bound endpoint recovery to the paired identity and network. Automatic `.local` addresses use current LAN service records. Explicit manual names remain available. A successful automatic IP gets a short head start on subsequent checks.
+- Added per-network proxy selection, native IPv4 loopback listener receipts, targeted recovery when a remote route changes, and ordered shutdown of inbound handlers. Host applications can use `Engine.HasActiveTransfer` to separate active work from retained progress rows.
+- Directory notifications now coalesce overlapping changes. Idle libraries use periodic reconciliation to recover missed events. Foreground maintenance and resume requests share a scheduler.
+- Added `fsnotify` `v1.8.0` and updated MyGo-Network to `v0.3.0`, MyGo-UI to `v0.2.0` and MyGo-Helper to `v0.1.2`. Go `1.27.5` and MyGo `v1.0.0-beta.16` were checked and remain unchanged.
+
 ## v0.2.2
 
 Upgraded to `MyGo-Network v0.2.1` and `MyGo-UI v0.1.3`, eliminated all fixed TCP and UDP port occupation (migrating to OS-allocated persisted dynamic TCP ports and unified `_mygo._tcp.local.` mDNS LAN discovery), added in-process Android `no_tun` standalone EasyTier networking via bundled 16 KB page-aligned `libeasytier_ffi.so` (`EasyTier v2.7.2`), consolidated Android packaging into a single unified full-featured build (removing the `-tags=store` split), and migrated overlay networking and discovery to zero-polling `bridge.Manager` (`BackgroundSuspend` / `BackgroundPassiveInbound`) and `peerdisc.Engine` (no database schema migration required).

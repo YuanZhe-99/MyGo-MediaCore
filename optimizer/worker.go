@@ -630,11 +630,25 @@ func (wp *workerPool) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true})
 }
 
+// workerBase returns the initial HTTPS authority from the ranked paired candidates.
+func workerBase(remote storage.PairedPeer) (string, error) {
+	paths := peer.PeerCandidates(remote)
+	if len(paths) == 0 || remote.CertSHA256 == "" {
+		return "", errors.New("optimizer: missing paired worker endpoint")
+	}
+	return "https://" + paths[0].Addr + "/peer/v1/av1", nil
+}
+
 // FetchPeerCapabilities queries an online paired peer's verified AV1 encoder
 // capabilities over pinned mutual TLS 1.3.
 func FetchPeerCapabilities(ctx context.Context, localID peer.Identity, remote storage.PairedPeer) (ProbeReport, error) {
-	client := peer.NewPinnedHTTPClient(localID, remote.CertSHA256, 15*time.Second)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+remote.Address+"/peer/v1/av1/capabilities", nil)
+	base, err := workerBase(remote)
+	if err != nil {
+		return ProbeReport{}, err
+	}
+	client := peer.NewPeerHTTPClient(localID, remote, nil, 15*time.Second)
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/capabilities", nil)
 	if err != nil {
 		return ProbeReport{}, err
 	}
@@ -667,35 +681,31 @@ func CanUseRemoteAV1(ctx context.Context, store *storage.Store, peerNodeID ident
 // an authorized peer node over pinned mutual TLS 1.3 with deduplication, lease
 // renewal, and mandatory SHA-256 verification on both upload and download.
 type RemoteRunner struct {
-	LocalID       peer.Identity
-	Remote        storage.PairedPeer
-	PollInterval  time.Duration
-	MinSavingsPct int    // optional minimum estimated savings enforced by the worker's trial gate
-	LocalVerify   Runner // optional local FFmpegRunner used to re-verify downloaded output
+	LocalID        peer.Identity
+	Remote         storage.PairedPeer
+	NetworkManager *peer.NetworkManager // optional owner for the entire job, including cleanup
+	PollInterval   time.Duration
+	MinSavingsPct  int    // optional minimum estimated savings enforced by the worker's trial gate
+	LocalVerify    Runner // optional local FFmpegRunner used to re-verify downloaded output
 
 	mu         sync.Mutex
 	lastJobID  string
 	lastOutSHA string
 	lastSrcKey string
+	cleanup    func()
 }
 
 // Close releases the remote worker's staged files after completion or skip.
 func (rr *RemoteRunner) Close() {
 	rr.mu.Lock()
-	jobID := rr.lastJobID
+	cleanup := rr.cleanup
+	rr.cleanup = nil
 	rr.lastJobID = ""
 	rr.lastOutSHA = ""
 	rr.lastSrcKey = ""
 	rr.mu.Unlock()
-	if jobID == "" {
-		return
-	}
-	cli := peer.NewPinnedHTTPClient(rr.LocalID, rr.Remote.CertSHA256, 15*time.Second)
-	req, err := http.NewRequest(http.MethodDelete, "https://"+rr.Remote.Address+"/peer/v1/av1/jobs/"+jobID, nil)
-	if err == nil {
-		if resp, derr := cli.Do(req); derr == nil {
-			resp.Body.Close()
-		}
+	if cleanup != nil {
+		cleanup()
 	}
 }
 
@@ -710,6 +720,13 @@ func (rr *RemoteRunner) pollEvery() time.Duration {
 // uploads srcPath once, polls until the remote worker completes, and returns
 // its TrialResult so OptimizeFile's local quality and savings gate runs unchanged.
 func (rr *RemoteRunner) TrialEncodeAndEvaluate(ctx context.Context, srcPath, encoder, profile string, origBytes int64) (TrialResult, error) {
+	if origBytes <= 0 || origBytes > maxWorkerInputBytes {
+		return TrialResult{}, errors.New("optimizer: invalid input length")
+	}
+	base, err := workerBase(rr.Remote)
+	if err != nil {
+		return TrialResult{}, err
+	}
 	origSHA, err := probe.HashFile(ctx, srcPath)
 	if err != nil {
 		return TrialResult{}, err
@@ -721,8 +738,8 @@ func (rr *RemoteRunner) TrialEncodeAndEvaluate(ctx context.Context, srcPath, enc
 	sum := sha256.Sum256([]byte(rawKey))
 	dedupKey := hex.EncodeToString(sum[:16])
 
-	cli := peer.NewPinnedHTTPClient(rr.LocalID, rr.Remote.CertSHA256, 0)
-	base := "https://" + rr.Remote.Address
+	cli := peer.NewPeerHTTPClient(rr.LocalID, rr.Remote, rr.NetworkManager, 15*time.Second)
+	defer cli.CloseIdleConnections()
 
 	payload, _ := json.Marshal(workerJobRequest{
 		DedupKey:      dedupKey,
@@ -733,7 +750,7 @@ func (rr *RemoteRunner) TrialEncodeAndEvaluate(ctx context.Context, srcPath, enc
 		OrigSHA256:    origSHA,
 		Ext:           filepath.Ext(srcPath),
 	})
-	cReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/peer/v1/av1/jobs", bytes.NewReader(payload))
+	cReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/jobs", bytes.NewReader(payload))
 	if err != nil {
 		return TrialResult{}, err
 	}
@@ -756,19 +773,41 @@ func (rr *RemoteRunner) TrialEncodeAndEvaluate(ctx context.Context, srcPath, enc
 		return TrialResult{}, err
 	}
 	cResp.Body.Close()
+	if !identity.ValidID(st.JobID) {
+		return TrialResult{}, errors.New("optimizer: invalid remote job identifier")
+	}
+	jobID := st.JobID
+	// Cleanup retains this job's pin and manager. A lost response can belong to
+	// an existing deduplicated job, so only cancel on an explicit cancellation or skip.
+	cleanupCtx := context.WithoutCancel(ctx)
+	cleanup := sync.OnceFunc(func() {
+		defer cli.CloseIdleConnections()
+		req, err := http.NewRequestWithContext(cleanupCtx, http.MethodDelete, base+"/jobs/"+jobID, nil)
+		if err == nil {
+			if resp, err := cli.Do(req); err == nil {
+				resp.Body.Close()
+			}
+		}
+	})
 
 	if st.Status == "waiting_input" {
 		f, err := os.Open(srcPath)
 		if err != nil {
 			return TrialResult{}, err
 		}
-		uReq, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/peer/v1/av1/jobs/"+st.JobID+"/input", f)
+		body := func() (io.ReadCloser, error) { return io.NopCloser(io.NewSectionReader(f, 0, origBytes)), nil }
+		initial, _ := body()
+		uReq, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/jobs/"+jobID+"/input", initial)
 		if err != nil {
 			_ = f.Close()
 			return TrialResult{}, err
 		}
 		uReq.ContentLength = origBytes
-		uResp, err := cli.Do(uReq)
+		uReq.GetBody = body
+		// Retain the selected pool while allowing the upload the worker's lease budget.
+		upload := *cli
+		upload.Timeout = defaultWorkerLease
+		uResp, err := upload.Do(uReq)
 		_ = f.Close()
 		if err != nil {
 			return TrialResult{}, err
@@ -782,7 +821,7 @@ func (rr *RemoteRunner) TrialEncodeAndEvaluate(ctx context.Context, srcPath, enc
 	ticker := time.NewTicker(rr.pollEvery())
 	defer ticker.Stop()
 	for {
-		gReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/peer/v1/av1/jobs/"+st.JobID, nil)
+		gReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/jobs/"+jobID, nil)
 		if err != nil {
 			return TrialResult{}, err
 		}
@@ -794,34 +833,33 @@ func (rr *RemoteRunner) TrialEncodeAndEvaluate(ctx context.Context, srcPath, enc
 			gResp.Body.Close()
 			return TrialResult{}, fmt.Errorf("optimizer: remote poll HTTP %d", gResp.StatusCode)
 		}
+		st = workerJobStatus{}
 		if err := json.NewDecoder(gResp.Body).Decode(&st); err != nil {
 			gResp.Body.Close()
 			return TrialResult{}, err
 		}
 		gResp.Body.Close()
+		if st.JobID != jobID {
+			return TrialResult{}, errors.New("optimizer: remote job changed")
+		}
 		switch st.Status {
 		case "completed":
 			rr.mu.Lock()
-			rr.lastJobID = st.JobID
-			rr.lastOutSHA = st.OutSHA256
+			rr.cleanup = cleanup
+			rr.lastJobID = jobID
 			rr.lastSrcKey = dedupKey
+			rr.lastOutSHA = st.OutSHA256
 			rr.mu.Unlock()
 			return st.Trial, nil
 		case "skipped":
-			rr.mu.Lock()
-			rr.lastJobID = st.JobID
-			rr.mu.Unlock()
-			rr.Close()
+			cleanup()
 			return st.Trial, fmt.Errorf("%w: %s", ErrWorkerSkipped, st.Error)
 		case "failed", "cancelled":
 			return TrialResult{}, fmt.Errorf("optimizer: remote worker %s: %s", st.Status, st.Error)
 		}
 		select {
 		case <-ctx.Done():
-			rr.mu.Lock()
-			rr.lastJobID = st.JobID
-			rr.mu.Unlock()
-			rr.Close()
+			cleanup()
 			return TrialResult{}, ctx.Err()
 		case <-ticker.C:
 		}
@@ -841,8 +879,15 @@ func (rr *RemoteRunner) FullEncode(ctx context.Context, _, dstPath, _, _ string)
 	}
 	defer rr.Close()
 
-	cli := peer.NewPinnedHTTPClient(rr.LocalID, rr.Remote.CertSHA256, 0)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+rr.Remote.Address+"/peer/v1/av1/jobs/"+jobID+"/output", nil)
+	base, err := workerBase(rr.Remote)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultWorkerLease)
+	defer cancel()
+	cli := peer.NewPeerStreamingHTTPClient(rr.LocalID, rr.Remote, rr.NetworkManager, 30*time.Second)
+	defer cli.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/jobs/"+jobID+"/output", nil)
 	if err != nil {
 		return err
 	}
@@ -854,8 +899,14 @@ func (rr *RemoteRunner) FullEncode(ctx context.Context, _, dstPath, _, _ string)
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("optimizer: remote download HTTP %d", resp.StatusCode)
 	}
-	if hdrSHA := strings.TrimSpace(resp.Header.Get(domain.Header("SHA256"))); hdrSHA != "" && wantSHA == "" {
+	if hdrSHA := strings.TrimSpace(resp.Header.Get(domain.Header("SHA256"))); hdrSHA != "" {
+		if wantSHA != "" && !strings.EqualFold(wantSHA, hdrSHA) {
+			return errors.New("optimizer: inconsistent remote output SHA-256")
+		}
 		wantSHA = hdrSHA
+	}
+	if len(wantSHA) != sha256.Size*2 {
+		return errors.New("optimizer: missing remote output SHA-256")
 	}
 	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -877,7 +928,7 @@ func (rr *RemoteRunner) FullEncode(ctx context.Context, _, dstPath, _, _ string)
 		return err
 	}
 	gotSHA := hex.EncodeToString(h.Sum(nil))
-	if wantSHA != "" && !strings.EqualFold(gotSHA, wantSHA) {
+	if !strings.EqualFold(gotSHA, wantSHA) {
 		_ = os.Remove(dstPath)
 		return errors.New("optimizer: downloaded remote output SHA-256 mismatch")
 	}

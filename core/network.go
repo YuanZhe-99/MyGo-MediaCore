@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
+	"github.com/YuanZhe-99/MyGo-Network/androidbridge"
 	"github.com/YuanZhe-99/MyGo-Network/bridge"
 	"github.com/YuanZhe-99/MyGo-Network/netkey"
 	"github.com/YuanZhe-99/MyGo-Network/nodeid"
@@ -35,11 +37,23 @@ type NetworkOptions struct {
 	IdleGrace         time.Duration
 	BridgeClient      *bridge.Client
 	CoresDir          string
-	DiscoverPort      uint16
-	Debounce          time.Duration
-	Now               func() time.Time
-	OnIdleSuspend     func()
-	OnWake            func()
+	// LegacyProbePort optionally supplies a TCP candidate for peers missing a service port.
+	// Zero leaves compatibility probing disabled unless DiscoverPort is set.
+	LegacyProbePort uint16
+	// Deprecated: use LegacyProbePort. This never configures mDNS or the TCP listener.
+	DiscoverPort  uint16
+	Debounce      time.Duration
+	Now           func() time.Time
+	OnIdleSuspend func()
+	OnWake        func()
+}
+
+// legacyProbePort resolves the old option once at the manager boundary.
+func (opts NetworkOptions) legacyProbePort() uint16 {
+	if opts.LegacyProbePort != 0 {
+		return opts.LegacyProbePort
+	}
+	return opts.DiscoverPort
 }
 
 // EasyTierProfileInput creates or updates one standalone EasyTier network
@@ -58,7 +72,8 @@ const (
 	easyTierSecretsFileName = ".easytier_secrets"
 )
 
-func (n *Node) buildNetworkManager(opts NetworkOptions, readOnly bool) *peer.NetworkManager {
+// buildNetworkManager wires callbacks only for a live network session.
+func (n *Node) buildNetworkManager(opts NetworkOptions) *peer.NetworkManager {
 	spec := domain.Current()
 	appID := strings.TrimSpace(opts.AppID)
 	if appID == "" {
@@ -95,7 +110,7 @@ func (n *Node) buildNetworkManager(opts NetworkOptions, readOnly bool) *peer.Net
 		LocalMyGoNodeID:   cfg.MyGoNodeID,
 		DisplayName:       cfg.DisplayName,
 		CertSHA256:        pid.CertSHA256,
-		DiscoverPort:      opts.DiscoverPort,
+		DiscoverPort:      opts.legacyProbePort(),
 		BridgeClient:      opts.BridgeClient,
 		CoresDir:          opts.CoresDir,
 		Debounce:          opts.Debounce,
@@ -103,30 +118,66 @@ func (n *Node) buildNetworkManager(opts NetworkOptions, readOnly bool) *peer.Net
 		OnIdleSuspend:     opts.OnIdleSuspend,
 		OnWake:            opts.OnWake,
 	}
-	if !readOnly {
-		if n.discovery != nil {
-			n.discovery.SetService(svcName, appID)
-			nc.LANService = n.discovery.LANService()
+	var nm *peer.NetworkManager
+	if n.discovery != nil {
+		n.discovery.SetService(svcName, appID)
+		nc.LANService = n.discovery.LANService()
+	}
+	nc.DisplayNameFunc = func() string { return n.Config().DisplayName }
+	nc.LocalListenerFunc = n.peerSrv.ListenerTCP
+	nc.InjectInboundConn = n.peerSrv.InjectRawConn
+	nc.SecretStore = n
+	nc.OnStatusChanged = func() { signalWork(n.statusUpdates) }
+	native, _ := androidbridge.CurrentProvider().(androidbridge.BridgeIdleSuspender)
+	nc.OnIdleSuspend = func() {
+		n.networkMu.Lock()
+		current := n.networkManager() == nm && n.bgCtx.Err() == nil && nm.Status().Suspended
+		if current && opts.OnIdleSuspend == nil && native != nil {
+			native.CloseBridge()
 		}
-		nc.DisplayNameFunc = func() string { return n.Config().DisplayName }
-		nc.LocalPortFunc = func() uint16 {
-			if n.peerSrv == nil {
-				return 0
-			}
-			return n.peerSrv.Port()
-		}
-		nc.InjectInboundConn = n.peerSrv.InjectRawConn
-		nc.SecretStore = n
-		nc.OnStatusChanged = n.notify
-		nc.OnBridgePeers = n.onBridgePeersUpdated
-		nc.OnStandaloneUpdate = func([]peer.AdvertisedEndpoint) {
-			n.epSyncMu.Lock()
-			n.epAnnouncedDig = ""
-			n.epSyncMu.Unlock()
-			n.announceEndpointsAsync()
+		n.networkMu.Unlock()
+		if current && opts.OnIdleSuspend != nil {
+			opts.OnIdleSuspend()
 		}
 	}
-	nm := peer.NewNetworkManager(nc)
+	nc.OnWake = func() {
+		if n.networkManager() != nm || n.bgCtx.Err() != nil {
+			return
+		}
+		if n.BackgroundWorkAllowed() {
+			signalWork(n.resumeUpdates)
+		}
+		if opts.OnWake != nil {
+			opts.OnWake()
+		}
+	}
+	nc.OnBridgePeers = func(st *bridge.Status, records []bridge.PeerRecord) {
+		if n.networkManager() == nm {
+			n.enqueueBridge(nm, st, records)
+		}
+	}
+	nc.OnStandaloneUpdate = func([]peer.AdvertisedEndpoint) {
+		if n.networkManager() != nm || !n.BackgroundWorkAllowed() {
+			return
+		}
+		signalWork(n.resumeUpdates)
+		n.announceEndpointsAsync()
+	}
+	nc.OnStandalonePeers = func(ids []string) {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.network != nm || n.bgCtx.Err() != nil || n.appForeground != nil && !*n.appForeground {
+			return
+		}
+		if n.pathDevices == nil {
+			n.pathDevices = make(map[string]bool)
+		}
+		for _, id := range ids {
+			n.pathDevices[id] = true
+		}
+		signalWork(n.pathUpdates)
+	}
+	nm = peer.NewNetworkManager(nc)
 	nm.SetProfiles(cfg.EasyTierProfiles)
 	return nm
 }
@@ -136,21 +187,79 @@ func (n *Node) buildNetworkManager(opts NetworkOptions, readOnly bool) *peer.Net
 // arbitration). Call after SetSecretStore and any Android network bridge setup;
 // Node.Close tears down all sessions, leases, and child processes automatically.
 func (n *Node) StartNetwork(opts NetworkOptions) error {
+	n.networkMu.Lock()
+	defer n.networkMu.Unlock()
 	if n.bgCtx == nil || n.bgCtx.Err() != nil {
 		return errors.New("core: node is closed")
 	}
-	nm := n.buildNetworkManager(opts, false)
 	n.mu.Lock()
+	if opts.InitialForeground != nil {
+		n.setVisibilityLocked(*opts.InitialForeground)
+	}
 	old := n.network
-	n.network = nm
+	n.network = nil
+	n.pathDevices = nil
 	n.mu.Unlock()
-
+	n.releaseManagerLeases()
 	if old != nil {
 		old.Close()
 	}
+	nm := n.buildNetworkManager(opts)
+	if n.bgCtx.Err() != nil {
+		nm.Close()
+		return context.Canceled
+	}
+	if n.BackgroundWorkAllowed() || len(n.leases) != 0 {
+		wakeNativeBridge()
+	}
 	nm.Start(n.bgCtx)
-	n.notify()
+	for lease := range n.leases {
+		lease.release = nm.AcquireTransferLease(lease.reason)
+	}
+	n.mu.Lock()
+	if n.bgCtx.Err() != nil {
+		n.mu.Unlock()
+		n.releaseManagerLeases()
+		nm.Close()
+		return context.Canceled
+	}
+	n.network = nm
+	n.mu.Unlock()
+	// A replacement between Start and publication could not notify this manager.
+	nm.NotifyLocalListenerChanged()
+	signalWork(n.statusUpdates)
+	n.onBridgePeersUpdated(nil, nil)
+	if old != nil {
+		signalWork(n.resumeUpdates)
+	}
 	return nil
+}
+
+// networkEvents emits only changed public snapshots outside manager callbacks.
+func (n *Node) networkEvents(ctx context.Context) {
+	var last *peer.NetworkStatus
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.statusUpdates:
+			nm := n.networkManager()
+			if nm == nil || ctx.Err() != nil {
+				continue
+			}
+			st := nm.Status()
+			// Passive reads may refresh observation times without changing a route.
+			for _, peers := range st.DiscoveredByNetwork {
+				for i := range peers {
+					peers[i].LastSeen = time.Time{}
+				}
+			}
+			if last == nil || !reflect.DeepEqual(*last, st) {
+				last = &st
+				n.publishChange(NetworkChanged)
+			}
+		}
+	}
 }
 
 func (n *Node) networkManager() *peer.NetworkManager {
@@ -160,9 +269,10 @@ func (n *Node) networkManager() *peer.NetworkManager {
 	return nm
 }
 
+// bridgeStatus supplies the peer server with network scopes usable by other nodes.
 func (n *Node) bridgeStatus() *bridge.Status {
 	if nm := n.networkManager(); nm != nil {
-		return nm.BridgeStatus()
+		return nm.AdvertisedBridgeStatus()
 	}
 	return nil
 }
@@ -210,7 +320,10 @@ func (n *Node) UpdateMyGoNodeID(raw string) bool {
 	}
 	cfg := n.cfg
 	cfg.MyGoNodeID = norm
-	_ = config.Save(n.dir, cfg)
+	if err := config.Save(n.dir, cfg); err != nil {
+		n.mu.Unlock()
+		return false
+	}
 	n.cfg = cfg
 	nm := n.network
 	n.mu.Unlock()
@@ -227,7 +340,10 @@ func (n *Node) UpdateMyGoNodeID(raw string) bool {
 	n.epSyncMu.Lock()
 	n.epAnnouncedDig = ""
 	n.epSyncMu.Unlock()
-	n.announceEndpointsAsync()
+	if n.BackgroundWorkAllowed() {
+		n.announceEndpointsAsync()
+		signalWork(n.resumeUpdates)
+	}
 	n.notify()
 	return true
 }
@@ -235,6 +351,9 @@ func (n *Node) UpdateMyGoNodeID(raw string) bool {
 // RefreshMyGoNodeID re-queries MyGo-Network/nodeid.LocalNodeID() and applies
 // any converged value live via UpdateMyGoNodeID.
 func (n *Node) RefreshMyGoNodeID() string {
+	if !n.BackgroundWorkAllowed() {
+		return n.MyGoNodeID()
+	}
 	if id, err := identity.LocalMyGoNodeID(); err == nil && !id.IsZero() {
 		n.UpdateMyGoNodeID(id.Hex())
 	}
@@ -248,21 +367,27 @@ func (n *Node) NetworkStatus() peer.NetworkStatus {
 	if nm := n.networkManager(); nm != nil {
 		return nm.Status()
 	}
-	// Node initialized without StartNetwork: construct a strictly read-only
-	// view with nil callbacks so polling NetworkStatus/ListPeers never fires n.notify.
-	return n.buildNetworkManager(NetworkOptions{}, true).Status()
+	cfg := n.Config()
+	return peer.OfflineNetworkStatus(cfg.MyGoNodeID, cfg.EffectiveUseAppAssistant(), cfg.EasyTierProfiles)
 }
 
 // SetUseAppAssistant toggles EasyTier MyGo App Network Assistant integration,
 // persisting the preference in node.json and immediately reconciling active
 // assistant sessions and standalone EasyTier arbitration.
 func (n *Node) SetUseAppAssistant(_ context.Context, enabled bool) (peer.NetworkStatus, error) {
+	n.networkMu.Lock()
 	n.mu.Lock()
 	cfg := n.cfg
+	if cfg.EffectiveUseAppAssistant() == enabled && cfg.UseAppAssistant != nil {
+		n.mu.Unlock()
+		n.networkMu.Unlock()
+		return n.NetworkStatus(), nil
+	}
 	val := enabled
 	cfg.UseAppAssistant = &val
 	if err := config.Save(n.dir, cfg); err != nil {
 		n.mu.Unlock()
+		n.networkMu.Unlock()
 		return peer.NetworkStatus{}, err
 	}
 	n.cfg = cfg
@@ -272,7 +397,12 @@ func (n *Node) SetUseAppAssistant(_ context.Context, enabled bool) (peer.Network
 	if nm != nil {
 		nm.SetUseAppAssistant(enabled)
 	}
-	n.notify()
+	n.networkMu.Unlock()
+	if nm == nil {
+		n.notify()
+	} else {
+		signalWork(n.statusUpdates)
+	}
 	return n.NetworkStatus(), nil
 }
 
@@ -487,17 +617,29 @@ func (n *Node) DeleteEasyTierProfile(_ context.Context, profileID string) error 
 // transitions via MyGo-Network/bridge.Manager and Channel 3 landisc suspension.
 // Safe to call before or after StartNetwork.
 func (n *Node) SetForeground(fg bool) {
-	val := fg
-	n.mu.Lock()
-	n.appForeground = &val
-	nm := n.network
-	n.mu.Unlock()
-	if nm != nil {
-		nm.SetForeground(fg)
+	n.networkMu.Lock()
+	defer n.networkMu.Unlock()
+	if n.bgCtx == nil || n.bgCtx.Err() != nil {
 		return
 	}
-	if runtime.GOOS == "android" && n.discovery != nil {
+	n.mu.Lock()
+	changed := n.setVisibilityLocked(fg)
+	nm := n.network
+	n.mu.Unlock()
+	if fg {
+		wakeNativeBridge()
+	}
+	if nm != nil {
+		nm.SetForeground(fg)
+	} else if runtime.GOOS == "android" && n.discovery != nil {
 		n.discovery.SetSuspended(!fg)
+	}
+	if changed && fg {
+		n.onBridgePeersUpdated(nil, nil)
+		if n.store != nil {
+			n.announceDisplayNameAsync()
+		}
+		signalWork(n.resumeUpdates)
 	}
 }
 
@@ -506,11 +648,19 @@ func (n *Node) SetForeground(fg bool) {
 // Assistant) and Channel 2 (built-in no_tun EasyTier) /api/v1/peer/discover
 // probes, returning the freshly merged DiscoveredPeer list.
 func (n *Node) RefreshDiscovery(ctx context.Context) ([]peer.DiscoveredPeer, error) {
+	ctx, cancel, ok := n.BackgroundWorkContext(ctx)
+	defer cancel()
+	if !ok {
+		return nil, ctx.Err()
+	}
 	cfg := n.Config()
 	if nm := n.networkManager(); nm != nil {
 		disc := nm.RefreshDiscovery(ctx)
 		if n.discovery != nil && cfg.RemoteAccessEnabled {
 			disc = peer.MergeDiscoveredPeers(cfg.NodeID, cfg.MyGoNodeID, n.discovery.List(), disc)
+		}
+		if ctx.Err() != nil || nm != n.networkManager() {
+			return nil, context.Canceled
 		}
 		return disc, nil
 	}
@@ -522,20 +672,22 @@ func (n *Node) RefreshDiscovery(ctx context.Context) ([]peer.DiscoveredPeer, err
 			lanDisc = n.discovery.List()
 		}
 	}
-	return peer.MergeDiscoveredPeers(cfg.NodeID, cfg.MyGoNodeID, lanDisc), nil
+	return peer.MergeDiscoveredPeers(cfg.NodeID, cfg.MyGoNodeID, lanDisc), ctx.Err()
 }
 
 // AcquireNetworkLease acquires a transfer-scoped EasyTier MyGo wake lease for
 // the duration of an active sync, download, or remote streaming transfer.
 // Returns an idempotent release function that must be called when the transfer ends.
 func (n *Node) AcquireNetworkLease(reason string) func() {
-	if nm := n.networkManager(); nm != nil {
-		return nm.AcquireTransferLease(reason)
-	}
-	return func() {}
+	return n.acquireLease(reason)
 }
 
 func (n *Node) resolveNodeIDAddrs(ctx context.Context, targetID nodeid.NodeID) []string {
+	ctx, cancel, ok := n.BackgroundWorkContext(ctx)
+	defer cancel()
+	if !ok {
+		return nil
+	}
 	wantHex := identity.NormalizeMyGoNodeID(targetID.Hex())
 	var addrs []string
 	if nm := n.networkManager(); nm != nil {
@@ -559,59 +711,11 @@ func (n *Node) resolveNodeIDAddrs(ctx context.Context, targetID nodeid.NodeID) [
 	return storage.MergePeerAddresses(addrs)
 }
 
-func (n *Node) onBridgePeersUpdated(_ *bridge.Status, _ []bridge.PeerRecord) {
-	nm := n.networkManager()
-	if nm == nil || n.store == nil || n.bgCtx == nil || n.bgCtx.Err() != nil {
-		return
+// wakeNativeBridge authorizes a new binding before a foreground or transfer wake.
+func wakeNativeBridge() {
+	if p, ok := androidbridge.CurrentProvider().(interface{ WakeBridge() }); ok {
+		p.WakeBridge()
 	}
-	n.runTrackedBg(func(bg context.Context) {
-		peers, err := n.store.ListPairedPeers(bg)
-		if err != nil || len(peers) == 0 {
-			return
-		}
-		changedAny := false
-		for _, p := range peers {
-			if p.MyGoNodeID == "" {
-				continue
-			}
-			eps := nm.ResolvePeerEndpoints(bg, p.MyGoNodeID, p.CertSHA256, peerFallbackPort(p))
-			if _, changed, serr := n.store.SyncPeerBridgeEndpoints(bg, p.NodeID, eps); serr == nil && changed {
-				changedAny = true
-			}
-		}
-		if changedAny {
-			n.notify()
-		}
-	})
-	// Channel 1 and Channel 3 coexist: whenever EasyTier MyGo connects or updates
-	// its overlay IPs/domains, broadcast our updated Channel 3 AdvertisedEndpoints
-	// (including SelfIPv4, *.ts.net, and *.et.net alongside LAN/.local) to paired
-	// peers that may not run EasyTier MyGo (announceEndpointsAsync deduplicates by digest).
-	n.announceEndpointsAsync()
-}
-
-func peerFallbackPort(p storage.PairedPeer) uint16 {
-	for _, addr := range p.RankedEffectiveAddresses() {
-		if _, portStr, err := splitHostPortSafe(addr); err == nil {
-			var port uint16
-			if _, serr := fmt.Sscanf(portStr, "%d", &port); serr == nil && port > 0 {
-				return port
-			}
-		}
-	}
-	return 0
-}
-
-func splitHostPortSafe(addr string) (string, string, error) {
-	norm := storage.NormalizePeerAddress(addr)
-	if norm == "" {
-		return "", "", errors.New("empty addr")
-	}
-	i := strings.LastIndexByte(norm, ':')
-	if i <= 0 || i+1 >= len(norm) {
-		return "", "", errors.New("missing port")
-	}
-	return norm[:i], norm[i+1:], nil
 }
 
 func (n *Node) saveEasyTierSecret(profileID, secret string) error {

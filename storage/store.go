@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -34,10 +35,11 @@ var ErrInvalidAssetName = errors.New("storage: invalid asset name")
 
 // Store manages the node's three SQLite databases and assets directory.
 type Store struct {
-	dir       string
-	assetsDir string
-	localNode identity.NodeID
-	clock     func() time.Time
+	addressLocks [64]sync.Mutex
+	dir          string
+	assetsDir    string
+	localNode    identity.NodeID
+	clock        func() time.Time
 
 	catalogDB  *sql.DB
 	mediaDB    *sql.DB
@@ -133,6 +135,10 @@ func Open(ctx context.Context, dir string, localNode identity.NodeID, clock func
 	}
 	if s.userdataDB, err = openSQLite(ctx, filepath.Join(dbDir, "userdata.db"), userdataMigrations, s.nowUnix); err != nil {
 		return fail(fmt.Errorf("storage: open userdata.db: %w", err))
+	}
+	// Cached catalogs survive restarts, live reachability does not.
+	if _, err = s.catalogDB.ExecContext(ctx, `UPDATE peer_cursors SET online=0 WHERE online<>0`); err != nil {
+		return fail(err)
 	}
 	if pending {
 		if err := os.Remove(marker); err != nil {

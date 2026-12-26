@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -18,7 +19,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"github.com/YuanZhe-99/MyGo-Network/etcores"
 	"github.com/YuanZhe-99/MyGo-Network/netaddr"
-	"github.com/YuanZhe-99/MyGo-Network/peerdisc"
+	"github.com/YuanZhe-99/MyGo-Network/orchestrator"
 )
 
 // StandaloneRunOptions configures one standalone no_tun easytier-core process.
@@ -29,11 +30,13 @@ type StandaloneRunOptions struct {
 	LocalPeerPort uint16
 }
 
+// standalonePeerInfo records a peer observed on one standalone network.
 type standalonePeerInfo struct {
 	Hostname string
 	IPv4     string
 }
 
+// standaloneSnapshot describes the last process readiness and peer observations.
 type standaloneSnapshot struct {
 	State         string
 	VirtualIPv4   string
@@ -44,11 +47,13 @@ type standaloneSnapshot struct {
 	LastError     string
 }
 
+// standaloneProcess provides readiness sampling and synchronous teardown.
 type standaloneProcess interface {
 	Stop()
 	Snapshot() standaloneSnapshot
 }
 
+// standaloneRunnerFactory injects an alternate process implementation.
 type standaloneRunnerFactory func(
 	ctx context.Context,
 	prof config.EasyTierProfile,
@@ -57,231 +62,59 @@ type standaloneRunnerFactory func(
 	onUpdate func(),
 ) standaloneProcess
 
+// standaloneRunner owns a single process and its installation lease until teardown succeeds.
 type standaloneRunner struct {
-	profileID  string
-	prof       config.EasyTierProfile
-	mygoNodeID string
-	localPort  uint16
-
-	mu      sync.Mutex
-	proc    standaloneProcess
-	cancel  context.CancelFunc
-	snap    standaloneSnapshot
-	stopped bool
+	profileID string
+	prof      config.EasyTierProfile
+	instance  orchestrator.Instance
+	manager   *NetworkManager
+	proc      standaloneProcess
+	lifetime  context.Context
+	cancel    context.CancelFunc
+	release   func()
 }
 
-func (r *standaloneRunner) needsRestart(prof config.EasyTierProfile, mygoNodeID string, localPort uint16) bool {
-	if r.localPort != localPort || r.mygoNodeID != mygoNodeID {
-		return true
-	}
-	if r.prof.Name != prof.Name || r.prof.PublicNetID != prof.PublicNetID {
-		return true
-	}
-	return !slices.Equal(r.prof.Peers, prof.Peers)
-}
+// Snapshot returns the process's defensive copy.
+func (r *standaloneRunner) Snapshot() standaloneSnapshot { return r.proc.Snapshot() }
 
-func (r *standaloneRunner) Snapshot() standaloneSnapshot {
-	r.mu.Lock()
-	proc := r.proc
-	snap := r.snap
-	r.mu.Unlock()
-	if proc != nil {
-		return proc.Snapshot()
-	}
-	return snap
-}
-
-func (r *standaloneRunner) Stop() {
-	r.mu.Lock()
-	r.stopped = true
-	cancel := r.cancel
-	proc := r.proc
-	r.cancel = nil
-	r.proc = nil
-	r.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if proc != nil {
-		proc.Stop()
-	}
-}
-
-func (m *NetworkManager) launchStandaloneAsync(prof config.EasyTierProfile, mygoID string, localPort uint16) {
+// Close retires admission before waiting for child and CLI exit or native retention.
+func (r *standaloneRunner) Close() error {
+	m := r.manager
 	m.mu.Lock()
-	if !m.started || m.closed {
-		m.mu.Unlock()
-		return
+	if m.runners[r.profileID] == r {
+		delete(m.runners, r.profileID)
+		if !m.closed {
+			m.resetRoutesLocked()
+			m.disc.InvalidateOverlay()
+		}
 	}
-	rctx, rcancel := context.WithCancel(m.runCtx)
-	runner := &standaloneRunner{
-		profileID:  prof.ID,
-		prof:       prof,
-		mygoNodeID: mygoID,
-		localPort:  localPort,
-		cancel:     rcancel,
-		snap:       standaloneSnapshot{State: "starting"},
-	}
-	m.runners[prof.ID] = runner
-	factory := m.cfg.standaloneFactory
-	serviceName := m.cfg.ServiceName
-	m.wg.Add(1)
 	m.mu.Unlock()
-
-	go func() {
-		defer m.wg.Done()
-		var secret string
-		if prof.HasSecret && m.cfg.SecretStore != nil {
-			if s, err := m.cfg.SecretStore.LoadEasyTierSecret(prof.ID); err == nil {
-				secret = s
-			}
-		}
-
-		if factory != nil {
-			proc := factory(rctx, prof, secret, localPort, func() {
-				m.notifyStandaloneEndpoints()
-				m.notifyChanged()
-			})
-			runner.mu.Lock()
-			if runner.stopped || rctx.Err() != nil {
-				runner.mu.Unlock()
-				if proc != nil {
-					proc.Stop()
-				}
-				return
-			}
-			runner.proc = proc
-			runner.mu.Unlock()
-			m.notifyStandaloneEndpoints()
-			m.notifyChanged()
-			return
-		}
-
-		hostname := peerdisc.FormatMeshHostname(serviceName, mygoID, localPort)
-		if hostname == "" {
-			hostname = "mygo-node"
-		}
-
-		if m.cfg.ffiLib != nil || androidEasyTierFFISupported {
-			lib := m.cfg.ffiLib
-			var err error
-			if lib == nil {
-				lib, err = openAndroidEasyTierFFI()
-				m.mu.Lock()
-				if err != nil {
-					m.coreStatus.Installed = false
-					m.coreStatus.LastError = storage.RedactLog(err.Error())
-				} else {
-					m.coreStatus.Installed = true
-					m.coreStatus.LastError = ""
-				}
-				m.mu.Unlock()
-			}
-			if err != nil {
-				runner.mu.Lock()
-				runner.snap = standaloneSnapshot{
-					State:     "error",
-					LastError: storage.RedactLog(err.Error()),
-				}
-				runner.mu.Unlock()
-				m.notifyChanged()
-				return
-			}
-			proc, err := startFFIEasyTierProcess(rctx, lib, m.ffiReg, prof, secret, hostname, localPort, m.cfg.ffiPollInterval, func() {
-				m.notifyStandaloneEndpoints()
-				m.notifyChanged()
-			})
-			if err != nil {
-				runner.mu.Lock()
-				runner.snap = standaloneSnapshot{
-					State:     "error",
-					LastError: storage.RedactLog(err.Error()),
-				}
-				runner.mu.Unlock()
-				m.notifyChanged()
-				return
-			}
-			runner.mu.Lock()
-			if runner.stopped || rctx.Err() != nil {
-				runner.mu.Unlock()
-				proc.Stop()
-				return
-			}
-			runner.proc = proc
-			runner.mu.Unlock()
-			m.notifyStandaloneEndpoints()
-			m.notifyChanged()
-			return
-		}
-
-		core, err := m.ensureEasyTierCoreInstalled(rctx)
-		if err != nil {
-			runner.mu.Lock()
-			runner.snap = standaloneSnapshot{
-				State:     "error",
-				LastError: storage.RedactLog(err.Error()),
-			}
-			runner.mu.Unlock()
-			m.notifyChanged()
-			return
-		}
-
-		proc, err := startRealEasyTierProcess(rctx, core, prof, secret, hostname, localPort, func() {
-			m.notifyStandaloneEndpoints()
-			m.notifyChanged()
-		})
-		if err != nil {
-			runner.mu.Lock()
-			runner.snap = standaloneSnapshot{
-				State:     "error",
-				LastError: storage.RedactLog(err.Error()),
-			}
-			runner.mu.Unlock()
-			m.notifyChanged()
-			return
-		}
-
-		runner.mu.Lock()
-		if runner.stopped || rctx.Err() != nil {
-			runner.mu.Unlock()
-			proc.Stop()
-			return
-		}
-		runner.proc = proc
-		runner.mu.Unlock()
-		m.notifyStandaloneEndpoints()
-		m.notifyChanged()
-	}()
+	r.cancel()
+	if p, ok := r.proc.(*ffiEasyTierProcess); ok {
+		return p.Close()
+	}
+	if r.proc != nil {
+		r.proc.Stop()
+	}
+	if r.release != nil {
+		r.release()
+	}
+	return nil
 }
 
-func (m *NetworkManager) ensureEasyTierCoreInstalled(ctx context.Context) (etcores.InstalledCore, error) {
+// acquireCore leases a verified installation through the child and CLI lifetime.
+func (m *NetworkManager) acquireCore(ctx context.Context) (etcores.InstalledCore, func(), error) {
 	asset, ok := etcores.PinnedAsset(runtime.GOOS, runtime.GOARCH)
 	if !ok {
-		return etcores.InstalledCore{}, etcores.ErrUnsupportedTarget
+		return etcores.InstalledCore{}, nil, etcores.ErrUnsupportedTarget
 	}
 
 	m.coreInstallMu.Lock()
 	defer m.coreInstallMu.Unlock()
 
 	baseDir := m.cfg.CoresDir
-	if strings.TrimSpace(baseDir) == "" {
-		dir, err := etcores.SharedDir()
-		if err != nil {
-			return etcores.InstalledCore{}, err
-		}
-		baseDir = dir
-	}
-	if core, ok := etcores.FindInstalled(baseDir, asset.Tag); ok {
-		m.mu.Lock()
-		m.coreStatus.Installed = true
-		m.coreStatus.Downloading = false
-		m.coreStatus.LastError = ""
-		m.mu.Unlock()
-		return core, nil
-	}
-
 	m.mu.Lock()
-	m.coreStatus.Downloading = true
+	m.coreStatus.Downloading = !m.coreStatus.Installed
 	m.coreStatus.DownloadedBytes = 0
 	m.coreStatus.TotalBytes = asset.Size
 	m.coreStatus.LastError = ""
@@ -289,7 +122,7 @@ func (m *NetworkManager) ensureEasyTierCoreInstalled(ctx context.Context) (etcor
 	m.notifyChanged()
 
 	var lastNotify time.Time
-	core, err := etcores.EnsureInstalled(ctx, etcores.Options{
+	core, release, err := etcores.AcquireInstalled(ctx, etcores.Options{
 		BaseDir: baseDir,
 		OnProgress: func(p etcores.Progress) {
 			m.mu.Lock()
@@ -315,7 +148,7 @@ func (m *NetworkManager) ensureEasyTierCoreInstalled(ctx context.Context) (etcor
 	}
 	m.mu.Unlock()
 	m.notifyChanged()
-	return core, err
+	return core, release, err
 }
 
 // BuildStandaloneEasyTierCommand constructs a zero-privilege no_tun
@@ -368,6 +201,7 @@ func BuildStandaloneEasyTierCommand(
 	return cmd
 }
 
+// realEasyTierProcess owns a desktop child and all associated CLI work.
 type realEasyTierProcess struct {
 	core       etcores.InstalledCore
 	rpcAddr    string
@@ -380,6 +214,7 @@ type realEasyTierProcess struct {
 	wg   sync.WaitGroup
 }
 
+// startRealEasyTierProcess starts a child with ephemeral RPC and SOCKS ports.
 func startRealEasyTierProcess(
 	parent context.Context,
 	core etcores.InstalledCore,
@@ -397,6 +232,9 @@ func startRealEasyTierProcess(
 		return nil, fmt.Errorf("peer: allocate easytier rpc port: %w", err)
 	}
 
+	if rpcPort == socksPort {
+		return nil, fmt.Errorf("peer: conflicting loopback ports")
+	}
 	ctx, cancel := context.WithCancel(parent)
 	cmd := BuildStandaloneEasyTierCommand(ctx, core.CoreBinary, prof, secret, StandaloneRunOptions{
 		Hostname:      hostname,
@@ -415,10 +253,7 @@ func startRealEasyTierProcess(
 		socks5Addr: fmt.Sprintf("127.0.0.1:%d", socksPort),
 		cancel:     cancel,
 		onUpdate:   onUpdate,
-		snap: standaloneSnapshot{
-			State:      "running",
-			Socks5Addr: fmt.Sprintf("127.0.0.1:%d", socksPort),
-		},
+		snap:       standaloneSnapshot{State: "starting"},
 	}
 
 	rp.wg.Add(2)
@@ -428,8 +263,9 @@ func startRealEasyTierProcess(
 		if ctx.Err() != nil {
 			return
 		}
+		cancel()
 		rp.mu.Lock()
-		rp.snap.State = "error"
+		rp.snap = standaloneSnapshot{State: "error"}
 		if err != nil {
 			rp.snap.LastError = storage.RedactLog(err.Error())
 		}
@@ -447,6 +283,7 @@ func startRealEasyTierProcess(
 	return rp, nil
 }
 
+// Snapshot returns a defensive copy of the last readiness sample.
 func (p *realEasyTierProcess) Snapshot() standaloneSnapshot {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -455,51 +292,81 @@ func (p *realEasyTierProcess) Snapshot() standaloneSnapshot {
 	return cp
 }
 
+// Stop cancels both the child and CLI work and waits for their exit.
 func (p *realEasyTierProcess) Stop() {
 	p.cancel()
 	p.wg.Wait()
 }
 
+// pollLoop withdraws stale readiness and bounds repeated observation failures.
 func (p *realEasyTierProcess) pollLoop(ctx context.Context) {
-	pollOnce := func() {
-		if p.core.CLIBinary == "" {
-			return
-		}
-		selfIP, selfDomain := p.queryNodeInfo(ctx)
-		peers := p.queryPeers(ctx)
-
-		p.mu.Lock()
-		changed := p.snap.VirtualIPv4 != selfIP || p.snap.VirtualDomain != selfDomain || p.snap.PeerCount != len(peers)
-		p.snap.VirtualIPv4 = selfIP
-		p.snap.VirtualDomain = selfDomain
-		p.snap.Peers = peers
-		p.snap.PeerCount = len(peers)
-		p.mu.Unlock()
-
-		if changed && p.onUpdate != nil {
-			p.onUpdate()
-		}
-	}
-
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(1500 * time.Millisecond):
-		pollOnce()
-	}
-
-	ticker := time.NewTicker(8 * time.Second)
-	defer ticker.Stop()
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			pollOnce()
+		case <-time.After(1500 * time.Millisecond):
+		}
+		ip, domain := p.queryNodeInfo(ctx)
+		ready := ip != "" && standaloneProxyReady(ctx, p.socks5Addr)
+		next := standaloneSnapshot{State: "starting"}
+		if ready {
+			peers := p.queryPeers(ctx)
+			next = standaloneSnapshot{State: "running", VirtualIPv4: ip, VirtualDomain: domain, Socks5Addr: p.socks5Addr, Peers: peers, PeerCount: len(peers)}
+			failures = 0
+		} else {
+			failures++
+			if failures >= 5 {
+				next.State = "error"
+				next.LastError = "standalone readiness timeout"
+			}
+		}
+		p.mu.Lock()
+		if ctx.Err() != nil {
+			p.mu.Unlock()
+			return
+		}
+		changed := snapshotChanged(p.snap, next)
+		p.snap = next
+		p.mu.Unlock()
+		if changed && p.onUpdate != nil {
+			p.onUpdate()
+		}
+		if next.State == "error" {
+			return
+		}
+		if ready {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(6500 * time.Millisecond):
+			}
 		}
 	}
 }
 
+// snapshotChanged compares addresses and names even when the peer count is stable.
+func snapshotChanged(a, b standaloneSnapshot) bool {
+	return a.State != b.State || a.VirtualIPv4 != b.VirtualIPv4 || a.VirtualDomain != b.VirtualDomain || a.Socks5Addr != b.Socks5Addr || a.LastError != b.LastError || !slices.Equal(a.Peers, b.Peers)
+}
+
+// standaloneProxyReady requires a SOCKS5 no-auth negotiation on the allocated loopback socket.
+func standaloneProxyReady(ctx context.Context, addr string) bool {
+	c, err := (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err = c.Write([]byte{5, 1, 0}); err != nil {
+		return false
+	}
+	var reply [2]byte
+	_, err = io.ReadFull(c, reply[:])
+	return err == nil && reply == [2]byte{5, 0}
+}
+
+// queryNodeInfo reads the current RPC identity through the leased CLI.
 func (p *realEasyTierProcess) queryNodeInfo(ctx context.Context) (string, string) {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -516,6 +383,7 @@ func (p *realEasyTierProcess) queryNodeInfo(ctx context.Context) (string, string
 	return parseEasyTierNodeInfo(raw)
 }
 
+// parseEasyTierNodeInfo extracts a usable address and the configured DNS zone.
 func parseEasyTierNodeInfo(raw map[string]any) (string, string) {
 	var selfIP string
 	if v, ok := raw["ipv4_addr"].(string); ok {
@@ -549,6 +417,7 @@ func parseEasyTierNodeInfo(raw map[string]any) (string, string) {
 	return selfIP, selfDomain
 }
 
+// sanitizeStandaloneHostname normalizes a mesh hostname label.
 func sanitizeStandaloneHostname(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
@@ -565,6 +434,7 @@ func sanitizeStandaloneHostname(raw string) string {
 	return strings.Trim(b.String(), "-")
 }
 
+// queryPeers collects usable IPv4 peer routes through the leased CLI.
 func (p *realEasyTierProcess) queryPeers(ctx context.Context) []standalonePeerInfo {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -604,6 +474,7 @@ func (p *realEasyTierProcess) queryPeers(ctx context.Context) []standalonePeerIn
 	return peers
 }
 
+// allocateLoopbackPort selects an ephemeral port for a local service.
 func allocateLoopbackPort() (uint16, error) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
