@@ -1,5 +1,13 @@
 # Version history
 
+## v0.3.2
+
+- Keep a verified, manually entered address across pairing and preview. Reject delayed name and endpoint updates from an earlier pairing, including when the certificate is unchanged.
+- Withdraw advertised addresses when a listener is deliberately stopped. Preserve local overrides, independently observed routes and pending sync requests. A request queued offline can be retried or canceled using the same ID.
+- Retain alternative networks when address lists are full. Automatic probes give a working IP priority over backup names and reserve time for fallback when an IP stops responding.
+- Suspend idle desktop CLI polling while keeping passive listeners available. Skip unchanged round-trip time updates.
+- Updated MyGo-Network to `v0.3.1` and MyGo to `v1.0.0-beta.17`. Checked Go `1.27.5`, MyGo-UI `v0.2.0` and MyGo-Helper `v0.1.2`, unchanged.
+
 ## v0.3.1
 
 - Fixed a race that could remove a newly paired peer if a reverse request arrived before the initiator finished saving the pairing. The selected certificate receives a retryable denial during that interval. Access still requires a stored pairing.

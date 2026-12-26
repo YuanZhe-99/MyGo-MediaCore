@@ -133,15 +133,28 @@ func (n *Node) syncPeerDisplayName(ctx context.Context, rec storage.PairedPeer) 
 	if n.displayNameAnnounced(rec.NodeID) == curName {
 		return false
 	}
-	remoteName, matched, err := peer.AnnounceDisplayNameWithPath(n.peerRequestContext(ctx, rec), n.PeerIdentity(), rec, curName)
+	current, session, err := n.store.BeginPeerSession(ctx, rec.NodeID)
+	if err != nil {
+		return false
+	}
+	defer session.Close()
+	if current.CertSHA256 != rec.CertSHA256 {
+		return false
+	}
+	remoteName, matched, err := peer.AnnounceDisplayNameWithPath(n.peerRequestContext(ctx, current), n.PeerIdentity(), current, curName)
 	if err == nil || errors.Is(err, peer.ErrEndpointUnsupported) {
-		n.markDisplayNameAnnounced(rec.NodeID, curName)
-		if matched.Addr != "" && (matched.Addr != rec.Address || matched.NetworkID != "") {
-			if err := n.store.TouchPeerEndpoint(ctx, rec, matched); err != nil {
-				return false
+		var changed bool
+		err = session.Apply(ctx, func() error {
+			if matched.Addr != "" && (matched.Addr != current.Address || matched.NetworkID != "") {
+				if err := n.store.TouchPeerEndpoint(ctx, current, matched); err != nil {
+					return err
+				}
 			}
-		}
-		return n.applyPeerDisplayName(ctx, rec.NodeID, rec.DisplayName, remoteName)
+			n.markDisplayNameAnnounced(current.NodeID, curName)
+			changed = n.applyPeerDisplayName(ctx, current.NodeID, current.DisplayName, remoteName)
+			return nil
+		})
+		return err == nil && changed
 	}
 	return false
 }
@@ -286,11 +299,17 @@ func endpointsDigest(eps []peer.AdvertisedEndpoint) string {
 	return b.String()
 }
 
+// announceEndpointsAsync serializes complete snapshots and deliberate withdrawals.
 func (n *Node) announceEndpointsAsync() {
-	if n.peerSrv == nil || !n.peerSrv.Running() || !n.BackgroundWorkAllowed() {
+	if n.peerSrv == nil || !n.BackgroundWorkAllowed() {
 		return
 	}
+	running := n.peerSrv.Running()
 	n.epSyncMu.Lock()
+	if !running && !n.epWithdraw {
+		n.epSyncMu.Unlock()
+		return
+	}
 	n.epAnnouncePending = true
 	if n.epAnnounceRunning {
 		n.epSyncMu.Unlock()
@@ -324,23 +343,27 @@ func (n *Node) announceEndpointsAsync() {
 				return
 			}
 			n.epAnnouncePending = false
+			withdraw := n.epWithdraw
 			n.epSyncMu.Unlock()
 
-			if n.peerSrv == nil || !n.peerSrv.Running() {
+			if n.peerSrv == nil || n.peerSrv.Running() == withdraw {
 				continue
 			}
 			peers, err := n.store.ListPeerBindings(bg)
 			if err != nil || !slices.ContainsFunc(peers, func(p storage.PairedPeer) bool { return len(p.EffectiveAddresses()) > 0 }) {
 				continue
 			}
-			eps := n.peerSrv.AdvertisedEndpoints()
-			if len(eps) == 0 {
-				continue
+			eps := []peer.AdvertisedEndpoint{}
+			if !withdraw {
+				eps = n.peerSrv.AdvertisedEndpoints()
+				if len(eps) == 0 {
+					continue
+				}
 			}
 			local := n.PeerIdentity()
 			dig := local.MyGoNodeID + "\x00" + endpointsDigest(eps)
 			n.epSyncMu.Lock()
-			if n.epAnnouncedDig == dig {
+			if n.epWithdraw != withdraw || n.epAnnouncedDig == dig {
 				n.epSyncMu.Unlock()
 				continue
 			}
@@ -406,12 +429,8 @@ func (n *Node) announceEndpointsAsync() {
 								return e
 							}
 						}
-						filtered := peer.FilterRemoteEndpoints(remoteEps, storage.IsLoopbackPeerAddress(matched.Addr))
-						if len(filtered) == 0 {
-							return nil
-						}
 						var writeErr error
-						_, updated, writeErr = n.store.SyncPeerRemoteEndpointsChanged(pctx, rec.NodeID, filtered, true)
+						updated, writeErr = n.applyRemoteAdvertisedEndpoints(pctx, rec.NodeID, matched.Addr, remoteEps)
 						return writeErr
 					})
 					n.recordAnnouncement(rec.NodeID, key, n.clock(), err == nil)
@@ -439,16 +458,21 @@ func (n *Node) announceEndpointsAsync() {
 	}
 }
 
-func (n *Node) applyRemoteAdvertisedEndpoints(ctx context.Context, peerID identity.NodeID, connectedAddr string, eps []peer.AdvertisedEndpoint) bool {
-	if peerID == "" || len(eps) == 0 {
-		return false
+// applyRemoteAdvertisedEndpoints preserves existing owners when the sender omitted
+// the field or supplied only invalid candidates. A present empty array is authoritative.
+func (n *Node) applyRemoteAdvertisedEndpoints(ctx context.Context, peerID identity.NodeID, connectedAddr string, eps []peer.AdvertisedEndpoint) (bool, error) {
+	if peerID == "" || eps == nil {
+		return false, nil
 	}
-	filtered := peer.FilterRemoteEndpoints(eps, storage.IsLoopbackPeerAddress(connectedAddr))
-	if len(filtered) == 0 {
-		return false
+	var filtered []storage.PeerEndpoint
+	if len(eps) > 0 {
+		filtered = peer.FilterRemoteEndpoints(eps, storage.IsLoopbackPeerAddress(connectedAddr))
+		if len(filtered) == 0 {
+			return false, nil
+		}
 	}
 	_, changed, err := n.store.SyncPeerRemoteEndpointsChanged(ctx, peerID, filtered, true)
-	return err == nil && changed
+	return changed, err
 }
 
 // SetPeerAdvertiseAddrs persists explicit advertised peer addresses (such as
@@ -528,23 +552,26 @@ func (n *Node) PairWithPeer(ctx context.Context, addr, code, expectedCertSHA256 
 		}
 	} else if target, err := nodeid.ParseTarget(trimmed); err == nil && target.Kind == nodeid.KindNodeID {
 		intent.MyGoNodeID = target.NodeID.Hex()
-		if nm := n.networkManager(); nm != nil {
+		nm := n.networkManager()
+		if nm != nil {
 			intent.Resolved = nm.ResolveTargetEndpoints(ctx, target.NodeID, 0)
-			if ctx.Err() != nil {
-				return storage.PairedPeer{}, ctx.Err()
-			}
-			if nm != n.networkManager() {
-				return storage.PairedPeer{}, context.Canceled
-			}
-			if len(intent.Resolved) > 0 {
-				return n.pairOnManager(ctx, intent, code, nm)
-			}
 		} else {
-			addrs = n.resolveNodeIDAddrs(ctx, target.NodeID)
+			// A LAN lookup supplies discovered paths. A manual preview also has
+			// a device ID, so that field alone cannot identify a resolved path.
+			for _, addr := range n.resolveLANNodeIDAddrs(ctx, target.NodeID) {
+				intent.Resolved = append(intent.Resolved, storage.PeerEndpoint{Addr: addr, Source: storage.EndpointSourceLANDiscovery})
+			}
 		}
-		if len(addrs) == 0 {
-			return storage.PairedPeer{}, errors.New("core: unable to resolve overlay endpoints for that MyGo NodeID")
+		if ctx.Err() != nil {
+			return storage.PairedPeer{}, ctx.Err()
 		}
+		if nm != n.networkManager() {
+			return storage.PairedPeer{}, context.Canceled
+		}
+		if len(intent.Resolved) > 0 {
+			return n.pairOnManager(ctx, intent, code, nm)
+		}
+		return storage.PairedPeer{}, errors.New("core: unable to resolve overlay endpoints for that MyGo NodeID")
 	}
 	if len(addrs) == 0 {
 		addrs = storage.ParsePeerAddresses(trimmed)
@@ -780,10 +807,10 @@ func (n *Node) probePeerOnce(ctx context.Context, peerNodeID identity.NodeID) (i
 	}
 	var committed, identityChanged bool
 	err = session.ObserveOutbound(ctx, true, func() error {
-		if len(info.AdvertisedEndpoints) > 0 {
-			n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, info.MatchedAddr, info.AdvertisedEndpoints)
+		if _, e := n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, info.MatchedAddr, info.AdvertisedEndpoints); e != nil {
+			return e
 		}
-		if info.Recovered {
+		if info.Recovered && (info.AdvertisedEndpoints == nil || len(info.AdvertisedEndpoints) > 0) {
 			if _, _, e := n.store.SyncPeerRemoteEndpointsChanged(ctx, peerNodeID, []storage.PeerEndpoint{info.MatchedEndpoint}, false); e != nil {
 				return e
 			}

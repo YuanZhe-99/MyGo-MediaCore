@@ -209,9 +209,12 @@ type realEasyTierProcess struct {
 	cancel     context.CancelFunc
 	onUpdate   func()
 
-	mu   sync.RWMutex
-	snap standaloneSnapshot
-	wg   sync.WaitGroup
+	mu            sync.RWMutex
+	snap          standaloneSnapshot
+	wg            sync.WaitGroup
+	passive       bool
+	policyChanged chan struct{}
+	cancelSample  context.CancelFunc
 }
 
 // startRealEasyTierProcess starts a child with ephemeral RPC and SOCKS ports.
@@ -298,33 +301,88 @@ func (p *realEasyTierProcess) Stop() {
 	p.wg.Wait()
 }
 
-// pollLoop withdraws stale readiness and bounds repeated observation failures.
+// setPassive cancels only observation. The child and its exit watcher keep serving inbound traffic.
+func (p *realEasyTierProcess) setPassive(passive bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.passive == passive {
+		return
+	}
+	p.passive = passive
+	if p.cancelSample != nil {
+		p.cancelSample()
+	}
+	if p.policyChanged != nil {
+		close(p.policyChanged)
+		p.policyChanged = nil
+	}
+}
+
+// pollLoop checks initial readiness even for a passive listener, then sleeps
+// until observation resumes. Process exit is monitored independently by Wait.
 func (p *realEasyTierProcess) pollLoop(ctx context.Context) {
 	failures := 0
+	delay := 1500 * time.Millisecond
 	for {
+		p.mu.Lock()
+		if p.policyChanged == nil {
+			p.policyChanged = make(chan struct{})
+		}
+		changedPolicy, passive := p.policyChanged, p.passive
+		idle := passive && p.snap.State == "running"
+		p.mu.Unlock()
+		var due <-chan time.Time
+		if !idle {
+			due = time.After(delay)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(1500 * time.Millisecond):
+		case <-changedPolicy:
+			delay = 0
+			continue
+		case <-due:
 		}
-		ip, domain := p.queryNodeInfo(ctx)
-		ready := ip != "" && standaloneProxyReady(ctx, p.socks5Addr)
+		p.mu.Lock()
+		if p.policyChanged != changedPolicy || ctx.Err() != nil {
+			p.mu.Unlock()
+			continue
+		}
+		sample, cancel := context.WithCancel(ctx)
+		p.cancelSample = cancel
+		p.mu.Unlock()
+		ip, domain := p.queryNodeInfo(sample)
+		ready := ip != "" && standaloneProxyReady(sample, p.socks5Addr)
 		next := standaloneSnapshot{State: "starting"}
 		if ready {
-			peers := p.queryPeers(ctx)
+			var peers []standalonePeerInfo
+			if !passive && sample.Err() == nil {
+				peers = p.queryPeers(sample)
+			}
 			next = standaloneSnapshot{State: "running", VirtualIPv4: ip, VirtualDomain: domain, Socks5Addr: p.socks5Addr, Peers: peers, PeerCount: len(peers)}
+		}
+		cancel()
+		p.mu.Lock()
+		p.cancelSample = nil
+		if ctx.Err() != nil {
+			p.mu.Unlock()
+			return
+		}
+		if p.policyChanged != changedPolicy {
+			p.mu.Unlock()
+			delay = 0
+			continue
+		}
+		if ready {
 			failures = 0
+			delay = 8 * time.Second
 		} else {
+			delay = 1500 * time.Millisecond
 			failures++
 			if failures >= 5 {
 				next.State = "error"
 				next.LastError = "standalone readiness timeout"
 			}
-		}
-		p.mu.Lock()
-		if ctx.Err() != nil {
-			p.mu.Unlock()
-			return
 		}
 		changed := snapshotChanged(p.snap, next)
 		p.snap = next
@@ -334,13 +392,6 @@ func (p *realEasyTierProcess) pollLoop(ctx context.Context) {
 		}
 		if next.State == "error" {
 			return
-		}
-		if ready {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(6500 * time.Millisecond):
-			}
 		}
 	}
 }

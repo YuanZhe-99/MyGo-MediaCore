@@ -58,6 +58,32 @@ func TestRunnerFailureRetiresRoutes(t *testing.T) {
 	}
 }
 
+// TestPassiveDesktopObservation checks that a ready listener sleeps through multiple poll periods.
+func TestPassiveDesktopObservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := &realEasyTierProcess{snap: standaloneSnapshot{State: "running", PeerCount: 2}}
+		p.setPassive(true)
+		done := make(chan struct{})
+		go func() { defer close(done); p.pollLoop(ctx) }()
+		synctest.Wait()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if got := p.Snapshot(); got.State != "running" || got.PeerCount != 2 {
+			t.Fatal("passive listener was polled")
+		}
+		p.setPassive(false)
+		synctest.Wait()
+		// This fixture has no CLI. A resumed sample immediately drops readiness.
+		if got := p.Snapshot(); got.State != "starting" {
+			t.Fatal("foreground did not resume observation", got.State)
+		}
+		cancel()
+		<-done
+	})
+}
+
 // TestNativeReadinessExpires ensures empty native snapshots cannot keep a dead proxy advertised.
 func TestNativeReadinessExpires(t *testing.T) {
 	for _, reply := range []string{"", `{"running":false}`, `{"running":true}`} {

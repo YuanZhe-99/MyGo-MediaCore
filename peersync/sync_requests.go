@@ -55,10 +55,6 @@ func (e *Engine) RequestLibrarySync(ctx context.Context, libraryID identity.Libr
 	if peerRec.DeviceKind == storage.DeviceKindMobile {
 		return storage.SyncLibraryRequest{}, ErrMobileSyncUnsupported
 	}
-	if len(peerRec.EffectiveAddresses()) == 0 {
-		return storage.SyncLibraryRequest{}, errors.New("peersync: peer has no address")
-	}
-
 	requests, err := e.store.ListSyncLibraryRequests(ctx, storage.SyncRequestStatusPending)
 	if err != nil {
 		return storage.SyncLibraryRequest{}, err
@@ -72,7 +68,8 @@ func (e *Engine) RequestLibrarySync(ctx context.Context, libraryID identity.Libr
 			break
 		}
 	}
-	if req.RequestID == "" {
+	creating := req.RequestID == ""
+	if creating {
 		requestID, err := newSyncRequestID()
 		if err != nil {
 			return storage.SyncLibraryRequest{}, err
@@ -88,15 +85,36 @@ func (e *Engine) RequestLibrarySync(ctx context.Context, libraryID identity.Libr
 			Direction:         storage.SyncRequestDirectionOutgoing,
 			Status:            storage.SyncRequestStatusPending,
 		}
-		if err := e.store.CreateSyncLibraryRequest(ctx, req); err != nil {
-			return storage.SyncLibraryRequest{}, err
-		}
 	} else if name := strings.TrimSpace(lib.Name); name != "" && name != req.SourceLibraryName {
 		req.SourceLibraryName = name
 		req.LocalLibraryName = name
+		req.LastError = ""
 	}
-
+	// A deliberate withdrawal removes the route, not the user's pending choice.
+	// Save the initial offline state in one write, without attempting a stale path.
+	if len(peerRec.EffectiveAddresses()) == 0 {
+		return e.queueWithoutAddress(ctx, req)
+	}
+	if creating {
+		if err := e.store.CreateSyncLibraryRequest(ctx, req); err != nil {
+			return storage.SyncLibraryRequest{}, err
+		}
+	}
 	return e.deliverSyncRequest(ctx, peerRec, req)
+}
+
+// queueWithoutAddress keeps the request ID stable until an authenticated path returns.
+func (e *Engine) queueWithoutAddress(ctx context.Context, req storage.SyncLibraryRequest) (storage.SyncLibraryRequest, error) {
+	err := errors.New("peersync: peer has no address")
+	if req.LastError != err.Error() {
+		req.LastError = err.Error()
+		req.UpdatedAt = e.now()
+		if writeErr := e.store.CreateSyncLibraryRequest(ctx, req); writeErr != nil {
+			return storage.SyncLibraryRequest{}, writeErr
+		}
+		e.emitStateChanged()
+	}
+	return req, err
 }
 
 // RetrySyncRequest re-delivers a pending outgoing sync request (for example
@@ -123,12 +141,7 @@ func (e *Engine) RetrySyncRequest(ctx context.Context, requestID string) (storag
 		return storage.SyncLibraryRequest{}, ErrMobileSyncUnsupported
 	}
 	if len(peerRec.EffectiveAddresses()) == 0 {
-		err := errors.New("peersync: peer has no address")
-		req.LastError = storage.RedactLog(err.Error())
-		req.UpdatedAt = e.now()
-		_ = e.store.CreateSyncLibraryRequest(ctx, req)
-		e.emitStateChanged()
-		return req, err
+		return e.queueWithoutAddress(ctx, req)
 	}
 	if lib, lerr := e.store.GetLibrary(ctx, req.LocalLibraryID); lerr == nil && strings.TrimSpace(lib.Name) != "" {
 		req.SourceLibraryName = strings.TrimSpace(lib.Name)

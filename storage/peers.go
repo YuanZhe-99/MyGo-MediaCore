@@ -367,9 +367,19 @@ func NormalizePeerEndpoints(in []PeerEndpoint) []PeerEndpoint {
 			}
 			return a.Addr < b.Addr
 		})
-		// The highest-ranked source admits the path. Withdrawal of that source
-		// must still leave the other owners available.
+		// Keep all owners of a selected path. Reserve manual choices first, then
+		// one path per network before filling the remaining slots by quality.
 		clear(paths)
+		seenNetwork := make(map[string]bool)
+		for _, ep := range out {
+			if endpointSourceRank(ep.Source) <= 1 || !seenNetwork[ep.NetworkID] {
+				paths[ep.pathKey()] = true
+				seenNetwork[ep.NetworkID] = true
+				if len(paths) == maxPeerAddresses {
+					break
+				}
+			}
+		}
 		kept := out[:0]
 		for _, ep := range out {
 			path := ep.pathKey()
@@ -1040,7 +1050,7 @@ func (s *Store) upsertPairedPeer(ctx context.Context, p PairedPeer, reset bool) 
 		incomingAddrs := MergePeerAddresses([]string{primary}, p.Addresses)
 		seed := make([]PeerEndpoint, 0, len(incomingAddrs))
 		for _, a := range incomingAddrs {
-			if IsInvalidProxyOrReservedAddress(a) {
+			if IsInvalidProxyOrReservedAddress(a) || p.EndpointTier(a) == 1 {
 				continue
 			}
 			seed = append(seed, PeerEndpoint{
@@ -1215,12 +1225,12 @@ func (s *Store) SetPeerUserdataPermission(ctx context.Context, nodeID identity.N
 	return err
 }
 
-// SetPeerRTT stores the most recent measured round-trip time in milliseconds.
+// SetPeerRTT updates the stored measurement only when its normalized value changes.
 func (s *Store) SetPeerRTT(ctx context.Context, nodeID identity.NodeID, rttMs int) error {
 	if rttMs < 0 {
 		rttMs = 0
 	}
-	_, err := s.mediaDB.ExecContext(ctx, `UPDATE paired_peers SET last_rtt_ms = ? WHERE node_id = ?`, rttMs, string(nodeID))
+	_, err := s.mediaDB.ExecContext(ctx, `UPDATE paired_peers SET last_rtt_ms = ? WHERE node_id = ? AND last_rtt_ms IS NOT ?`, rttMs, string(nodeID), rttMs)
 	return err
 }
 

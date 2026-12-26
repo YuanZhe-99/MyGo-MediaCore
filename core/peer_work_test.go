@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -116,6 +117,36 @@ func TestEmptyAnnouncement(t *testing.T) {
 	}
 	if reads.Load() != 0 {
 		t.Fatalf("empty announcement projected addresses %d times", reads.Load())
+	}
+}
+
+// TestListenerWithdrawal sends an explicit empty snapshot on an intentional stop.
+func TestListenerWithdrawal(t *testing.T) {
+	withdrawn := make(chan bool, 1)
+	n, _ := faultPeer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/peer/v1/device/endpoints" {
+			var data struct {
+				Endpoints []peer.AdvertisedEndpoint `json:"endpoints"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&data); err == nil && data.Endpoints != nil && len(data.Endpoints) == 0 {
+				select {
+				case withdrawn <- true:
+				default:
+				}
+			}
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	if err := n.peerSrv.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.SetRemoteAccess(t.Context(), false, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-withdrawn:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing withdrawal after explicit stop")
 	}
 }
 

@@ -22,12 +22,12 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）面向 **Windows、mac
 
 | 组件 | 版本 | 版本来源 |
 |---|---|---|
-| 模块当前发行标签 | v0.3.1 | Git 标签 / [version-history.md](version-history.md) |
+| 模块当前发行标签 | v0.3.2 | Git 标签 / [version-history.md](version-history.md) |
 | Go | 1.27.5 | `go.mod` |
-| MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.16 | `go.mod` |
+| MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.17 | `go.mod` |
 | MyGo-Helper (`github.com/YuanZhe-99/MyGo-Helper`) | v0.1.2 | `go.mod` |
 | MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.2.0 | `go.mod` |
-| MyGo-Network (`github.com/YuanZhe-99/MyGo-Network`) | v0.3.0 | `go.mod` |
+| MyGo-Network (`github.com/YuanZhe-99/MyGo-Network`) | v0.3.1 | `go.mod` |
 | SQLite 驱动 (`modernc.org/sqlite`) | v1.64.0 | `go.mod` |
 | fsnotify (`github.com/fsnotify/fsnotify`) | v1.8.0 | `go.mod` |
 | EasyTier（桌面 `no_tun` 核心 / Android `libeasytier_ffi.so`） | v2.7.2 | `MyGo-Network/etcores`（`PinnedTag`）/ `tools/build_android_easytier.sh` |

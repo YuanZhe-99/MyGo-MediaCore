@@ -67,10 +67,10 @@ func (n *Node) fetchPeerCatalog(ctx context.Context, rec storage.PairedPeer, ses
 		return 0, errors.New("core: invalid catalog manifest")
 	}
 	matched := manifest.MatchedEndpoint
-	if len(manifest.AdvertisedEndpoints) > 0 {
+	if manifest.AdvertisedEndpoints != nil {
 		if err := session.Apply(ctx, func() error {
-			n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, matched.Addr, manifest.AdvertisedEndpoints)
-			return nil
+			_, err := n.applyRemoteAdvertisedEndpoints(ctx, peerNodeID, matched.Addr, manifest.AdvertisedEndpoints)
+			return err
 		}); err != nil {
 			return 0, err
 		}
@@ -80,7 +80,7 @@ func (n *Node) fetchPeerCatalog(ctx context.Context, rec storage.PairedPeer, ses
 	})
 	// Reuse the authenticated route for subsequent pages. Only a targeted refresh
 	// can introduce a path absent from the original pairing snapshot.
-	if !known && matched.Addr != "" {
+	if !known && matched.Addr != "" && (manifest.AdvertisedEndpoints == nil || len(manifest.AdvertisedEndpoints) > 0) {
 		matched.Reachable = true
 		matched.LastVerifiedAt = n.clock().UTC().Unix()
 		if err := session.Apply(ctx, func() error {
@@ -94,13 +94,26 @@ func (n *Node) fetchPeerCatalog(ctx context.Context, rec storage.PairedPeer, ses
 		}
 	}
 	ctx = peer.WithPeerEndpoint(ctx, n.networkManager(), matched)
-	if manifest.MyGoNodeID != "" {
-		if changed, uerr := n.store.UpdatePeerMyGoNodeID(ctx, peerNodeID, manifest.MyGoNodeID); uerr == nil && changed {
+	if manifest.MyGoNodeID != "" && manifest.MyGoNodeID != rec.MyGoNodeID || manifest.DisplayName != "" && manifest.DisplayName != rec.DisplayName {
+		var deviceChanged bool
+		if err := session.Apply(ctx, func() error {
+			if manifest.MyGoNodeID != "" && manifest.MyGoNodeID != rec.MyGoNodeID {
+				var err error
+				deviceChanged, err = n.store.UpdatePeerMyGoNodeID(ctx, peerNodeID, manifest.MyGoNodeID)
+				if err != nil {
+					return err
+				}
+			}
+			if n.applyPeerDisplayName(ctx, peerNodeID, rec.DisplayName, manifest.DisplayName) {
+				rec.DisplayName = strings.TrimSpace(manifest.DisplayName)
+			}
+			return nil
+		}); err != nil {
+			return 0, err
+		}
+		if deviceChanged {
 			n.onBridgePeersUpdated(nil, nil)
 		}
-	}
-	if n.applyPeerDisplayName(ctx, peerNodeID, rec.DisplayName, manifest.DisplayName) {
-		rec.DisplayName = strings.TrimSpace(manifest.DisplayName)
 	}
 	if localName != "" {
 		if manifest.NameHeaderSeen {

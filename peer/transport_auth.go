@@ -22,6 +22,10 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 	return false
 }
 
+// peerSessionKey carries the pairing that admitted an incoming mutation.
+type peerSessionKey struct{}
+
+// requirePeer admits a pinned caller and binds delayed mutations to this pairing.
 func (s *Server) requirePeer(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
@@ -44,7 +48,10 @@ func (s *Server) requirePeer(next http.HandlerFunc) http.HandlerFunc {
 			_, _ = w.Write([]byte(`{"error":"peer_revoked","confirmed":true,"message":"untrusted or revoked peer"}`))
 			return
 		}
-		if r.URL.Path == "/peer/v1/unpair" {
+		name, _ := DecodeDisplayNameHeader(r.Header.Get(HeaderDisplayName()))
+		device := DecodeMyGoNodeIDHeader(r.Header.Get(HeaderMyGoNodeID()))
+		metadataChanged := name != "" && name != peerRec.DisplayName || device != "" && device != peerRec.MyGoNodeID
+		if metadataChanged || r.URL.Path == "/peer/v1/unpair" || r.URL.Path == "/peer/v1/device/endpoints" || r.URL.Path == "/peer/v1/device/name" {
 			current, session, err := s.store.BeginPeerSession(r.Context(), peerRec.NodeID)
 			if err != nil {
 				http.Error(w, "peer lookup unavailable", http.StatusServiceUnavailable)
@@ -55,18 +62,24 @@ func (s *Server) requirePeer(next http.HandlerFunc) http.HandlerFunc {
 				http.Error(w, "peer session changed", http.StatusConflict)
 				return
 			}
-			r = r.WithContext(context.WithValue(r.Context(), unpairSessionKey{}, session))
+			r = r.WithContext(context.WithValue(r.Context(), peerSessionKey{}, session))
 		}
-		_ = s.store.TouchPeerSeen(r.Context(), peerRec.NodeID, "")
-		if hdr := r.Header.Get(HeaderDisplayName()); hdr != "" {
-			if clean, ok := DecodeDisplayNameHeader(hdr); ok {
-				s.applyCallerDisplayName(r.Context(), &peerRec, clean)
-			}
+		var changed bool
+		touch := func() error {
+			_ = s.store.TouchPeerSeen(r.Context(), peerRec.NodeID, "")
+			changed = s.applyCallerMetadata(r.Context(), &peerRec, name, device)
+			return nil
 		}
-		if mgHdr := r.Header.Get(HeaderMyGoNodeID()); mgHdr != "" {
-			if norm := DecodeMyGoNodeIDHeader(mgHdr); norm != "" {
-				s.applyCallerMyGoNodeID(r.Context(), &peerRec, norm)
+		if session, ok := r.Context().Value(peerSessionKey{}).(*storage.PeerSession); ok {
+			if err := session.Apply(r.Context(), touch); err != nil {
+				http.Error(w, "peer session unavailable", http.StatusServiceUnavailable)
+				return
 			}
+		} else {
+			_ = touch()
+		}
+		if changed {
+			s.notifyPeerUpdated()
 		}
 		setDisplayNameHeader(w.Header(), s.DisplayName())
 		setMyGoNodeIDHeader(w.Header(), s.MyGoNodeID())
@@ -75,31 +88,24 @@ func (s *Server) requirePeer(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) applyCallerMyGoNodeID(ctx context.Context, peerRec *storage.PairedPeer, norm string) {
-	if peerRec == nil || norm == "" || norm == peerRec.MyGoNodeID {
-		return
+// applyCallerMetadata refreshes authenticated hints without invoking callbacks under a session lock.
+func (s *Server) applyCallerMetadata(ctx context.Context, rec *storage.PairedPeer, name, device string) bool {
+	changed := false
+	if name != "" && name != rec.DisplayName && s.store.UpdatePeerDisplayName(ctx, rec.NodeID, name) == nil {
+		rec.DisplayName = name
+		changed = true
 	}
-	changed, err := s.store.UpdatePeerMyGoNodeID(ctx, peerRec.NodeID, norm)
-	if err != nil || !changed {
-		return
+	if device != "" && device != rec.MyGoNodeID {
+		if updated, err := s.store.UpdatePeerMyGoNodeID(ctx, rec.NodeID, device); err == nil && updated {
+			rec.MyGoNodeID = device
+			changed = true
+		}
 	}
-	peerRec.MyGoNodeID = norm
-	s.mu.Lock()
-	cb := s.onPeerUpdated
-	s.mu.Unlock()
-	if cb != nil {
-		cb()
-	}
+	return changed
 }
 
-func (s *Server) applyCallerDisplayName(ctx context.Context, peerRec *storage.PairedPeer, clean string) {
-	if peerRec == nil || clean == "" || clean == peerRec.DisplayName {
-		return
-	}
-	if err := s.store.UpdatePeerDisplayName(ctx, peerRec.NodeID, clean); err != nil {
-		return
-	}
-	peerRec.DisplayName = clean
+// notifyPeerUpdated delivers a committed change outside the server and pairing locks.
+func (s *Server) notifyPeerUpdated() {
 	s.mu.Lock()
 	cb := s.onPeerUpdated
 	s.mu.Unlock()

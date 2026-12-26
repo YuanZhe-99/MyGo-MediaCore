@@ -9,6 +9,34 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 )
 
+// TestRTTWriteChanges checks matched rows even when SQLite could elide the disk write.
+func TestRTTWriteChanges(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir(), identity.NewNodeID(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id := identity.NewNodeID()
+	if err := s.UpsertPairedPeer(ctx, PairedPeer{NodeID: id, CertSHA256: string(id)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`CREATE TABLE rtt_writes (value INTEGER)`, `CREATE TRIGGER watch_rtt AFTER UPDATE OF last_rtt_ms ON paired_peers BEGIN INSERT INTO rtt_writes VALUES (NEW.last_rtt_ms); END`} {
+		if _, err := s.mediaDB.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rtt := range []int{5, 5, 6, 6, -1, 0} {
+		if err := s.SetPeerRTT(ctx, id, rtt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count int
+	if err := s.mediaDB.QueryRowContext(ctx, `SELECT count(*) FROM rtt_writes`).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("RTT assignments=%d, err=%v", count, err)
+	}
+}
+
 // TestEndpointProbeWriteCounts counts SQL assignments even when a column retains its value.
 func TestEndpointProbeWriteCounts(t *testing.T) {
 	ctx := t.Context()

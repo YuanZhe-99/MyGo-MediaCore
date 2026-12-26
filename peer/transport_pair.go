@@ -287,7 +287,12 @@ func pairWithIntent(ctx context.Context, localID Identity, localName string, loc
 		}
 		remoteEps = FilterRemoteEndpoints(adv, allowLoopback)
 	}
-	// Ensure the winning pairing address is always represented and marked reachable.
+	// Only a verified literal typed by this user is a local override. Invitations,
+	// discovered cards and addresses resolved from a device ID retain their scope.
+	var manual []string
+	if intent.Source == "manual" && len(intent.Resolved) == 0 && win.networkID == "" && !storage.IsInvalidProxyOrReservedAddress(addr) {
+		manual = []string{addr}
+	}
 	nowUnix := time.Now().UTC().Unix()
 	winFound := false
 	for i := range remoteEps {
@@ -298,7 +303,7 @@ func pairWithIntent(ctx context.Context, localID Identity, localName string, loc
 			break
 		}
 	}
-	if !winFound && !storage.IsInvalidProxyOrReservedAddress(addr) {
+	if !winFound && len(manual) == 0 && !storage.IsInvalidProxyOrReservedAddress(addr) {
 		remoteEps = append([]storage.PeerEndpoint{{
 			NetworkID:      win.networkID,
 			Addr:           addr,
@@ -315,7 +320,7 @@ func pairWithIntent(ctx context.Context, localID Identity, localName string, loc
 		MyGoNodeID:      identity.NormalizeMyGoNodeID(pr.MyGoNodeID),
 		DisplayName:     pr.DisplayName,
 		Address:         addr,
-		Addresses:       storage.MergePeerAddresses([]string{addr}, pr.PeerAddrs),
+		ManualAddresses: manual,
 		RemoteEndpoints: remoteEps,
 		CertSHA256:      CertFingerprintHex(serverDER),
 		Platform:        pr.Platform,

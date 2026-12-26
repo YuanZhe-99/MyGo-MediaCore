@@ -45,6 +45,42 @@ func restartNodeServer(t *testing.T, tn *testNode) {
 	})
 }
 
+// TestSyncRequestAfterWithdrawal keeps one retryable request without resurrecting a withdrawn path.
+func TestSyncRequestAfterWithdrawal(t *testing.T) {
+	ctx := t.Context()
+	clk := newTestClock()
+	a := newTestNode(t, "Requester", clk, storage.DeviceKindDesktop, 1<<20, "linux")
+	b := newTestNode(t, "Recipient", clk, storage.DeviceKindDesktop, 1<<20, "linux")
+	pairNodes(t, a, b, storage.DeviceKindDesktop, storage.DeviceKindDesktop)
+	lib := createLib(t, a, "Source")
+	if rec, err := a.store.SetPeerAddresses(ctx, b.id.NodeID, nil); err != nil || len(rec.EffectiveAddresses()) != 0 {
+		t.Fatal("unable to withdraw the last route", err)
+	}
+	failed, err := a.eng.RequestLibrarySync(ctx, lib.LibraryID, b.id.NodeID)
+	if err == nil || failed.RequestID == "" || failed.LastError == "" || failed.Status != storage.SyncRequestStatusPending {
+		t.Fatal("missing retryable request")
+	}
+	if again, err := a.eng.RequestLibrarySync(ctx, lib.LibraryID, b.id.NodeID); err == nil || again.RequestID != failed.RequestID {
+		t.Fatal("repeated offline request lost its identity")
+	}
+	pending, err := a.store.ListSyncLibraryRequests(ctx, storage.SyncRequestStatusPending)
+	if err != nil || len(pending) != 1 || pending[0].LastError == "" {
+		t.Fatal("offline request was not persisted exactly once", err)
+	}
+	if _, err := a.store.SetPeerManualAddresses(ctx, b.id.NodeID, []string{b.srv.Addr()}); err != nil {
+		t.Fatal(err)
+	}
+	if sent, err := a.eng.RetrySyncRequest(ctx, failed.RequestID); err != nil || sent.RequestID != failed.RequestID || sent.LastError != "" {
+		t.Fatal("request not delivered after route recovery", err)
+	}
+	if _, err := a.eng.CancelSyncRequest(ctx, failed.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := b.store.GetSyncLibraryRequest(ctx, failed.RequestID); err != nil || got.Status != storage.SyncRequestStatusCancelled {
+		t.Fatal("recipient still has the pending request", err)
+	}
+}
+
 func TestSyncRequestFailRetryCancelAndAutoRetry(t *testing.T) {
 	ctx := context.Background()
 	clk := newTestClock()

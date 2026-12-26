@@ -37,7 +37,8 @@ type PingInfo struct {
 
 func (s *Server) handleSetDisplayName(w http.ResponseWriter, r *http.Request) {
 	caller, ok := CallerFromContext(r.Context())
-	if !ok {
+	session, _ := r.Context().Value(peerSessionKey{}).(*storage.PeerSession)
+	if !ok || session == nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -53,7 +54,17 @@ func (s *Server) handleSetDisplayName(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid display name", http.StatusBadRequest)
 		return
 	}
-	s.applyCallerDisplayName(r.Context(), &caller, clean)
+	var changed bool
+	if err := session.Apply(r.Context(), func() error {
+		changed = s.applyCallerMetadata(r.Context(), &caller, clean, "")
+		return nil
+	}); err != nil {
+		http.Error(w, "peer session unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if changed {
+		s.notifyPeerUpdated()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":          true,
@@ -61,9 +72,11 @@ func (s *Server) handleSetDisplayName(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleSetPeerEndpoints commits only complete, authenticated observations from the admitted session.
 func (s *Server) handleSetPeerEndpoints(w http.ResponseWriter, r *http.Request) {
 	caller, ok := CallerFromContext(r.Context())
-	if !ok {
+	session, _ := r.Context().Value(peerSessionKey{}).(*storage.PeerSession)
+	if !ok || session == nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -75,24 +88,28 @@ func (s *Server) handleSetPeerEndpoints(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "invalid endpoints payload", http.StatusBadRequest)
 		return
 	}
-	if norm := identity.NormalizeMyGoNodeID(body.MyGoNodeID); norm != "" {
-		s.applyCallerMyGoNodeID(r.Context(), &caller, norm)
-	}
+	var filtered []storage.PeerEndpoint
 	if len(body.Endpoints) > 0 {
-		filtered := FilterRemoteEndpoints(body.Endpoints, isLoopbackRemoteAddr(r.RemoteAddr))
-		if len(filtered) > 0 {
-			_, changed, err := s.store.SyncPeerRemoteEndpointsChanged(r.Context(), caller.NodeID, filtered, true)
+		filtered = FilterRemoteEndpoints(body.Endpoints, isLoopbackRemoteAddr(r.RemoteAddr))
+	}
+	var changed bool
+	err := session.Apply(r.Context(), func() error {
+		if body.Endpoints != nil && (len(body.Endpoints) == 0 || len(filtered) != 0) {
+			var err error
+			_, changed, err = s.store.SyncPeerRemoteEndpointsChanged(r.Context(), caller.NodeID, filtered, true)
 			if err != nil {
-				http.Error(w, "endpoint update unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			s.mu.Lock()
-			cb := s.onPeerUpdated
-			s.mu.Unlock()
-			if changed && cb != nil {
-				cb()
+				return err
 			}
 		}
+		changed = s.applyCallerMetadata(r.Context(), &caller, "", identity.NormalizeMyGoNodeID(body.MyGoNodeID)) || changed
+		return nil
+	})
+	if err != nil {
+		http.Error(w, "endpoint update unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if changed {
+		s.notifyPeerUpdated()
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -102,13 +119,10 @@ func (s *Server) handleSetPeerEndpoints(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-// unpairSessionKey binds an unpair request to its authenticated generation.
-type unpairSessionKey struct{}
-
 // handleUnpair serializes authenticated removal against concurrent pairing.
 func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 	caller, ok := CallerFromContext(r.Context())
-	session, _ := r.Context().Value(unpairSessionKey{}).(*storage.PeerSession)
+	session, _ := r.Context().Value(peerSessionKey{}).(*storage.PeerSession)
 	if !ok || session == nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return

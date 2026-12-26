@@ -3,7 +3,6 @@ package mediagui
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -521,7 +520,7 @@ func (v *transferView) task(t download.Item) {
 		if t.Total > 0 {
 			frac := min(1, max(0, float64(t.Done)/float64(t.Total)))
 			ui.ProgressBar(frac).Style(s.Width(s.Fill))
-			ui.Text(fmt.Sprintf("%.1f%% · %.1f / %.1f MiB", frac*100, float64(t.Done)/(1<<20), float64(t.Total)/(1<<20))).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
+			ui.Textf("%.1f%% · %.1f / %.1f MiB", frac*100, float64(t.Done)/(1<<20), float64(t.Total)/(1<<20)).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 		}
 		var actions []string
 		switch t.State {

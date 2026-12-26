@@ -79,9 +79,10 @@ func AnnounceEndpoints(ctx context.Context, localID Identity, peerRec storage.Pa
 	return eps, ep.Addr, err
 }
 
-// AnnounceEndpointsWithPath returns the full authenticated path alongside the remote advertisements.
+// AnnounceEndpointsWithPath sends a complete observation. An explicit empty slice
+// withdraws this sender's advertisements. Nil means the snapshot is unavailable.
 func AnnounceEndpointsWithPath(ctx context.Context, localID Identity, peerRec storage.PairedPeer, endpoints []AdvertisedEndpoint) ([]AdvertisedEndpoint, storage.PeerEndpoint, error) {
-	if len(endpoints) == 0 {
+	if endpoints == nil {
 		return nil, storage.PeerEndpoint{}, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

@@ -106,6 +106,7 @@ type Node struct {
 	peerProbes          probeGroup
 	epAnnounceRunning   bool
 	epAnnouncePending   bool
+	epWithdraw          bool // explicit listener stop, independent of unavailable snapshots
 	scanMu              sync.Mutex
 	scanLocks           map[identity.LibraryID]*sync.Mutex
 	peerRTTMu           sync.Mutex

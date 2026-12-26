@@ -2,12 +2,33 @@ package storage
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 )
+
+// TestEndpointNetworkCapacity keeps a second network and all sources of its only route.
+func TestEndpointNetworkCapacity(t *testing.T) {
+	var input []PeerEndpoint
+	for i := range maxPeerAddresses {
+		input = append(input, PeerEndpoint{Addr: fmt.Sprintf("10.1.2.%d:443", i+1), NetworkID: "one", Source: EndpointSourceBridge, Reachable: true, LastVerifiedAt: 10})
+	}
+	other := input[0]
+	other.NetworkID = "two"
+	input = append(input, other)
+	other.Source = EndpointSourcePeerAuto
+	input = append(input, other)
+	for range 2 {
+		got := NormalizePeerEndpoints(input)
+		if len(got) != maxPeerAddresses+1 || !slices.Contains(got, NormalizePeerEndpoints([]PeerEndpoint{other})[0]) {
+			t.Fatal("lost alternate network or source")
+		}
+		slices.Reverse(input)
+	}
+}
 
 // TestEndpointWithdrawal checks that persisted address projections cannot recreate a removed source.
 func TestEndpointWithdrawal(t *testing.T) {

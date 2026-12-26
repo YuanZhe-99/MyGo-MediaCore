@@ -682,32 +682,30 @@ func (n *Node) AcquireNetworkLease(reason string) func() {
 	return n.acquireLease(reason)
 }
 
-func (n *Node) resolveNodeIDAddrs(ctx context.Context, targetID nodeid.NodeID) []string {
+// resolveLANNodeIDAddrs provides only unscoped LAN observations during manager-free pairing.
+// A concurrently installed manager owns its own scoped lookup and must never be flattened here.
+func (n *Node) resolveLANNodeIDAddrs(ctx context.Context, targetID nodeid.NodeID) []string {
 	ctx, cancel, ok := n.BackgroundWorkContext(ctx)
 	defer cancel()
-	if !ok {
+	if !ok || n.networkManager() != nil || n.discovery == nil {
 		return nil
 	}
 	wantHex := identity.NormalizeMyGoNodeID(targetID.Hex())
-	var addrs []string
-	if nm := n.networkManager(); nm != nil {
-		addrs = append(addrs, nm.ResolveTargetAddrs(ctx, targetID, 0)...)
-	} else if n.discovery != nil && wantHex != "" {
-		if queried, err := n.discovery.Query(ctx); err == nil {
-			for _, dp := range queried {
-				if identity.NormalizeMyGoNodeID(dp.MyGoNodeID) == wantHex && dp.PeerAddr != "" {
-					addrs = append(addrs, dp.PeerAddr)
-				}
-			}
-		}
+	if wantHex == "" {
+		return nil
 	}
-	if n.discovery != nil && wantHex != "" {
-		for _, dp := range n.discovery.List() {
+	var addrs []string
+	collect := func(peers []peer.DiscoveredPeer) {
+		for _, dp := range peers {
 			if identity.NormalizeMyGoNodeID(dp.MyGoNodeID) == wantHex && dp.PeerAddr != "" {
 				addrs = append(addrs, dp.PeerAddr)
 			}
 		}
 	}
+	if queried, err := n.discovery.Query(ctx); err == nil {
+		collect(queried)
+	}
+	collect(n.discovery.List())
 	return storage.MergePeerAddresses(addrs)
 }
 

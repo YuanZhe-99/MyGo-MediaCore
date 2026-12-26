@@ -52,6 +52,15 @@ func (m *NetworkManager) reconcileLocked() {
 	}
 	m.revision++
 	port := m.listenerPort
+	// A passive desktop can receive traffic only with a real listener. A
+	// transfer lease independently keeps outbound routes and observation alive.
+	passive := !m.foreground && m.activeTransfers == 0 && m.bgPolicy == bridge.BackgroundPassiveInbound
+	pause := m.suspended || passive && port == 0
+	for _, r := range m.runners {
+		if p, ok := r.proc.(*realEasyTierProcess); ok {
+			p.setPassive(passive)
+		}
+	}
 	hub := m.bridgeStatus
 	if !m.useAppAssistant || !m.bridgeConnected {
 		hub = nil
@@ -79,7 +88,7 @@ func (m *NetworkManager) reconcileLocked() {
 		configs = append(configs, arbitrator.NetworkConfig{ID: p.ID, Name: p.Name, PublicNetID: p.PublicNetID, RequireInboundTCP: port != 0})
 	}
 	for id, r := range m.retry {
-		if m.suspended || desired[id].version != m.desired[id].version {
+		if pause || desired[id].version != m.desired[id].version {
 			r.stop()
 			delete(m.retry, id)
 		}
@@ -95,10 +104,10 @@ func (m *NetworkManager) reconcileLocked() {
 	var intents []orchestrator.Intent
 	for _, ev := range evals {
 		m.evals[ev.NetworkID] = ev
-		intents = append(intents, orchestrator.Intent{Evaluation: ev, Config: desired[ev.NetworkID].version, Enabled: m.coreStatus.Supported || m.cfg.standaloneFactory != nil, Suspended: m.suspended || !m.initialAssistantDone})
+		intents = append(intents, orchestrator.Intent{Evaluation: ev, Config: desired[ev.NetworkID].version, Enabled: m.coreStatus.Supported || m.cfg.standaloneFactory != nil, Suspended: pause || !m.initialAssistantDone})
 	}
 	m.owner.Apply(m.revision, intents)
-	if !m.suspended && arbitrator.HasDebouncePending(evals) {
+	if !pause && arbitrator.HasDebouncePending(evals) {
 		if m.debounce == nil {
 			m.debounce = time.AfterFunc(m.debDur, func() { m.mu.Lock(); defer m.mu.Unlock(); m.debounce = nil; m.reconcileLocked() })
 		}
@@ -181,6 +190,9 @@ func (m *NetworkManager) runStandalone(start context.Context, i orchestrator.Ins
 	defer m.mu.Unlock()
 	if ctx.Err() != nil || start.Err() != nil || m.closed || m.suspended || m.desired[i.NetworkID].version != i.Config {
 		return r, context.Canceled
+	}
+	if p, ok := r.proc.(*realEasyTierProcess); ok {
+		p.setPassive(!m.foreground && m.activeTransfers == 0 && m.bgPolicy == bridge.BackgroundPassiveInbound)
 	}
 	m.runners[i.NetworkID] = r
 	return r, nil

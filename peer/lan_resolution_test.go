@@ -23,7 +23,11 @@ func TestVerifiedPingSkipsName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var delayed atomic.Bool
 	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if delayed.Load() {
+			time.Sleep(260 * time.Millisecond)
+		}
 		_ = json.NewEncoder(w).Encode(PingInfo{OK: true, NodeID: id.NodeID})
 	}))
 	s.TLS = &tls.Config{Certificates: []tls.Certificate{id.Certificate}, ClientAuth: tls.RequireAnyClientCert}
@@ -42,7 +46,9 @@ func TestVerifiedPingSkipsName(t *testing.T) {
 		{Addr: "fallback.invalid:443", Source: storage.EndpointSourcePeerAuto},
 		{Addr: s.Listener.Addr().String(), Source: storage.EndpointSourcePeerAuto, Reachable: true, LastVerifiedAt: time.Now().Unix()},
 	}}
-	for range 3 {
+	for i, age := range []int64{0, 61, 0} {
+		delayed.Store(i == 2)
+		rec.RemoteEndpoints[1].LastVerifiedAt = time.Now().Unix() - age
 		info, err := PingPeerInfo(t.Context(), id, rec)
 		if err != nil || !info.OK {
 			t.Fatal("verified ping failed", err)
@@ -50,6 +56,57 @@ func TestVerifiedPingSkipsName(t *testing.T) {
 	}
 	if queries.Load() != 0 {
 		t.Fatalf("redundant lookups=%d", queries.Load())
+	}
+	if err := s.Listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PingPeerInfo(t.Context(), id, rec); err == nil || queries.Load() != 1 {
+		t.Fatal("failed IP did not release name fallback")
+	}
+}
+
+// TestPingBlackholeReleasesName reserves time for a working name after a silent numeric path.
+func TestPingBlackholeReleasesName(t *testing.T) {
+	id, err := LoadOrCreateIdentity(t.TempDir(), identity.NewNodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(h http.HandlerFunc) string {
+		s := httptest.NewUnstartedServer(h)
+		s.TLS = &tls.Config{Certificates: []tls.Certificate{id.Certificate}, ClientAuth: tls.RequireAnyClientCert}
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		return s.Listener.Addr().String()
+	}
+	silent := serve(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	working := serve(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(PingInfo{OK: true, NodeID: id.NodeID})
+	})
+	_, port, err := net.SplitHostPort(working)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback := net.JoinHostPort("alternate.invalid", port)
+	var queries atomic.Int32
+	netProbeMu.Lock()
+	old := systemLookupIPFn
+	systemLookupIPFn = func(context.Context, string) ([]net.IP, error) {
+		queries.Add(1)
+		return []net.IP{net.IPv4(127, 0, 0, 1)}, nil
+	}
+	netProbeMu.Unlock()
+	defer func() { netProbeMu.Lock(); systemLookupIPFn = old; netProbeMu.Unlock() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	paths := []storage.PeerEndpoint{{Addr: silent, Reachable: true, LastVerifiedAt: time.Now().Unix()}, {Addr: fallback}}
+	// More silent IPs than worker slots must not queue the only name behind all of them.
+	for range 3 {
+		paths = append(paths, storage.PeerEndpoint{Addr: serve(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })})
+	}
+	info, err := PingPeerInfo(ctx, id, storage.PairedPeer{NodeID: id.NodeID, CertSHA256: id.CertSHA256,
+		RemoteEndpoints: paths})
+	if err != nil || info.MatchedAddr != fallback || queries.Load() != 1 {
+		t.Fatal("name did not recover within the caller deadline", err)
 	}
 }
 

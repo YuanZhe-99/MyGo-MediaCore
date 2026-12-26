@@ -550,7 +550,9 @@ func (m *NetworkManager) Status() NetworkStatus {
 				}
 				if !ps.DelegatedToAssistant {
 					state := m.owner.Status(p.ID)
-					if state.Err != nil {
+					if state.Mode == orchestrator.Suspended {
+						ps.State = "suspended"
+					} else if state.Err != nil {
 						ps.State = "error"
 						ps.LastError = storage.RedactLog(state.Err.Error())
 					} else if state.Mode == orchestrator.Duplicate {

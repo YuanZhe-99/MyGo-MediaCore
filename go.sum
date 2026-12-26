@@ -2,8 +2,8 @@ github.com/ProtonMail/go-crypto v1.4.1 h1:9RfcZHqEQUvP8RzecWEUafnZVtEvrBVL9BiF67
 github.com/ProtonMail/go-crypto v1.4.1/go.mod h1:e1OaTyu5SYVrO9gKOEhTc+5UcXtTUa+P3uLudwcgPqo=
 github.com/YuanZhe-99/MyGo-Helper v0.1.2 h1:lpj0n4QKEFulKQ35NQy7sqxRp3TidwGv31+znOf+gKg=
 github.com/YuanZhe-99/MyGo-Helper v0.1.2/go.mod h1:pkI4HpBnygInqDNnPOxg+xsY6NepqQn562r8PWtxaqM=
-github.com/YuanZhe-99/MyGo-Network v0.3.0 h1:Jl4Y0QnShVngSYKH1hRdbS3gbP2xcc5DiwECzAlQCQI=
-github.com/YuanZhe-99/MyGo-Network v0.3.0/go.mod h1:hdFSTUHTTnlc0ZKuK39sQr+4rzfadqN0+JihP7BqaY4=
+github.com/YuanZhe-99/MyGo-Network v0.3.1 h1:h4k7FXiiezLkelVX1+rFd95BiCzgQdq5rLqabDSKKBM=
+github.com/YuanZhe-99/MyGo-Network v0.3.1/go.mod h1:hdFSTUHTTnlc0ZKuK39sQr+4rzfadqN0+JihP7BqaY4=
 github.com/YuanZhe-99/MyGo-UI v0.2.0 h1:Fuj6I6/gbxZR4GVqEstwBtpeVuSnVGx1CfSwI4+ExPU=
 github.com/YuanZhe-99/MyGo-UI v0.2.0/go.mod h1:vhZlZBuZxLCCP+pR2eh9R+lvrZ5rVSyKkEc2dmUrZTk=
 github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQA=
@@ -12,8 +12,8 @@ github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/ebitengine/purego v0.11.1 h1:2zpWRSQNVKN4eKsKO9eM1ILDgWfYMY9GwqRmK6XeQ/0=
 github.com/ebitengine/purego v0.11.1/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
-github.com/egoist/mygo v1.0.0-beta.16 h1:+rh3W+Kqo3TWPLqt3mcFfKF4OkUl3VTw5aCJDcc40PM=
-github.com/egoist/mygo v1.0.0-beta.16/go.mod h1:n36WkzLCQcZyfVJ2I5oIN55EilQSkf0urk0t20nQZoY=
+github.com/egoist/mygo v1.0.0-beta.17 h1:j5qlbPG6rjBNHrcHi6UmhK7o+hPoP+S8a2549vn6LSw=
+github.com/egoist/mygo v1.0.0-beta.17/go.mod h1:n36WkzLCQcZyfVJ2I5oIN55EilQSkf0urk0t20nQZoY=
 github.com/fsnotify/fsnotify v1.8.0 h1:dAwr6QBTBZIkG8roQaJjGof0pp0EeF+tNV7YBP3F/8M=
 github.com/fsnotify/fsnotify v1.8.0/go.mod h1:8jBTzvmWwFyi3Pb8djgCCO5IBqzKJ/Jwo8TRcHyHii0=
 github.com/go-text/typesetting v0.3.5 h1:XZPUooClHY0Vf/rFyUyuPRNEkawARaFzLMQcXLSEyPk=

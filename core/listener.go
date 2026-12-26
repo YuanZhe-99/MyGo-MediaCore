@@ -87,12 +87,20 @@ func (n *Node) configureListener(ctx context.Context, enabled bool, requested st
 	n.mu.Unlock()
 	stage = ""
 	if !enabled {
+		wasRunning := n.peerSrv.Running()
 		n.peerSrv.InvalidateInvite()
 		n.discovery.Stop()
 		stop, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		err := n.peerSrv.Stop(stop)
 		n.notifyNetworkListenerChanged()
+		if wasRunning {
+			n.epSyncMu.Lock()
+			n.epWithdraw = true
+			n.epAnnouncedDig = ""
+			n.epSyncMu.Unlock()
+			n.announceEndpointsAsync()
+		}
 		if err != nil {
 			stage = "stop"
 		}
@@ -111,9 +119,11 @@ func (n *Node) configureListener(ctx context.Context, enabled bool, requested st
 	if changed {
 		n.notifyNetworkListenerChanged()
 		n.epSyncMu.Lock()
+		withdrawn := n.epWithdraw
+		n.epWithdraw = false
 		n.epAnnouncedDig = ""
 		n.epSyncMu.Unlock()
-		if n.networkManager() != nil {
+		if withdrawn || n.networkManager() != nil {
 			n.announceEndpointsAsync()
 		}
 	}

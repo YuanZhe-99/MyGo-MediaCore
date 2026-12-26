@@ -237,6 +237,11 @@ Do not change any of these invariants without explicit confirmation from the use
 
 ## Verification
 
+Iterate with cacheable tests such as `go test ./backup` and add affected consumers.
+Keep Go caches by default. Reserve `-count=1` for specific checks and avoid uncached
+whole-tree runs. Use small fixtures in `t.TempDir()` for generated media. The standalone
+gate, CI and release requirements still apply.
+
 Run the standalone verification gate with `GOWORK=off` and cleared `GOFLAGS`:
 
 ```sh

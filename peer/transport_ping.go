@@ -88,30 +88,40 @@ func pingPaths(ctx context.Context, localID Identity, localName string, peerRec 
 	for _, ep := range cands {
 		pendingByTier[candidateTier(ep)]++
 	}
-	// A recently authenticated IP gets a short head start over names in its own
-	// tier. An error immediately releases the rest, including conflicting pins.
+	// Try a working numeric auto route before asking DNS, even after the
+	// observation has aged. Keep the 150 ms race for other numeric paths.
 	var fallback <-chan time.Time
+	var ips, names []storage.PeerEndpoint
+	first := cands[0]
 	if len(cands) > 1 && candidateTier(cands[0]) == 3 {
 		for _, ep := range cands {
 			host, _, _ := net.SplitHostPort(ep.Addr)
-			if ep.Reachable && ep.LastVerifiedAt <= nowUnix && ep.LastVerifiedAt >= nowUnix-60 && net.ParseIP(host) != nil {
-				cands = preferPath(cands, ep)
-				timer := time.NewTimer(150 * time.Millisecond)
-				defer timer.Stop()
-				fallback = timer.C
-				break
+			if net.ParseIP(host) != nil {
+				ips = append(ips, ep)
+			} else {
+				names = append(names, ep)
 			}
 		}
 	}
-	jobs <- cands[0]
-	dispatchRest := func() {
-		fallback = nil
-		for _, ep := range cands[1:] {
-			jobs <- ep
+	headStart := len(ips) > 0 && (ips[0].Reachable || len(names) > 0 && ips[0].LastVerifiedAt == 0)
+	remaining := 0
+	dispatch := func(paths []storage.PeerEndpoint) {
+		for _, path := range paths {
+			jobs <- path
 		}
+		remaining += len(paths)
 	}
-	if fallback == nil {
-		dispatchRest()
+	if headStart {
+		first = ips[0]
+		dispatch(ips[:1])
+		ips = ips[1:]
+		if len(ips) > 0 {
+			timer := time.NewTimer(150 * time.Millisecond)
+			defer timer.Stop()
+			fallback = timer.C
+		}
+	} else {
+		dispatch(cands)
 	}
 	for range min(2, len(cands)) {
 		go func() {
@@ -123,7 +133,13 @@ func pingPaths(ctx context.Context, localID Identity, localName string, peerRec 
 				if err != nil {
 					return
 				}
-				attempt, stop := context.WithTimeout(candidateContext(probeCtx, ep), 2*time.Second)
+				budget := 2 * time.Second
+				if headStart && ep == first {
+					if end, ok := probeCtx.Deadline(); ok {
+						budget = min(budget, time.Until(end)/2)
+					}
+				}
+				attempt, stop := context.WithTimeout(candidateContext(probeCtx, ep), budget)
 				info, err := pingPeerInfoAt(attempt, localID, localName, ep.Addr, peerRec.CertSHA256)
 				stop()
 				release()
@@ -166,19 +182,30 @@ func pingPaths(ctx context.Context, localID Identity, localName string, peerRec 
 		return false
 	}
 
-	remaining := len(cands)
 	for remaining > 0 {
 		select {
 		case <-fallback:
-			dispatchRest()
+			// Only the second worker races numeric paths. Keep the first
+			// worker free to take a name as soon as its numeric path fails.
+			fallback = nil
+			dispatch(ips[:1])
+			ips = ips[1:]
 		case res := <-ch:
 			remaining--
-			if fallback != nil {
-				if res.err == nil {
-					remaining = 0
-				} else {
-					dispatchRest()
+			if headStart && res.ep == first {
+				fallback = nil
+				if res.err != nil && !hasBest {
+					if len(names) > 0 {
+						dispatch(names[:1])
+						names = names[1:]
+					}
+					dispatch(ips)
+					dispatch(names)
 				}
+				ips = nil
+			} else if headStart && res.err != nil && !hasBest && len(ips) > 0 {
+				dispatch(ips[:1])
+				ips = ips[1:]
 			}
 			pendingByTier[res.tier]--
 			if res.err == nil {

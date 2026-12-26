@@ -731,6 +731,13 @@ func TestCoreListPeersMergesOverlayDiscoveryAndPairsByUnregisteredNodeID(t *test
 	if paired.NodeID != nodeB.Config().NodeID || paired.MyGoNodeID != "bbbb333344445555" {
 		t.Fatalf("unexpected paired peer: %+v", paired)
 	}
+	if len(paired.ManualAddresses) != 0 {
+		t.Fatal("device ID lookup became an unscoped manual override")
+	}
+	target, _ := nodeid.Parse(paired.MyGoNodeID)
+	if direct := nodeA.resolveLANNodeIDAddrs(ctx, target); len(direct) != 0 {
+		t.Fatal("LAN fallback exposed a managed route")
+	}
 }
 
 func TestDynamicPortPersistenceAndOccupiedFallback(t *testing.T) {

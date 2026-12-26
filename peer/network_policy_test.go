@@ -59,6 +59,39 @@ func TestIdleCallbackAcrossResume(t *testing.T) {
 	}
 }
 
+// TestDesktopIdleRunner releases outbound-only instances and preserves a passive listener.
+func TestDesktopIdleRunner(t *testing.T) {
+	for _, port := range []uint16{0, 9123} {
+		var starts, stops atomic.Int32
+		m := NewNetworkManager(NetworkConfig{BackgroundPolicy: bridge.BackgroundPassiveInbound,
+			LocalPortFunc: func() uint16 { return port },
+			standaloneFactory: func(context.Context, config.EasyTierProfile, string, uint16, func()) standaloneProcess {
+				starts.Add(1)
+				return &countingStandaloneProc{fakeStandaloneProc: &fakeStandaloneProc{snap: standaloneSnapshot{State: "running"}}, onStop: func() { stops.Add(1) }}
+			}})
+		m.SetProfiles([]config.EasyTierProfile{{ID: "one", Name: "test", Enabled: true}})
+		m.Start(t.Context())
+		t.Cleanup(m.Close)
+		waitUntil(t, time.Second, func() bool { return starts.Load() == 1 })
+		m.SetForeground(false)
+		if port == 0 {
+			waitUntil(t, time.Second, func() bool { return stops.Load() == 1 })
+			release := m.AcquireTransferLease("stream")
+			waitUntil(t, time.Second, func() bool { return starts.Load() == 2 })
+			release()
+			waitUntil(t, time.Second, func() bool { return stops.Load() == 2 })
+			m.SetForeground(true)
+			waitUntil(t, time.Second, func() bool { return starts.Load() == 3 })
+		} else {
+			m.SetForeground(true)
+			if starts.Load() != 1 || stops.Load() != 0 {
+				t.Fatal("listener restarted on visibility change")
+			}
+		}
+		m.Close()
+	}
+}
+
 // TestAssistantEnabledDuringGrace verifies teardown of a real runner reservation during an idle policy change.
 func TestAssistantEnabledDuringGrace(t *testing.T) {
 	var starts, stops, opens atomic.Int32
