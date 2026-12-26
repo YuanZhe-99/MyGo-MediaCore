@@ -158,6 +158,42 @@ func PreviewPairing(ctx context.Context, local Identity, i PairingIntent, m *Net
 // PairWithIntent races only read-only probes and submits the code once on the
 // winning TLS connection. A failed POST has an unknown outcome and is never replayed.
 func PairWithIntent(ctx context.Context, localID Identity, localName string, localEndpoints []AdvertisedEndpoint, intent PairingIntent, code string, manager *NetworkManager) (storage.PairedPeer, error) {
+	return pairWithIntent(ctx, localID, localName, localEndpoints, intent, code, manager, nil)
+}
+
+// PairAndStore keeps reverse requests for the selected TLS peer retryable until
+// the outgoing pair is committed. Only a successful store lookup grants access.
+func (s *Server) PairAndStore(ctx context.Context, intent PairingIntent, code string, manager *NetworkManager) (storage.PairedPeer, error) {
+	return pairWithIntent(ctx, s.Identity(), s.DisplayName(), s.AdvertisedEndpoints(), intent, code, manager, s)
+}
+
+// pairPending checks only the certificate selected by a live outbound pairing.
+func (s *Server) pairPending(pin string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingPairs[pin] > 0
+}
+
+// beginPairCommit counts overlapping submissions independently of their completion order.
+func (s *Server) beginPairCommit(pin string) func() {
+	s.mu.Lock()
+	if s.pendingPairs == nil {
+		s.pendingPairs = make(map[string]int)
+	}
+	s.pendingPairs[pin]++
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.pendingPairs[pin]--
+		if s.pendingPairs[pin] == 0 {
+			delete(s.pendingPairs, pin)
+		}
+	}
+}
+
+// pairWithIntent optionally commits on the initiating server before retiring its pending pin.
+func pairWithIntent(ctx context.Context, localID Identity, localName string, localEndpoints []AdvertisedEndpoint, intent PairingIntent, code string, manager *NetworkManager, server *Server) (storage.PairedPeer, error) {
 	ctx, cancel := context.WithTimeout(ctx, PairingTimeout)
 	defer cancel()
 	if err := intent.normalize(false); err != nil {
@@ -174,6 +210,9 @@ func PairWithIntent(ctx context.Context, localID Identity, localName string, loc
 	}
 	defer win.close()
 	addr, serverDER, cli := win.addr, win.der, win.client
+	if server != nil {
+		defer server.beginPairCommit(CertFingerprintHex(serverDER))()
+	}
 
 	clientProof := hex.EncodeToString(computePairingProof(code, localID.CertDER, serverDER, "client"))
 
@@ -284,6 +323,11 @@ func PairWithIntent(ctx context.Context, localID Identity, localName string, loc
 		Online:          true,
 	}
 	rec.Addresses = rec.RankedEffectiveAddresses()
+	if server != nil {
+		if err := server.store.ResetPeerSessionOnPair(ctx, rec); err != nil {
+			return storage.PairedPeer{}, err
+		}
+	}
 	return rec, nil
 }
 

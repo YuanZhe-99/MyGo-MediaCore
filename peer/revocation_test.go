@@ -37,6 +37,16 @@ func TestPeerLookupFailure(t *testing.T) {
 		}
 	}
 	check(ctx, http.StatusForbidden)
+	other := s.beginPairCommit(CertFingerprintHex([]byte("other fixture")))
+	check(ctx, http.StatusForbidden)
+	first := s.beginPairCommit(CertFingerprintHex(cert.Raw))
+	second := s.beginPairCommit(CertFingerprintHex(cert.Raw))
+	check(ctx, http.StatusServiceUnavailable)
+	first()
+	check(ctx, http.StatusServiceUnavailable)
+	second()
+	check(ctx, http.StatusForbidden)
+	other()
 	if err := st.UpsertPairedPeer(ctx, storage.PairedPeer{NodeID: identity.NewNodeID(), CertSHA256: CertFingerprintHex(cert.Raw)}); err != nil {
 		t.Fatal(err)
 	}

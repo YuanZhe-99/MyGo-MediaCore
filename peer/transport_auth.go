@@ -29,9 +29,12 @@ func (s *Server) requirePeer(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		fp := CertFingerprintHex(r.TLS.PeerCertificates[0].Raw)
+		// A reverse request can arrive after the other side commits but before
+		// this side has received the pairing response. Never grant early access.
+		pending := s.pairPending(fp)
 		peerRec, err := s.store.GetPairedPeerByCert(r.Context(), fp)
 		if err != nil {
-			if !errors.Is(err, sql.ErrNoRows) || r.Context().Err() != nil {
+			if !errors.Is(err, sql.ErrNoRows) || r.Context().Err() != nil || pending || s.pairPending(fp) {
 				w.Header().Set("Retry-After", "1")
 				http.Error(w, "peer lookup unavailable", http.StatusServiceUnavailable)
 				return

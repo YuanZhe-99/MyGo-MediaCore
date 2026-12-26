@@ -22,7 +22,7 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）面向 **Windows、mac
 
 | 组件 | 版本 | 版本来源 |
 |---|---|---|
-| 模块当前发行标签 | v0.3.0 | Git 标签 / [version-history.md](version-history.md) |
+| 模块当前发行标签 | v0.3.1 | Git 标签 / [version-history.md](version-history.md) |
 | Go | 1.27.5 | `go.mod` |
 | MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.16 | `go.mod` |
 | MyGo-Helper (`github.com/YuanZhe-99/MyGo-Helper`) | v0.1.2 | `go.mod` |

@@ -1,5 +1,10 @@
 # Version history
 
+## v0.3.1
+
+- Fixed a race that could remove a newly paired peer if a reverse request arrived before the initiator finished saving the pairing. The selected certificate receives a retryable denial during that interval. Access still requires a stored pairing.
+- Checked Go `1.27.5`, MyGo `v1.0.0-beta.16`, MyGo-UI `v0.2.0`, MyGo-Network `v0.3.0` and MyGo-Helper `v0.1.2`, unchanged.
+
 ## v0.3.0
 
 - Added `PreviewPairing` and `PairWithIntent` for explicit confirmation of a discovered peer. Invitations expire with the listener or identity that issued them. Automatic cleanup requires a verified revocation from the current pairing.

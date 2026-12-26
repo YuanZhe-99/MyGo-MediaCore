@@ -31,6 +31,7 @@ type Server struct {
 	displayName         string
 	store               *storage.Store
 	pairing             *pairingManager
+	pendingPairs        map[string]int // outbound TLS pins awaiting the local pairing commit
 	inviteGeneration    uint64
 	mux                 *http.ServeMux
 	srv                 *http.Server

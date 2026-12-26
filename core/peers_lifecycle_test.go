@@ -15,6 +15,65 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
 
+// TestPairCommitWindow holds the initiator's storage gate after the receiver has
+// saved its peer. An independent reverse probe must not revoke the new pairing.
+func TestPairCommitWindow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	open := func() *Node {
+		n, err := Open(ctx, t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = n.Close() })
+		if err := n.SetRemoteAccess(ctx, true, "127.0.0.1:0"); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	a, b := open(), open()
+	inv, err := a.CreatePairingInvite(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aID, bID := a.Config().NodeID, b.Config().NodeID
+	paired := make(chan error, 1)
+	err = b.Store().RetryUnpairedCleanup(ctx, aID, func() error {
+		go func() { _, err := b.PairWithPeer(ctx, inv.PeerAddr, inv.Code, inv.CertSHA256); paired <- err }()
+		for {
+			if _, err := a.Store().GetPairedPeer(ctx, bID); err == nil {
+				break
+			}
+			select {
+			case err := <-paired:
+				t.Fatalf("pair returned before commit: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		if _, err := a.ProbePeer(ctx, bID); err == nil {
+			t.Error("uncommitted peer was allowed access")
+		}
+		if _, err := a.Store().GetPairedPeer(ctx, bID); err != nil {
+			t.Errorf("reverse probe removed a pending pairing: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = <-paired; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ProbePeer(ctx, bID); err != nil {
+		t.Fatalf("receiver did not retain trust: %v", err)
+	}
+	if _, err := b.ProbePeer(ctx, aID); err != nil {
+		t.Fatalf("initiator did not retain trust: %v", err)
+	}
+}
+
 func pairTwoCoreNodes(t *testing.T, ctx context.Context, a, b *Node) {
 	t.Helper()
 	inv, err := a.CreatePairingInvite(ctx)

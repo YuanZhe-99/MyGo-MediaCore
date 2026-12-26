@@ -30,6 +30,8 @@ Scoped metadata bundle exports (`backup.ExportMetadataBundle`) preserve host `do
 
 ## Scanning, sync and playback
 
+`Node.PairWithIntent` uses `Server.PairAndStore` to track the selected TLS certificate from submission through the local commit. During this interval a reverse request with that certificate and no stored pairing receives HTTP 503 with `Retry-After`. It gains no access and cannot signal revocation. Pending entries are reference counted and released on every return path. A missing unrelated certificate still receives HTTP 403.
+
 `Server.ListenerTCP` reports the port and IPv4 loopback coverage of the same socket. `NetworkConfig.LocalListenerFunc` supplies these facts to network arbitration. Native loopback forwarding requires a matching service registration receipt and an eligible port on that specific proxy network. A change in socket coverage, even at the same port, invalidates the previous decision. The LAN listener stays in place and every incoming peer still authenticates with mutual TLS.
 
 Older desktop proxies that provide no per-network capability fields can still supply address hints to paired peers when the registered port matches the local loopback listener. Hints alone cannot pause a standalone network. A network explicitly marked outbound-only supplies no inbound address.

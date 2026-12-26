@@ -576,16 +576,8 @@ func (n *Node) PairWithIntent(ctx context.Context, intent peer.PairingIntent, co
 
 // pairOnManager keeps the manager used for resolution through the final TLS exchange.
 func (n *Node) pairOnManager(ctx context.Context, intent peer.PairingIntent, code string, nm *peer.NetworkManager) (storage.PairedPeer, error) {
-	cfg := n.Config()
-	var localEndpoints []peer.AdvertisedEndpoint
-	if n.peerSrv != nil && n.peerSrv.Running() {
-		localEndpoints = n.peerSrv.AdvertisedEndpoints()
-	}
-	rec, err := peer.PairWithIntent(ctx, n.PeerIdentity(), cfg.DisplayName, localEndpoints, intent, code, nm)
+	rec, err := n.peerSrv.PairAndStore(ctx, intent, code, nm)
 	if err != nil {
-		return storage.PairedPeer{}, err
-	}
-	if err := n.store.ResetPeerSessionOnPair(ctx, rec); err != nil {
 		return storage.PairedPeer{}, err
 	}
 	n.notify()

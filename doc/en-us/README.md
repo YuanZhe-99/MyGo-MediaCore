@@ -22,7 +22,7 @@ MyGo-MediaCore (`github.com/YuanZhe-99/MyGo-MediaCore`) provides domain-neutral 
 
 | Component | Version | Source of Truth |
 |---|---|---|
-| Module Release | v0.3.0 | Git tags / [version-history.md](version-history.md) |
+| Module Release | v0.3.1 | Git tags / [version-history.md](version-history.md) |
 | Go | 1.27.5 | `go.mod` |
 | MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.16 | `go.mod` |
 | MyGo-Helper (`github.com/YuanZhe-99/MyGo-Helper`) | v0.1.2 | `go.mod` |
