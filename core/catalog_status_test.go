@@ -28,8 +28,6 @@ func TestCatalogDeniedKeepsOutboundStatus(t *testing.T) {
 
 // TestCatalogLateFailure checks that a delayed failure cannot erase a newer successful observation.
 func TestCatalogLateFailure(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
 	started, release := make(chan struct{}, 1), make(chan struct{})
 	n, p := faultPeer(t, func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -43,10 +41,15 @@ func TestCatalogLateFailure(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	})
+	// The deadline measures the request and ordering barrier, not database setup.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := n.syncPeerCatalog(ctx, p.NodeID); done <- err }()
 	select {
 	case <-started:
+	case err := <-done:
+		t.Fatalf("request ended before reaching the ordering barrier: %v", err)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}

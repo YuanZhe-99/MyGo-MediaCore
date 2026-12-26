@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -142,7 +143,6 @@ func TestPeerDiscoverEndpointPublicSafeAndCertBound(t *testing.T) {
 func TestChannel1AndChannel2NodeIDDiscoveryDeduplicationAndLiveSweep(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
 
 	newPeerNode := func(name, mygoHex string) (Identity, *Server) {
 		id, err := LoadOrCreateIdentity(t.TempDir(), identity.NewNodeID())
@@ -150,12 +150,8 @@ func TestChannel1AndChannel2NodeIDDiscoveryDeduplicationAndLiveSweep(t *testing.
 			t.Fatal(err)
 		}
 		id.MyGoNodeID = mygoHex
-		st, err := storage.Open(ctx, t.TempDir(), id.NodeID, func() time.Time { return now })
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = st.Close() })
-		srv := NewServer(id, name, st, nil)
+		// Only the public TLS discovery handler is used. It must be store-independent.
+		srv := NewServer(id, name, nil, nil)
 		if err := srv.Start("127.0.0.1:0"); err != nil {
 			t.Fatal(err)
 		}
@@ -232,7 +228,14 @@ func TestChannel1AndChannel2NodeIDDiscoveryDeduplicationAndLiveSweep(t *testing.
 
 	// Zero DiscoverPort fallback: prove dynamic ports work end-to-end across Channel 1 & Channel 2!
 	ch2Hostname := peerdisc.FormatMeshHostname("media-peer", idCh2.MyGoNodeID, srvCh2.Port())
+	routeReady := make(chan struct{})
+	published := sync.OnceFunc(func() { close(routeReady) })
 	nm := NewNetworkManager(NetworkConfig{
+		OnStandalonePeers: func(ids []string) {
+			if slices.Contains(ids, idCh2.MyGoNodeID) {
+				published()
+			}
+		},
 		AppID:           "org.example.host",
 		AppName:         "Media Host",
 		ServiceName:     "media-peer",
@@ -285,6 +288,12 @@ func TestChannel1AndChannel2NodeIDDiscoveryDeduplicationAndLiveSweep(t *testing.
 		return false
 	})
 
+	// The process can report running before its first route generation is published.
+	select {
+	case <-routeReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing standalone route publication")
+	}
 	// 2. Passive zero-polling DiscoveredPeers & DiscoveredByNetwork immediately discover all 3 dynamic-port peers!
 	waitUntil(t, 3*time.Second, func() bool {
 		st := nm.Status()
