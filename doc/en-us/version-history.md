@@ -1,5 +1,11 @@
 # Version history
 
+## v0.4.0
+
+- Added the public `online` package. Hosts can independently implement catalog search, playback resolution and magnet search. Includes a bilingual integration guide and an executable offline example.
+- Added source-scoped references, pagination, expiry checks, link redaction and result validation. No provider, network requests, background work, playback or downloads are enabled. Existing metadata, sync and storage formats are unchanged.
+- Checked Go `1.27.5`, MyGo `v1.0.0-beta.17`, MyGo-UI `v0.3.0`, MyGo-Network `v0.3.2` and MyGo-Helper `v0.1.2`.
+
 ## v0.3.3
 
 - Prioritize existing transfers. Collapsing the new transfer form preserves the draft link and destination in that window. The form reopens when a replacement destination is needed.

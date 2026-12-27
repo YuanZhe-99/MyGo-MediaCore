@@ -54,3 +54,6 @@
 | Passive discovery | 被动发现 |
 | Fusion sentinel | 融合模式内部哨兵地址 |
 | Bare overlay zone | 裸覆盖网域名后缀 |
+| Online adapter | 在线适配器 |
+| Playback resolver | 播放源解析器 |
+| Magnet search | 磁力链接检索 |

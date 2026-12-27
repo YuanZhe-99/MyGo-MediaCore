@@ -7,7 +7,7 @@
 在 Go `1.27.5+` 项目中引入当前发行版本：
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.3.3
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.4.0
 ```
 
 所有嵌入 `MyGo-MediaCore` 的进程均须遵循固定的四步启动顺序，以确保各类持久化标识符、三套 SQLite 数据库与对等监听端口的一致性：
@@ -53,6 +53,8 @@ if err := node.Downloads.Start(ctx, "Downloads", func() (string, string) {
 ### 桌面端用户态登录自启
 
 桌面宿主可通过 `platform.BuildAutostartSpec` 与 `platform.ApplyAutostart` 在无需管理员提权的前提下配置用户登录自启（Windows 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，macOS 写入 `~/Library/LaunchAgents/<LaunchLabel>.plist`，Linux 写入 `~/.config/autostart/<DesktopFile>`）。自启参数固定附加 `platform.LoginLaunchArg`（`--mygo-opened-at-login`），以便宿主静默驻留系统托盘或菜单栏并继续持有单实例数据目录锁。
+
+需要在宿主实现在线检索或播放时，请阅读[在线适配器指南](online-adapters.md)。三个接口均为可选项。可单独运行 `go test ./online` 查看离线示例，无需配置任何来源。
 
 ## 2. 本地媒体库管理、增量扫描与无损整理
 

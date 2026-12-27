@@ -2,6 +2,8 @@
 
 MyGo-MediaCore 提供统一的传输与委派下载服务（涵盖 `download`、`download/transferhost`、`core.DownloadService` 与 `mediagui.DownloadPanel`），统一支持私有托管 `aria2c` RPC、外部 `aria2c` RPC、HTTP/HTTPS 直链下载以及基于双向 TLS 的跨设备委派投递。
 
+[磁力检索接口](online-adapters.md)仅定义候选结果。当前服务不会搜索来源或接收自动投递。宿主将来如需提交，仍须单独确认目标、检查权限，并经过原有来源校验。
+
 宿主负责注入已认证的调用方身份、当前媒体库授权、根目录健康检查、隐藏暂存目录名、本地扫描入库回调与系统凭据存储钩子；远端对端节点仅提交目标 `libraryId`、幂等请求号 `clientRequestId` 以及单一来源（下载链接或受大小限制的 `.torrent` 种子内容）。对端绝无法指定本机文件路径、可执行程序名、引擎启动参数或 RPC 密钥。设备完成配对后默认对常规本地媒体库（排除内部 `<dataDir>/cache/offline` 离线缓存）开启 `can_download` 授权；解除配对则立即撤销访问权限并作废待发请求。
 
 ## 窗口接入

@@ -44,7 +44,7 @@ It provides host applications with triple-isolated SQLite WAL storage, zero-over
 Add the module to a Go `1.27.5+` project at the current release tag:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.3.3
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.4.0
 ```
 
 ### Minimal Host Bootstrap
@@ -128,6 +128,7 @@ For full walkthroughs covering library scanning, template organization, mTLS dev
 | **Ingest & Metadata** | `scanner`, `watcher`, `nfo`, `probe`, `organize`, `fetchcore` | `scanner.ScanLibraryWithOptions`, `watcher.New`, `nfo.ReadFile`, `probe.Analyze`, `organize.PlanLibrary`, `fetchcore.InstallCatalog` |
 | **Playback & AV1** | `resolver`, `streaming`, `ffmpegbin`, `optimizer` | `resolver.ResolveCandidatesWithCaps`, `streaming.NewManager`, `ffmpegbin.FindFFmpeg`, `ffmpegbin.Install`, `optimizer.ProbeEncoders` |
 | **Peers, Sync & Backup** | `peer`, `peersync`, `backup` | `peer.NewServer` (`/peer/v1/*`), `peer.NewNetworkManager`, `peer.PairingIntent`, `Node.PreviewPairing`, `Node.PairWithIntent`, `Node.RemoteAccessError`, `peersync.NewEngine`, `Engine.RequestLibrarySync`, `backup.ExportMetadataBundle`, `backup.RunRule` |
+| **Optional online adapters** | `online` | [Host contracts and offline example](doc/en-us/online-adapters.md) for `Searcher`, `PlaybackResolver` and `MagnetSearcher`. No configured services or automatic downloads. |
 | **Downloads** | `download`, `download/transferhost` | `download.NewQueue`, `download.NewCenter`, `download.Install`, `transferhost.NewHost` |
 | **Local API, UI & OS** | `server`, `mediagui`, `androidhost`, `platform`, `privacy` | `server.NewWithToken` (`/api/v1/*`), `mediagui.DownloadPanel`, `mediagui.GroupTasks`, `androidhost.NewHost`, `androidhost.RegisterNetworkBridge`, `androidhost.NewExoPlayerView`, `platform.LockDataDir`, `privacy.LockState` |
 

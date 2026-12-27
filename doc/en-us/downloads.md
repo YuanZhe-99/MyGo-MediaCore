@@ -2,6 +2,8 @@
 
 MyGo-MediaCore provides a unified transfer service (`download`, `download/transferhost`, `core.DownloadService`, and `mediagui.DownloadPanel`) supporting private managed `aria2c` RPC, external `aria2c` RPC, direct HTTP/HTTPS downloads, and mutual-TLS peer delegation.
 
+The [magnet search interface](online-adapters.md) describes review candidates. The service performs no searches or automatic submissions. Future host integrations still need explicit destination approval, permission checks and normal source validation.
+
 The host supplies the authenticated caller identity, active library grants, root-health check, hidden staging directory name, local library scanner/indexer callbacks, and OS credential store hooks. A remote peer supplies only a target `libraryId`, an idempotent `clientRequestId`, and a single transfer source (URI or bounded `.torrent` payload). Filesystem paths, executable names, engine flags, and RPC secrets are never accepted from a peer. Pairing enables `can_download` across regular local libraries (excluding internal `<dataDir>/cache/offline` caches), while unpairing revokes access and invalidates pending outbox entries.
 
 ## Window integration

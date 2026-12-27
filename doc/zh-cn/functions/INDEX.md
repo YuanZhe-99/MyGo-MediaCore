@@ -24,6 +24,7 @@
 | `ffmpegbin` | 按优先级发现、校验并按需安装或卸载经 SHA-256 核验的桌面私有托管 FFmpeg 9.1 与 FFprobe 可执行文件 · `FindFFmpeg`、`FindFFprobe`、`Install`、`Remove`、`ValidateBinary`、`HideWindow` |
 | `optimizer` | 并发探测软硬件 AV1 编码器、执行 VMAF/SSIM 画质与流完整性核验、管理恢复区一键还原并分发桌面端 mTLS 协同编码任务 · `ProbeEncoders`、`ProbeEncodersInDir`、`OptimizeFileWithOptions`、`RestoreOriginal`、`MountWorkerRoutesWithOptions` |
 | `fetchcore` | 注册宿主元数据提供方目录，管理按域名限流、交互式验证暂停、字段来源追踪及遵循字段锁的合并写入 · `InstallCatalog`、`NewEngine`、`LocalSidecarProvider`、`NewHostRateLimiter` |
+| `online` | 定义宿主可选的在线检索、播放源解析与磁力检索接口，检查来源、过期时间与结果格式 · `Adapter`、`Searcher`、`PlaybackResolver`、`MagnetSearcher`、`Query`、`Page`、`Ref`、`Item`、`PlaybackRequest`、`Stream`、`Magnet`、`NewLink` |
 | `platform` | 封装操作系统原生凭据存储、生成用户态登录自启描述文件，并获取内核级数据目录排他锁 · `NewSecretStore`、`SecretStore.IsAvailable`、`BuildAutostartSpec`、`ApplyAutostart`、`LockDataDir` |
 | `privacy` | 执行带防爆破冷却时间的本地 PIN 应用锁并生成路径脱敏的桌面通知文案 · `LockState`、`LockState.VerifyPIN`、`FormatRedactedNotification` |
 | `updater` | 校验 Ed25519 发行签名清单与安装包摘要、生成升级前三库快照、回滚失败升级并按上限清理旧快照 · `VerifyManifest`、`VerifyArtifactSHA256`、`PrepareSafeUpgrade`、`RollbackUpgrade`、`PruneBackupsKeeping` |

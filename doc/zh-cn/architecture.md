@@ -8,6 +8,8 @@ MyGo-MediaCore 提供领域中立的本地媒体库存储、无损增量扫描�
 
 同一启动阶段可调用 `fetchcore.InstallCatalog` 注册宿主授权的元数据提供方；默认配置仅启用本地 NFO 与海报伴随文件读取（`fetchcore.LocalSidecarProvider`）。每个 `fetchcore.Engine` 独立维护安全 HTTP 客户端、按域名限流器、系统钥匙串凭据引用与待处理的交互式验证状态，系统凭据服务名由宿主配置决定（`platform.SecretServiceName`）。
 
+[在线适配器](online-adapters.md)由宿主按能力选择。普通检索只返回标题与来源内标识，选定条目后才解析临时播放源。磁力检索需要单独的用户请求。`online` 不依赖节点、元数据引擎、播放器或下载队列。
+
 `core.Open` 通过 `MyGo-Network/nodeid` 计算并持久化本设备的统一 64 位 `4x4` MyGo `NodeID`，同时完整保留既有 32 位十六进制 `identity.NodeID` 数据库主键与 Ed25519 TLS 1.3 证书指纹钉扎以实现无感升级。它在启动双向 TLS 监听前挂载全部受认证保护的 `/peer/v1/*` 路由，恢复异常中断的任务与文件移动日志，并启动后台文件监听与周期同步协程。连接 `platform.SecretStore` 及移动端的 Android 原生桥接（`androidhost.RegisterNetworkBridge`）后再调用 `node.StartNetwork` 与 `node.Downloads.Start`。`server.NewWithToken` 将 `/api/v1/*`（含 `/api/v1/network/*`）与宿主自定义扩展路由统一置于进程级回环 Bearer 令牌校验之下；跨设备请求一律经过 `peer.Server.HandleAuthenticated`（双向 TLS 1.3 与 Ed25519 证书指纹钉扎，并在每次请求/响应中交换 `HeaderMyGoNodeID` 自动填充与热更新已配对节点的 `mygo_node_id`）及按操作细分的媒体库授权检查。`Node.Close` 依次取消在途任务与后台调度、释放唤醒租约与独立 EasyTier 子进程、等待工作协程与对端连接退出，最后安全关闭三个 SQLite 数据库句柄。
 
 在 `StartNetwork` 之前，`Node.NetworkStatus` 直接读取已保存的配置。已启用的配置在启动前显示为 `inactive`。快照提供平台支持情况和固定版本，安装状态由管理器启动时确认。读取快照不会打开原生库、连接助手或扫描安装目录。

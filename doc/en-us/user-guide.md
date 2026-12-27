@@ -7,7 +7,7 @@ This guide walks host application developers and headless node operators through
 Add `MyGo-MediaCore` to your Go `1.27.5+` module:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.3.3
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.4.0
 ```
 
 Every process embedding `MyGo-MediaCore` follows a strict four-step startup order so persisted IDs, SQLite databases, and peer listeners remain consistent:
@@ -53,6 +53,8 @@ if err := node.Downloads.Start(ctx, "Downloads", func() (string, string) {
 ### Desktop Login Autostart
 
 Desktop hosts can register user-space login autostart without administrator privileges via `platform.BuildAutostartSpec` and `platform.ApplyAutostart` (writing `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, `~/Library/LaunchAgents/<LaunchLabel>.plist` on macOS, or `~/.config/autostart/<DesktopFile>` on Linux). Autostart passes `platform.LoginLaunchArg` (`--mygo-opened-at-login`) so the desktop app starts quietly in the system tray while holding the single-instance lock.
+
+See the [online adapter guide](online-adapters.md) when designing optional host search or playback. Run `go test ./online` to exercise the three independent contracts without configuring a source.
 
 ## 2. Managing Libraries, Scanning, and Safe Organization
 
