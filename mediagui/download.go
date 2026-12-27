@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/download"
+	"github.com/YuanZhe-99/MyGo-UI/forms"
 )
 
 // DownloadPanel is a window-local native view. The host supplies its language and app lifetime.
@@ -29,6 +30,8 @@ type DownloadPanel struct {
 // DownloadDraft retains one window's unfinished submission across view changes.
 // Notes: the zero value is ready to use. Keep it in memory and discard it on lock.
 type DownloadDraft struct {
+	compose                       *ui.Signal[bool]
+	chosenVisibility              bool
 	selected, uri, filter, notice *ui.Signal[string]
 	busy                          *ui.Signal[bool]
 	defaultChosen                 bool
@@ -62,6 +65,7 @@ func (p DownloadPanel) mount(draft *DownloadDraft) *transferView {
 		draft = &DownloadDraft{}
 	}
 	if draft.uri == nil {
+		draft.compose = ui.NewSignal(true)
 		draft.uri, draft.selected = ui.NewSignal(""), ui.NewSignal("")
 		draft.filter, draft.notice = ui.NewSignal("all"), ui.NewSignal("")
 		draft.busy = ui.NewSignal(false)
@@ -111,16 +115,30 @@ func (p DownloadPanel) Transfers(draft *DownloadDraft) {
 		return
 	}
 	ui.Column().Key("downloads").Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
-		downloadCard("new-transfer").Children(func() {
-			ui.Text(p.Text("new")).Style(s.FontSize(16), s.FontWeight(600)).Role(ui.RoleHeading).Level(2)
-			v.form(true)
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+			ui.Button(p.Text("new")).Key("compose").Expanded(v.compose).OnClick(func() {
+				v.chosenVisibility = true
+				v.compose.Set(!v.compose.Peek())
+			})
+			ui.Show(func() bool { return !v.compose.Get() }, func() {
+				ui.Text(func() string {
+					for _, d := range v.targets.Get() {
+						if targetKey(d) == v.selected.Get() && !d.Guarded {
+							return v.targetLabel(d)
+						}
+					}
+					return p.Text("choose")
+				}).Style(s.Grow(1), s.MinWidth(0))
+			})
 		})
+		ui.Show(v.compose, func() { downloadCard("new-transfer").Children(func() { v.form(true) }) })
+		v.feedback()
 		ui.Column().Key("queue").Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(p.Text("queue")).Style(s.FontSize(16), s.FontWeight(600), s.Grow(1)).Role(ui.RoleHeading).Level(2)
 				ui.Button(p.Text("refresh")).Key("downloads-refresh").Disabled(v.busy).OnClick(v.refresh)
 			})
-			ui.Show(func() bool { return v.readNotice.Get() == "" }, v.filters)
+			ui.Show(func() bool { return v.readNotice.Get() == "" && len(v.tasks.Get()) > 0 }, v.filters)
 			v.rows(true)
 		})
 	})
@@ -188,7 +206,9 @@ func (v *transferView) form(separate bool) {
 			ui.PrimaryButton(p.Text("add")).Key("downloads-add").Disabled(func() bool { return blocked() || strings.TrimSpace(v.uri.Get()) == "" }).OnClick(func() { v.submit(false) })
 			ui.Button(p.Text("torrent")).Key("downloads-torrent").Disabled(func() bool { return blocked() || directOnly() }).OnClick(func() { v.submit(true) })
 		})
-		v.feedback()
+		if !separate {
+			v.feedback()
+		}
 	})
 }
 
@@ -355,6 +375,13 @@ func (v *transferView) refresh() {
 			prev := v.selected.Peek()
 			v.targets.Set(snap.Targets)
 			v.tasks.Set(snap.Tasks)
+			if len(snap.Tasks) == 0 && v.filter.Peek() != "all" {
+				v.filter.Set("all")
+			}
+			if !v.chosenVisibility && v.uri.Peek() == "" {
+				v.compose.Set(len(snap.Tasks) == 0)
+				v.chosenVisibility = true
+			}
 			if prev == "" && !v.defaultChosen {
 				if d, ok := download.DefaultTarget(snap.Targets); ok {
 					v.selected.Set(targetKey(d))
@@ -363,6 +390,7 @@ func (v *transferView) refresh() {
 			} else if prev != "" && !slices.ContainsFunc(snap.Targets, func(d download.Destination) bool { return targetKey(d) == prev && !d.Guarded }) {
 				v.defaultChosen = true
 				v.selected.Set("")
+				v.compose.Set(true)
 				v.notice.Set(v.Text("choose"))
 			}
 			unavailable := ""
@@ -490,6 +518,10 @@ func (v *transferView) submit(torrent bool) {
 		if !torrent && v.uri.Peek() == uri {
 			v.uri.Set("")
 		}
+		if v.uri.Peek() == "" {
+			v.compose.Set(false)
+			v.chosenVisibility = true
+		}
 	})
 }
 
@@ -569,6 +601,7 @@ func (v *transferView) task(t download.Item) {
 							lib = local[0].LibraryID
 						}
 						if lib == "" {
+							v.compose.Set(true)
 							v.notice.Set(v.Text("chooseLocal"))
 							return
 						}
@@ -608,9 +641,9 @@ func (v *transferView) settings(separate bool) {
 			body()
 			return
 		}
-		downloadCard(key).Children(func() {
-			ui.Text(v.Text(key)).Style(s.FontSize(15), s.FontWeight(600)).Role(ui.RoleHeading).Level(2)
-			body()
+		rows := forms.Rows{}
+		rows.Section(key, v.Text(key), nil, func(r *forms.Rows) {
+			ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(12, 16), s.Gap(12)).Children(body)
 		})
 	}
 	ui.Column().Key("download-preferences").Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
@@ -618,9 +651,9 @@ func (v *transferView) settings(separate bool) {
 			if v.Center.Engine.Mobile {
 				ui.Checkbox(wifi, v.Text("wifiOnly"))
 			}
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-				ui.Text(v.Text("concurrency")).Style(s.Grow(1), s.FontSize(13))
-				ui.Select(count, []string{"1", "2", "3", "4", "5", "6", "7", "8"}).Label(v.Text("concurrency")).Style(s.Width(94))
+			ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+				ui.Text(v.Text("concurrency")).Style(s.FontWeight(500))
+				ui.Select(count, []string{"1", "2", "3", "4", "5", "6", "7", "8"}).Label(v.Text("concurrency")).Style(s.Width(s.Fill), s.MaxWidth(224))
 			})
 			ui.Box().Style(s.Width(s.Fill), s.Columns(s.RepeatAutoFill(s.Fr(1).Min(220))), s.Gap(12)).Children(func() {
 				input("downloadLimit", down)

@@ -73,12 +73,29 @@ func TestSeparateDownloads(t *testing.T) {
 	wait("localDevice · Video")
 	click("add")
 	wait("pause")
+	if _, found := win.Find("link"); found {
+		t.Fatal("submission did not return to the queue")
+	}
+	click("new")
+	if err := win.Focus("link"); err != nil {
+		t.Fatal(err)
+	}
+	const next = "https://media.example/next.mp4"
+	win.Type(next)
+	click("new")
+	if !win.HasText("localDevice · Video") {
+		t.Fatal("collapsed form omitted destination")
+	}
 	click("pause")
 	wait("resume")
 	click("finished")
 	wait("noMatches")
 	click("attention")
 	wait("resume")
+	click("new")
+	if field, ok := win.AccessByRole(ui.RoleTextField, "link"); !ok || field.Value != next {
+		t.Fatal("filtering or collapsing discarded the next link")
+	}
 	rows, err := q.List(ctx, "")
 	if err != nil || len(rows) != 1 || rows[0].State != download.Paused || rows[0].LibraryID != "one" {
 		t.Fatal("filter or draft changed the stored task", err)

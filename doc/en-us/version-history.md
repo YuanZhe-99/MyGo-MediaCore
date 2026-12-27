@@ -1,5 +1,10 @@
 # Version history
 
+## v0.3.3
+
+- Prioritize existing transfers. Collapsing the new transfer form preserves the draft link and destination in that window. The form reopens when a replacement destination is needed.
+- Group download preferences and hide filters for empty queues. Updated MyGo-UI to `v0.3.0` and MyGo-Network to `v0.3.2`. Checked Go `1.27.5`, MyGo `v1.0.0-beta.17` and MyGo-Helper `v0.1.2`.
+
 ## v0.3.2
 
 - Keep a verified, manually entered address across pairing and preview. Reject delayed name and endpoint updates from an earlier pairing, including when the certificate is unchanged.

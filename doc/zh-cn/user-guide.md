@@ -7,7 +7,7 @@
 在 Go `1.27.5+` 项目中引入当前发行版本：
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.3.2
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.3.3
 ```
 
 所有嵌入 `MyGo-MediaCore` 的进程均须遵循固定的四步启动顺序，以确保各类持久化标识符、三套 SQLite 数据库与对等监听端口的一致性：
@@ -213,7 +213,7 @@ page, err := node.QueryLibrary(ctx, core.LibraryQuery{
 
 `mediagui` 提供遵循宿主多语言回调、主题色板与窗口滚动注册表的响应式 MyGo 组件：
 
-- **下载队列与设置分离挂载**：在下载页面挂载 `panel.Transfers(draft)`，在宿主统一设置页挂载 `panel.Preferences()`。每个窗口在内存中保留一份 `&mediagui.DownloadDraft{}`，使用户切换到设置页再返回时不会丢失未提交的链接与目标库选择；应用锁定时丢弃该草稿即可。
+- **下载队列与设置分离挂载**：在下载页面挂载 `panel.Transfers(draft)`，在宿主统一设置页挂载 `panel.Preferences()`。每个窗口在内存中保留一份 `&mediagui.DownloadDraft{}`，使用户切换到设置页再返回时不会丢失未提交的链接与目标库选择；应用锁定时丢弃该草稿即可。队列为空时，新建表单自动展开。已有任务时，展开目标摘要即可添加下载。收起表单会保留草稿和目标，队列操作结果仍然可见。
 - **单页组合面板**：需要在同一页面同时展示队列与引擎设置的宿主可直接调用 `panel.View()`。
 - **任务中心与脱敏同步告警**：使用 `mediagui.GroupTasks` 对任务分组，通过 `mediagui.TaskLog(scrollRegistry, colors, taskID, rawLog, maxHeight)` 渲染限高、保持滚动位置且自动路径脱敏的日志面板，并配合后台线程 `mediagui.ReadableRoots` 与 `mediagui.SyncWarnings` 展示不含本机路径的保护提示条。
 

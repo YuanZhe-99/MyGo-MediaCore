@@ -7,7 +7,7 @@ This guide walks host application developers and headless node operators through
 Add `MyGo-MediaCore` to your Go `1.27.5+` module:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.3.2
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.3.3
 ```
 
 Every process embedding `MyGo-MediaCore` follows a strict four-step startup order so persisted IDs, SQLite databases, and peer listeners remain consistent:
@@ -213,7 +213,7 @@ Lifecycle guarantees for paired peers and linked libraries:
 
 `mediagui` provides reactive MyGo components that adopt the host's localization callback, theme colors, and window scroll registry:
 
-- **Separate queue and settings screens**: Mount `panel.Transfers(draft)` in your Downloads view and `panel.Preferences()` in your Settings view. Keep one `&mediagui.DownloadDraft{}` per window in memory so an unfinished link and target selection survive navigation to Settings; discard the draft when locking the app.
+- **Separate queue and settings screens**: Mount `panel.Transfers(draft)` in your Downloads view and `panel.Preferences()` in your Settings view. Keep one `&mediagui.DownloadDraft{}` per window in memory so an unfinished link and target selection survive navigation to Settings; discard the draft when locking the app. The new transfer form opens for an empty queue. With transfers present, expand the destination summary to add another. Collapsing the form keeps the draft and selected destination. Queue feedback stays visible.
 - **Combined legacy panel**: Mount `panel.View()` if your host places transfers and engine options on a single screen.
 - **Task Center and sync warnings**: Partition tasks with `mediagui.GroupTasks`, render height-bounded path-redacted logs with `mediagui.TaskLog(scrollRegistry, colors, taskID, rawLog, maxHeight)`, and build deduplicated path-free guard banners with `mediagui.SyncWarnings` and off-thread `mediagui.ReadableRoots`.
 
