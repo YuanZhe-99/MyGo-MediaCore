@@ -2,6 +2,8 @@
 
 MyGo (MIT), modernc.org/sqlite (BSD-3-Clause). Go and its standard library are distributed under the BSD 3-Clause license. The maintenance skill comes from MyGo. The documentation checker is adapted from the maintainer's own implementation.
 
+[golang.org/x/net](https://github.com/golang/net/blob/v0.63.0/LICENSE) and [golang.org/x/image](https://github.com/golang/image/blob/v0.49.0/LICENSE) are distributed under BSD-3-Clause. Copyright 2009 The Go Authors. Retain their copyright, license conditions and disclaimer in source and binary distributions.
+
 The reusable media implementation by YuanZhe-99 remains under AGPL-3.0-only. AndroidX Media3 1.5.1, AndroidX Window 1.4.0, ZXing Android Embedded 4.3.0 and ZXing Core 3.5.3 use [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). Redistributors must include the license and applicable notices. FFmpeg and ffprobe are external runtime tools.
 
 ## Optional download programs

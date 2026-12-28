@@ -15,6 +15,7 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）采用 **AGPL-3.0-only
 | `github.com/fsnotify/fsnotify` v1.8.0 | BSD-3-Clause | `watcher` 直接依赖，用于接收文件系统事件 |
 | `github.com/ulikunitz/xz` | BSD-3-Clause | 用于 Linux 桌面端按需解压托管 FFmpeg `.tar.xz` 归档的纯 Go 解压库 |
 | `golang.org/x/sys`、`golang.org/x/text`、Go 标准库 | BSD-3-Clause | 底层系统调用（原子防覆盖重命名、内核文件锁）与 Unicode 规范化处理 |
+| `golang.org/x/net`, `golang.org/x/image` | BSD-3-Clause | HTML 解析、公共后缀和图片格式检查，分发时保留版权、许可条件与免责声明。 |
 
 分发源码或二进制产物时，请完整保留上述 MIT 与 BSD-3-Clause 版权声明及免责声明。
 

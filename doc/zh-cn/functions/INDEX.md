@@ -25,6 +25,7 @@
 | `optimizer` | 并发探测软硬件 AV1 编码器、执行 VMAF/SSIM 画质与流完整性核验、管理恢复区一键还原并分发桌面端 mTLS 协同编码任务 · `ProbeEncoders`、`ProbeEncodersInDir`、`OptimizeFileWithOptions`、`RestoreOriginal`、`MountWorkerRoutesWithOptions` |
 | `fetchcore` | 注册宿主元数据提供方目录，管理按域名限流、交互式验证暂停、字段来源追踪及遵循字段锁的合并写入 · `InstallCatalog`、`NewEngine`、`LocalSidecarProvider`、`NewHostRateLimiter`、`Catalog.NeedsMore`、`ChainProvider.MergeMember`、`Engine.StartWork`、`Engine.Recheck`、`Engine.DropProvider`、`Engine.WorkChallenges`、`Continuation.Resume`、`Continuation.Cancel` |
 | `online` | 定义宿主可选的浏览、分类、检索、播放与磁力资源接口，检查来源、日期、分页与有效期 · `Adapter`、`Browser`、`CategoryLister`、`MagnetBrowser`、`Channel`、`Category`、`BrowseQuery`、`BrowsePages`、`Searcher`、`PlaybackResolver`、`MagnetSearcher`、`Query`、`Page`、`Ref`、`Item`、`PlaybackRequest`、`Stream`、`Magnet`、`NewLink` |
+| `online/web` | 配置域名、隔离会话、加载文档和中继播放 · `Site`, `New`, `Request`, `Client.SetDomain`, `Client.Document`, `Client.DirectStreams`, `Client.ServeStream` |
 | `watchparty` | 协调独立用户的限时同看、控制权限与播放时钟 · `Listen`, `Host.Invite`, `Host.Owner`, `Host.Grant`, `Host.Revoke`, `Host.Remove`, `Host.Close`, `Join`, `Decline`, `Client.Send`, `Client.Next`, `Client.Reconnect`, `Client.Leave`, `Binding`, `Update`, `Clock`, `Drift.Adjust` |
 | `watchparty/cmd/demo` | 使用三个进程和合成视频演示各自选源、重连与选择性跟随跳转 · `main` |
 | `platform` | 封装操作系统原生凭据存储、生成用户态登录自启描述文件，并获取内核级数据目录排他锁 · `NewSecretStore`、`SecretStore.IsAvailable`、`BuildAutostartSpec`、`ApplyAutostart`、`LockDataDir` |

@@ -2,6 +2,8 @@
 
 MyGo-MediaCore 提供领域中立的本地媒体库存储、无损增量扫描、路径模板整理、本机回环与双向 TLS 1.3 对等串流、双向媒体库同步、多节点备份、永久 AV1 转码优化以及受控下载服务。命名规范、目录编号匹配、外部元数据适配器、界面本地化、存储命名约定及平台权限均由宿主应用负责。升级过程严格保留既有持久化标识符；设备配对后默认对常规本地媒体库开放串流、委派下载、个人资料同步与桌面 AV1 编码协作授权，而双向文件同步必须经过双方显式绑定确认。
 
+`online/web` 负责隔离来源会话和播放中继，不依赖图形界面。宿主可使用 `mediagui.NewPageRenderer` 和 `mediagui.WebsitePlayer` 接入原生网页内核，详见[在线适配器](online-adapters.md)。
+
 ## 宿主配置
 
 进程启动时，须在调用 `core.Open` 或任何读取 `domain.Current` 的逻辑之前，使用完整的 `domain.DomainSpec` 调用一次 `domain.Install`。首次读取会将该策略在当前进程生命周期内冻结为只读状态。哈希前缀（`WorkHashPrefix`、`RootHashPrefix`）、隐藏文件前缀（`Scheme`）、HTTP 扩展头前缀（`HeaderPrefix`）、配对码前缀（`PairPrefix`）、时间轴 JSON 字段名（`VariantKey`）与 8 字节备份包头（`BundleMagic`）在同一宿主的各版本间必须保持不变。只有经宿主识别并规范化的目录编号才会派生确定性 `MediaID`（`identity.MediaIDForCode`）；未匹配的本地作品、版本与媒体文件继续沿用稳定的随机标识符。若未调用 `domain.Install`，`domain.Default` 会将所有文件保持为独立未匹配模式。

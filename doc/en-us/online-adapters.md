@@ -2,6 +2,12 @@
 
 `github.com/YuanZhe-99/MyGo-MediaCore/online` defines Go interfaces for host applications. The package ships without providers, a registry, a network client or background jobs. Importing it enables no service. No account, node, database, API route or initialization step is required.
 
+## Website and playback hosts
+
+`online/web` has no built-in sources. Supply a `Site` per stable identifier with its default domain, editability, same-origin redirect policy, logical paths, rendering and asset hosts. Construct a client with `New`, call `SetEnabled`, then run cancellable `Document` reads inside `Request`. `SetDomain` revokes old requests, cookies, learned paths and cursors. Enable the new origin explicitly. Direct requests accept only public HTTPS destinations. Artwork and streams carry no page cookies.
+
+Install `mediagui.NewPageRenderer` before starting requests. The system engine runs site scripts and handles subresources. Keep selectors, item identities and preferences in the host. `Client.DirectStreams` extracts direct video choices from a verified item page. `Client.ServeStream` serves direct media and supported unencrypted playlists through a temporary loopback address, checking every target. Cancel its context to close the relay. `mediagui.WebsitePlayer` handles playback requiring the website player or browser checks. Close it on lock, hide or exit.
+
 ## Choose the capabilities
 
 Every adapter provides a stable `ID() string`. The host assigns a unique, non-secret ID to each source and retains its own enabled instances. Discover each optional interface with a Go type assertion. A search-only adapter is valid. A playback adapter can also receive a known reference from the host. A magnet-only adapter can handle its own search field.

@@ -2,6 +2,8 @@
 
 MyGo-MediaCore provides domain-neutral local media library storage, incremental scanning, non-destructive organization, loopback and mutual-TLS 1.3 peer streaming, bilateral synchronization, multi-node backups, permanent AV1 optimization, and managed download services. The host application owns naming, catalog-code matching, external metadata adapters, localization, storage conventions, and platform permissions. Persisted identifiers remain stable across upgrades, paired peers receive default streaming, delegated download, personal-data sync, and desktop AV1 worker grants across regular local libraries, and symmetric file synchronization requires explicit two-sided acceptance.
 
+`online/web` isolates website sessions and playback relays without GUI dependencies. Hosts can integrate `mediagui.NewPageRenderer` and `mediagui.WebsitePlayer` as described in [online adapters](online-adapters.md).
+
 ## Host configuration
 
 Call `domain.Install` with a complete `domain.DomainSpec` once at process startup before calling `core.Open` or reading `domain.Current`. The first read freezes the process policy for the lifetime of the process. Hash prefixes (`WorkHashPrefix`, `RootHashPrefix`), reserved filename scheme (`Scheme`), HTTP extension prefix (`HeaderPrefix`), pairing prefix (`PairPrefix`), timeline JSON key (`VariantKey`), and 8-byte backup header (`BundleMagic`) must stay constant across releases of a given host installation. Only recognized, host-normalized catalog codes derive deterministic `MediaID` values (`identity.MediaIDForCode`); unmatched local works, editions, and media files keep stable random identifiers. Without `domain.Install`, `domain.Default` leaves files in standalone unmatched mode.

@@ -2,12 +2,14 @@
 
 This guide walks host application developers and headless node operators through integrating `github.com/YuanZhe-99/MyGo-MediaCore`, configuring process policy, managing local media libraries, serving loopback and peer playback streams, probing and running permanent AV1 optimization, pairing devices over mutual TLS 1.3, mounting download UI panels, and wiring Android native services.
 
+`online/web` isolates website sessions and playback relays without GUI dependencies. Hosts can integrate `mediagui.NewPageRenderer` and `mediagui.WebsitePlayer` as described in [online adapters](online-adapters.md).
+
 ## 1. Installation and Host Initialization
 
 Add `MyGo-MediaCore` to your Go `1.27.5+` module:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.5.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.5.1
 ```
 
 Every process embedding `MyGo-MediaCore` follows a strict four-step startup order so persisted IDs, SQLite databases, and peer listeners remain consistent:

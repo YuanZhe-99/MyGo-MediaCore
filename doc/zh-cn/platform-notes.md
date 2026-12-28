@@ -2,6 +2,8 @@
 
 MyGo-MediaCore 将 **Windows、macOS、Linux 与 Android** 均作为一等目标平台支持。本文汇总各操作系统的底层集成机制、运行时二进制发现路径、自动化验证覆盖范围以及真实的平台能力边界。
 
+Windows 使用 WebView2，macOS 使用 WKWebView，保留内核的用户代理。Linux 尚未接入可选的 WebKitGTK。Android 当前仅提供默认网页存储，缺少独立临时会话。这两个平台直接读取页面，必要时由宿主打开系统浏览器。
+
 ## 跨平台能力矩阵
 
 | 能力项 | Windows (`amd64`、`arm64`) | macOS (`arm64`、`amd64`) | Linux (`amd64`、`arm64`) | Android (`arm64`、API 29+) |

@@ -2,12 +2,14 @@
 
 本指南面向接入 `github.com/YuanZhe-99/MyGo-MediaCore` 的宿主应用开发者与无头节点运维人员，依次介绍模块安装与进程策略初始化、本地媒体库扫描与无损整理、本机回环 API 与串流播放、私有托管 FFmpeg 与永久 AV1 转码优化、双向 TLS 1.3 设备配对与双向媒体库同步、下载与可复用 UI 面板挂载，以及 Android 原生服务桥接与安全升级诊断。
 
+`online/web` 负责隔离来源会话和播放中继，不依赖图形界面。宿主可使用 `mediagui.NewPageRenderer` 和 `mediagui.WebsitePlayer` 接入原生网页内核，详见[在线适配器](online-adapters.md)。
+
 ## 1. 安装与宿主初始化
 
 在 Go `1.27.5+` 项目中引入当前发行版本：
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.5.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.5.1
 ```
 
 所有嵌入 `MyGo-MediaCore` 的进程均须遵循固定的四步启动顺序，以确保各类持久化标识符、三套 SQLite 数据库与对等监听端口的一致性：

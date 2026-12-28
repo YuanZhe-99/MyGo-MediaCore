@@ -15,6 +15,7 @@ MyGo-MediaCore (`github.com/YuanZhe-99/MyGo-MediaCore`) is licensed under **AGPL
 | `github.com/fsnotify/fsnotify` v1.8.0 | BSD-3-Clause | Direct dependency of `watcher` for filesystem notifications |
 | `github.com/ulikunitz/xz` | BSD-3-Clause | Pure-Go `.tar.xz` decompression for optional Linux managed FFmpeg archives |
 | `golang.org/x/sys`, `golang.org/x/text`, Go standard library | BSD-3-Clause | OS syscalls (atomic renames, file locks) and Unicode normalization |
+| `golang.org/x/net`, `golang.org/x/image` | BSD-3-Clause | HTML parsing, public suffixes and image decoding. Retain copyright, license conditions and disclaimer. |
 
 Preserve all MIT and BSD-3-Clause copyright notices and disclaimers when redistributing source or binaries.
 

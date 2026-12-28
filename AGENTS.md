@@ -185,6 +185,13 @@ go test -mod=readonly -count=1 ./mediagui ./guard
 
 ## Behavior contract
 
+Fix reusable online behavior here first. Put transport, domain validation, sessions,
+document loading and playback relay changes in `online/web`, and native engine and
+website player lifecycle changes in `mediagui`. Add generic regression tests here.
+Keep actual websites, route rules, selectors, branding, localized views and user
+preferences in the host. Verify downstream integration with an external workspace
+before publishing the module and updating host dependencies.
+
 Do not change any of these invariants without explicit confirmation from the user:
 
 - **Host ownership and public imports.** The host owns naming, catalog-code matching, metadata

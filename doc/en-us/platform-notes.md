@@ -2,6 +2,8 @@
 
 MyGo-MediaCore supports **Windows, macOS, Linux, and Android** as first-class targets. This document summarizes the concrete OS integration mechanisms, runtime discovery paths, verification scope, and real platform boundaries on each operating system.
 
+Windows uses WebView2 and macOS uses WKWebView with the native user agent. Linux awaits optional WebKitGTK integration. Android provides only the default web store without independent temporary sessions. Both use direct page reads and host-provided external browser playback when necessary.
+
 ## Platform capability matrix
 
 | Capability | Windows (`amd64`, `arm64`) | macOS (`arm64`, `amd64`) | Linux (`amd64`, `arm64`) | Android (`arm64`, API 29+) |

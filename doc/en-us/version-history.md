@@ -1,5 +1,10 @@
 # Version history
 
+## v0.5.1
+
+- Added reusable origin policies, isolated sessions, document loading and checked playback relay. Native hosts can use the system browser engine and automatically hand playback to the website.
+- Go `1.27.5`, MyGo `v1.0.0-beta.17`, MyGo-UI `v0.3.1`, MyGo-Network `v0.4.0` and MyGo-Helper `v0.1.2` checked, unchanged.
+
 ## v0.5.0
 
 - Added [independent viewing sessions](watchparty.md) with expiring invitations, certificate-bound controls, selective seek following and reconnect snapshots. The demo uses three processes and separate synthetic videos.
