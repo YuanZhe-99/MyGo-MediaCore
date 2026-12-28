@@ -14,11 +14,13 @@ import (
 // Catalog supplies the host's site matrix, health probes and provider constructors.
 // Notes: each node owns its network client, secrets, limiter and challenge queue.
 type Catalog struct {
-	Sites                         []SiteSpec
-	Defaults                      func() []storage.FetchProviderRecord
-	Register                      func(*Engine, *http.Client, *HostRateLimiter)
-	Probe                         func(*Engine, context.Context, *http.Client, SiteSpec) SiteStatus
-	Normalize                     func(string) string
+	Sites     []SiteSpec
+	Defaults  func() []storage.FetchProviderRecord
+	Register  func(*Engine, *http.Client, *HostRateLimiter)
+	Probe     func(*Engine, context.Context, *http.Client, SiteSpec) SiteStatus
+	Normalize func(string) string
+	// NeedsMore selects gaps worth waiting for outside targeted field mode. Inputs are read-only.
+	NeedsMore                     func(opts FetchOptions, current map[string]string, locked map[string]bool, candidates []Candidate) bool
 	PublicFallback, PortraitGroup string
 	LegacyCredentialKeys          []string
 }

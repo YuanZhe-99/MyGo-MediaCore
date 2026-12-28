@@ -179,6 +179,16 @@ func TestCrossDeviceSameTimelineProgressResolutionAndLiveArgs(t *testing.T) {
 	if gotDirPos != 0 {
 		t.Fatalf("edBDir (Director's Cut) Progress.PositionMs = %d, want 0 (must not inherit across cuts)", gotDirPos)
 	}
+	// A preferred history row is still a different edition when the source changes.
+	for _, tc := range []struct {
+		target identity.Edition
+		want   int64
+	}{{edBStd, 45000}, {edBDir, 0}} {
+		p, err := nodeB.ResolveEditionProgress(ctx, wkA.MediaID, tc.target, edA.EditionID)
+		if err != nil || p.PositionMs != tc.want {
+			t.Errorf("preferred history on %s returned %d, want %d: %v", tc.target.CutKind, p.PositionMs, tc.want, err)
+		}
+	}
 
 	// Resuming from Watch History using remote edA.EditionID must resolve both local edBStd and remote edA sources!
 	sources, err := nodeB.ResolvePlaybackSources(ctx, wkA.MediaID, edA.EditionID, resolver.PolicyBestOverall)
@@ -366,11 +376,14 @@ func TestStreamModeZeroLocalLibraryProgressForceFlushFailoverAndHeadProbe(t *tes
 		t.Fatalf("expected clientNode GetWorkDetail to pull 93000ms from host, got %d", remDetail.Editions[0].Progress.PositionMs)
 	}
 
-	// 3. Verify loopback HEAD /stream/{ticketID} probe returns 200, video/x-matroska,
-	// Accept-Ranges: bytes, and exact Content-Length with zero body transfer errors.
-	cands, err := clientNode.ResolvePlaybackSources(ctx, wk.MediaID, edHost.EditionID, resolver.PolicyBestOverall)
+	// 3. Advertise native MKV support so this tests the original file's HEAD
+	// response even on a host with FFmpeg, where remuxing would produce MP4.
+	cands, err := clientNode.ResolvePlaybackSourcesWithCaps(ctx, wk.MediaID, edHost.EditionID, resolver.PolicyBestOverall, resolver.NativeMKVClientCaps())
 	if err != nil || len(cands) == 0 {
 		t.Fatalf("ResolvePlaybackSources on clientNode: cands=%+v err=%v", cands, err)
+	}
+	if cands[0].Mode != resolver.ModeDirectPlay {
+		t.Fatalf("expected native MKV direct play, got %s", cands[0].Mode)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /stream/{ticketID}", clientNode.StreamManager().ServeHTTP)

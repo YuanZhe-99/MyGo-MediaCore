@@ -42,6 +42,12 @@ func (n *Node) LibraryFacets(ctx context.Context, node identity.NodeID, lib iden
 // QueryLibrary merges transient match and sort keys before slicing the catalog and hydrating one page.
 // Notes: the usual newest-first view needs no metadata requests outside the visible page.
 func (n *Node) QueryLibrary(ctx context.Context, q LibraryQuery) (CatalogSummaryPage, error) {
+	return n.QueryLibraryPreview(ctx, q, nil)
+}
+
+// QueryLibraryPreview supplies the locally available page before fetching
+// missing remote summaries. The callback receives an independent slice.
+func (n *Node) QueryLibraryPreview(ctx context.Context, q LibraryQuery, preview func(CatalogSummaryPage)) (CatalogSummaryPage, error) {
 	c := storage.CatalogQuery{Scope: q.Scope, NodeID: q.NodeID, LibraryID: q.LibraryID, Page: q.Page, PageSize: q.PageSize, PlayableOnly: q.PlayableOnly, Sort: q.Sort, Descending: q.Descending, Seed: q.Seed}
 	f := q.Filter
 	f.Query = strings.TrimSpace(q.Query)
@@ -57,7 +63,7 @@ func (n *Node) QueryLibrary(ctx context.Context, q LibraryQuery) (CatalogSummary
 	facet := f.StudioID != "" || f.SeriesID != "" || f.PerformerID != "" || f.TagID != "" || len(f.TagIDs) > 0
 	c.RequireMatch = facet || f.VideoCodec != "" || f.Query != "" || q.MissingOnly
 	if !c.RequireMatch && q.Sort != "name" && q.Sort != "year" {
-		return n.ListCatalogPage(ctx, c)
+		return n.listCatalogPage(ctx, c, preview)
 	}
 	c.Keys = make(map[identity.MediaID]string)
 	if q.NodeID == "" && q.Scope != "remote" {
@@ -131,5 +137,5 @@ func (n *Node) QueryLibrary(ctx context.Context, q LibraryQuery) (CatalogSummary
 			}
 		}
 	}
-	return n.ListCatalogPage(ctx, c)
+	return n.listCatalogPage(ctx, c, preview)
 }

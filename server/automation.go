@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 
@@ -91,13 +92,19 @@ func (s *Server) handleListFetchChallenges(w http.ResponseWriter, _ *http.Reques
 	WriteJSON(w, http.StatusOK, map[string]any{"challenges": s.node.ListFetchChallenges()})
 }
 
+// handleResolveFetchChallenge accepts a generation-bound retry or a legacy current-site retry.
 func (s *Server) handleResolveFetchChallenge(w http.ResponseWriter, r *http.Request) {
 	sid := strings.TrimSpace(r.PathValue("siteID"))
 	var body struct {
-		Cookie string `json:"cookie"`
+		Cookie     string `json:"cookie"`
+		Generation string `json:"generation"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body)
-	if err := s.node.ResolveFetchChallenge(r.Context(), sid, body.Cookie); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	if err := dec.Decode(&body); err != io.EOF && (err != nil || dec.Decode(new(any)) != io.EOF) {
+		WriteJSONError(w, http.StatusBadRequest, "invalid verification payload")
+		return
+	}
+	if err := s.node.RecheckFetchChallenge(r.Context(), sid, body.Generation, body.Cookie); err != nil {
 		WriteJSONError(w, http.StatusBadRequest, storage.RedactLog(err.Error()))
 		return
 	}

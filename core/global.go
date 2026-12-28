@@ -22,6 +22,10 @@ type PeerSyncSummary struct {
 	EntriesAdded int `json:"entriesAdded"`
 }
 
+// errCatalogAdvanced means an authenticated page has outpaced its manifest.
+// Discard it and start from a new manifest before applying any new grants.
+var errCatalogAdvanced = errors.New("core: catalog advanced during sync")
+
 // SyncPeer reconciles lightweight catalog state against one paired peer over
 // pinned mTLS 1.3. It inspects the peer's authorized manifest first so revoked
 // libraries (and their cached metadata/covers) are pruned immediately, newly
@@ -47,7 +51,7 @@ func (n *Node) syncPeerCatalog(ctx context.Context, peerNodeID identity.NodeID) 
 	}
 	if err == nil {
 		_ = session.ObserveOutbound(ctx, true, nil)
-	} else if ctx.Err() == nil && !errors.Is(err, peer.ErrPeerForbidden) {
+	} else if ctx.Err() == nil && !errors.Is(err, peer.ErrPeerForbidden) && !errors.Is(err, errCatalogAdvanced) {
 		_ = session.ObserveOutbound(ctx, false, nil)
 	}
 	n.notify()
@@ -65,6 +69,9 @@ func (n *Node) fetchPeerCatalog(ctx context.Context, rec storage.PairedPeer, ses
 	}
 	if manifest.NodeID != peerNodeID || manifest.Count < 0 {
 		return 0, errors.New("core: invalid catalog manifest")
+	}
+	if job, ok := ctx.Value(recoveryKey{}).(*catalogRecovery); ok {
+		n.recoveryPhase(job, true)
 	}
 	matched := manifest.MatchedEndpoint
 	if manifest.AdvertisedEndpoints != nil {
@@ -183,6 +190,9 @@ func (n *Node) fetchPeerCatalog(ctx context.Context, rec storage.PairedPeer, ses
 			if err != nil {
 				return totalApplied, err
 			}
+			if resp.NodeID == peerNodeID && (resp.PermVersion > manifest.PermVersion || resp.MaxSeq > manifest.HeadSeq) {
+				return totalApplied, errCatalogAdvanced
+			}
 			if resp.NodeID != peerNodeID || resp.PermVersion != manifest.PermVersion ||
 				!slices.Equal(resp.AllowedLibraries, manifest.AllowedLibraries) ||
 				resp.MaxSeq <= afterSeq || resp.MaxSeq > manifest.HeadSeq || (!resp.HasMore && resp.MaxSeq != manifest.HeadSeq) {
@@ -263,6 +273,9 @@ func (n *Node) syncPeerFullSnapshot(ctx context.Context, rec storage.PairedPeer,
 		if err != nil {
 			return 0, err
 		}
+		if page.NodeID == rec.NodeID && (page.PermVersion > permVer || page.HeadSeq > headSeq) {
+			return 0, errCatalogAdvanced
+		}
 		if page.NodeID != rec.NodeID || page.Offset != offset || page.Total != manifest.Count ||
 			page.HeadSeq != headSeq || page.SnapshotHash != snapHash || page.PermVersion != permVer ||
 			!slices.Equal(page.AllowedLibraries, allowed) || len(page.Entries) > manifest.Count-offset ||
@@ -325,20 +338,28 @@ func (n *Node) SyncAllPeers(ctx context.Context) (PeerSyncSummary, error) {
 	if err != nil {
 		return PeerSyncSummary{}, err
 	}
+	var batch peerBatch
+	var mu sync.Mutex
 	var sum PeerSyncSummary
 	for _, p := range peers {
-		cnt, err := n.SyncPeer(ctx, p.NodeID)
-		if ctx.Err() != nil {
-			return sum, ctx.Err()
+		if !batch.start(ctx, n, func() {
+			pctx, stop := context.WithTimeout(ctx, 30*time.Second)
+			defer stop()
+			cnt, err := n.SyncPeer(pctx, p.NodeID)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				sum.PeersOffline++
+				return
+			}
+			sum.PeersSynced++
+			sum.EntriesAdded += cnt
+		}) {
+			break
 		}
-		if err != nil {
-			sum.PeersOffline++
-			continue
-		}
-		sum.PeersSynced++
-		sum.EntriesAdded += cnt
 	}
-	return sum, nil
+	batch.wait()
+	return sum, ctx.Err()
 }
 
 func (n *Node) lookupCachedRemoteSummary(ctx context.Context, mediaID identity.MediaID, minRev int64) (peer.RemoteSummary, bool) {

@@ -278,6 +278,16 @@ func (s *Store) UpdateFetchProvider(ctx context.Context, providerID string, enab
 	return err
 }
 
+// RecordFetchHealth publishes a probe or lookup outcome without restoring obsolete source settings.
+// Ignore replies for endpoints or enablement states that changed while the request was running.
+func (s *Store) RecordFetchHealth(ctx context.Context, observed FetchProviderRecord, status string, latencyMs int, lastErr string) error {
+	_, err := s.mediaDB.ExecContext(ctx, `
+		UPDATE fetch_providers SET health_status = ?, last_latency_ms = ?, last_error = ?, updated_at = ?
+		WHERE provider_id = ? AND enabled = ? AND endpoint_url = ?`,
+		status, latencyMs, RedactLog(lastErr), s.nowUnix(), observed.ProviderID, boolInt(observed.Enabled), observed.EndpointURL)
+	return err
+}
+
 // UpsertFetchProvider inserts or updates a custom or built-in provider record.
 func (s *Store) UpsertFetchProvider(ctx context.Context, p FetchProviderRecord) error {
 	capsJSON, _ := json.Marshal(p.Capabilities)
@@ -845,7 +855,7 @@ func (s *Store) UpdateTask(ctx context.Context, taskID, status, detail string, p
 
 // CleanupStaleRunningTasks transitions any tasks left in 'running' or 'paused'
 // state (typically after an unexpected crash or restart) to 'failed' while
-// preserving their last recorded progress percentage.
+// preserving their last recorded progress percentage. Interactive fetches need a new request.
 // Returns: the number of tasks updated, or an error.
 func (s *Store) CleanupStaleRunningTasks(ctx context.Context, detail string) (int64, error) {
 	if strings.TrimSpace(detail) == "" {
@@ -853,7 +863,8 @@ func (s *Store) CleanupStaleRunningTasks(ctx context.Context, detail string) (in
 	}
 	res, err := s.mediaDB.ExecContext(ctx, `
 		UPDATE tasks
-		SET status = 'failed', detail = ?, updated_at = ?
+		SET status = 'failed', detail = CASE WHEN kind = 'fetch' AND detail = 'verification_required'
+		    THEN 'verification_interrupted' ELSE ? END, updated_at = ?
 		WHERE status IN ('running', 'paused')`,
 		RedactLog(detail), s.nowUnix(),
 	)

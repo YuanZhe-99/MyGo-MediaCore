@@ -588,7 +588,7 @@ func FetchCatalogManifestWithName(ctx context.Context, localID Identity, localNa
 		return CatalogManifestResponse{}, forbiddenResponse(resp)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return CatalogManifestResponse{}, fmt.Errorf("peer: catalog manifest HTTP %d", resp.StatusCode)
+		return CatalogManifestResponse{}, catalogHTTPError(resp)
 	}
 	var out CatalogManifestResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
@@ -632,7 +632,7 @@ func FetchCatalogSnapshot(ctx context.Context, localID Identity, peerRec storage
 		return CatalogSnapshotResponse{}, forbiddenResponse(resp)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return CatalogSnapshotResponse{}, fmt.Errorf("peer: catalog snapshot HTTP %d", resp.StatusCode)
+		return CatalogSnapshotResponse{}, catalogHTTPError(resp)
 	}
 	var out CatalogSnapshotResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&out); err != nil {
@@ -663,7 +663,7 @@ func FetchCatalogChanges(ctx context.Context, localID Identity, peerRec storage.
 		return CatalogChangesResponse{}, forbiddenResponse(resp)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return CatalogChangesResponse{}, fmt.Errorf("peer: catalog changes HTTP %d", resp.StatusCode)
+		return CatalogChangesResponse{}, catalogHTTPError(resp)
 	}
 	var out CatalogChangesResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&out); err != nil {
@@ -764,10 +764,23 @@ const (
 	DefaultSyncResponseHeaderTimeout = 30 * time.Second
 )
 
+// catalogHTTPError retains only the public retry instruction and RPC route.
+func catalogHTTPError(resp *http.Response) error {
+	e := &HTTPError{Method: http.MethodGet, Path: resp.Request.URL.Path, StatusCode: resp.StatusCode}
+	value := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		e.RetryAfter = time.Duration(seconds) * time.Second
+	} else if deadline, err := http.ParseTime(value); err == nil {
+		e.RetryAfter = max(0, time.Until(deadline))
+	}
+	return e
+}
+
 // HTTPError reports a non-2xx HTTP status returned by a remote peer RPC.
 // Notes: Body holds up to 64 KiB of the raw response so callers can inspect
 // structured 409/423 payloads; Error() returns a redacted summary.
 type HTTPError struct {
+	RetryAfter time.Duration
 	Method     string
 	Path       string
 	StatusCode int

@@ -40,7 +40,7 @@ func (h *delayedResumeBridge) Watch(ctx context.Context, caller bridge.Caller, s
 
 // TestResumeAfterDelayedWatch requires automatic catalog sync after the initial failed round.
 func TestResumeAfterDelayedWatch(t *testing.T) {
-	for _, mode := range []string{"empty", "obsolete-port"} {
+	for _, mode := range []string{"empty", "obsolete-port", "mobile-outbound"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -68,12 +68,12 @@ func TestResumeAfterDelayedWatch(t *testing.T) {
 			n.discovery.Close()
 			n.discovery = nil
 			n.mu.Lock()
-			n.cfg.RemoteAccessEnabled = true
+			n.cfg.RemoteAccessEnabled = mode != "mobile-outbound"
 			enabled := true
 			n.cfg.UseAppAssistant = &enabled
 			n.mu.Unlock()
 			rec := storage.PairedPeer{NodeID: id, MyGoNodeID: remote.Hex(), CertSHA256: peer.CertFingerprintHex(srv.Certificate().Raw)}
-			if mode == "obsolete-port" {
+			if mode != "empty" {
 				// Keep the old port occupied by a service incapable of completing TLS.
 				old := httptest.NewServer(http.NotFoundHandler())
 				defer old.Close()
@@ -104,7 +104,7 @@ func TestResumeAfterDelayedWatch(t *testing.T) {
 				go server.ServeConn(ctx, b, bridge.Caller{TrustedAndroid: true})
 				return a, nil
 			})
-			if n.StartNetwork(NetworkOptions{ServiceName: "media", BridgeClient: client, BackgroundPolicy: bridge.BackgroundSuspend}) != nil {
+			if n.StartNetwork(NetworkOptions{ServiceName: "media", BridgeClient: client, BackgroundPolicy: bridge.BackgroundSuspend, MobileClient: mode == "mobile-outbound"}) != nil {
 				t.Fatal("start hidden manager")
 			}
 			n.SetForeground(true)
@@ -145,6 +145,9 @@ func TestResumeAfterDelayedWatch(t *testing.T) {
 				t.Fatal("watch readiness did not trigger catalog sync")
 			}
 			got := waitOnline(true)
+			if _, listening := n.PeerServer().ListenerTCP(); mode == "mobile-outbound" && (listening || n.Config().RemoteAccessEnabled) {
+				t.Fatal("outbound recovery enabled a listener")
+			}
 			if !slices.ContainsFunc(got.RemoteEndpoints, func(ep storage.PeerEndpoint) bool {
 				return ep.NetworkID == scope && ep.Source == storage.EndpointSourceBridge
 			}) {
@@ -156,6 +159,12 @@ func TestResumeAfterDelayedWatch(t *testing.T) {
 
 // TestResumeDuringCatalogRequest checks cancellation and a late identity change during the next round.
 func TestResumeDuringCatalogRequest(t *testing.T) {
+	t.Run("inbound", func(t *testing.T) { testCatalogRequestResume(t, false) })
+	t.Run("mobile-outbound", func(t *testing.T) { testCatalogRequestResume(t, true) })
+}
+
+// testCatalogRequestResume runs the same transition with and without inbound access.
+func testCatalogRequestResume(t *testing.T, mobile bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	oldCanceled := make(chan struct{})
@@ -198,8 +207,13 @@ func TestResumeDuringCatalogRequest(t *testing.T) {
 	})
 	n.SetForeground(false)
 	n.mu.Lock()
-	n.cfg.RemoteAccessEnabled = true
+	n.cfg.RemoteAccessEnabled = !mobile
 	n.mu.Unlock()
+	if mobile {
+		if err := n.StartNetwork(NetworkOptions{MobileClient: true, BackgroundPolicy: bridge.BackgroundSuspend}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	receive := func() string {
 		t.Helper()
 		select {

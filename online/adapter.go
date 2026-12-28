@@ -1,5 +1,5 @@
-// Package online defines optional host-owned capabilities for catalog search,
-// playback resolution and magnet search. It registers no sources and performs
+// Package online defines optional host-owned capabilities for browsing,
+// search and playback resolution. It registers no sources and performs
 // no network, storage, player or download operations.
 package online
 
@@ -70,13 +70,13 @@ func (q Query) Validate() error {
 }
 
 // Page holds one response. An empty NextCursor ends pagination. A cursor is
-// valid only for the same adapter, account, operation and search parameters.
+// valid only for the same adapter, account, operation and query parameters.
 type Page[T any] struct {
 	Items      []T
 	NextCursor string `json:"-"`
 }
 
-// Ref identifies a source item or episode without assigning a local media ID.
+// Ref identifies a source item, channel or category without assigning a local media ID.
 type Ref struct {
 	AdapterID string
 	ItemID    string
@@ -90,12 +90,15 @@ func (r Ref) Validate(adapterID string) error {
 	return nil
 }
 
-// Item describes a search hit. A zero Duration means the duration is unknown.
+// Item describes a catalog entry. Released is the original release date and
+// Added is the source listing date. Zero dates and durations are unknown.
 type Item struct {
 	Ref      Ref
 	Title    string
 	Summary  string
 	Duration time.Duration
+	Released time.Time `json:",omitzero"`
+	Added    time.Time `json:",omitzero"`
 }
 
 // PlaybackRequest identifies the exact item selected by the user. A resolver
@@ -158,7 +161,8 @@ func (s Stream) Validate(now time.Time) error {
 }
 
 // Magnet is an untrusted search result, never a queue request. A nil size or
-// count means unknown. Keep the URI in memory until the user makes a decision.
+// count means unknown. Published is the resource publication date if known.
+// Keep the URI in memory until the user makes a decision.
 type Magnet struct {
 	Ref       Ref
 	Title     string
@@ -166,6 +170,7 @@ type Magnet struct {
 	SizeBytes *int64
 	Seeders   *int
 	Leechers  *int
+	Published time.Time `json:",omitzero"`
 }
 
 // Validate checks the source, nonnegative measurements and magnet URI shape.

@@ -623,12 +623,7 @@ func shouldSkipAutoRevoke(ctx context.Context) bool {
 	return v
 }
 
-// syncNewPeerAsync triggers an immediate best-effort catalog, personal-data,
-// and download-target refresh for a newly paired peer so its libraries are
-// ready for streaming and downloads right away.
-// Notes: skips auto-revocation on transient 403 peer_revoked during the initial
-// handshake window while the remote peer is still committing its paired_peers
-// row, retrying once briefly before giving up.
+// syncNewPeerAsync retires the old pairing's requests before the first exchange.
 func (n *Node) syncNewPeerAsync(peerID identity.NodeID) {
 	if peerID == "" {
 		return
@@ -637,24 +632,9 @@ func (n *Node) syncNewPeerAsync(peerID identity.NodeID) {
 	delete(n.epReceipts, peerID)
 	n.epAnnouncedDig = ""
 	n.epSyncMu.Unlock()
-	n.RunBackgroundWork(func(bg context.Context) {
-		defer n.pairSyncDone.Add(1)
-		pctx, cancel := context.WithTimeout(withSkipAutoRevoke(bg), 15*time.Second)
-		defer cancel()
-		if _, err := n.SyncPeer(pctx, peerID); errors.Is(err, peer.ErrPeerRevoked) {
-			select {
-			case <-time.After(250 * time.Millisecond):
-				_, _ = n.SyncPeer(pctx, peerID)
-			case <-pctx.Done():
-				return
-			}
-		}
-		_ = n.syncUserdataForPeer(pctx, peerID)
-		if n.Downloads != nil {
-			_, _ = n.Downloads.Queue.Refresh(pctx, string(peerID))
-		}
-		n.notify()
-	})
+	if gen, _ := n.workGeneration(); gen != nil {
+		n.startRecovery(gen, peerID, true, false)
+	}
 }
 
 // SetPeerManualAddresses replaces only this device's Tier 1 manual override
@@ -894,6 +874,14 @@ func (n *Node) revokePeerLocal(ctx context.Context, peerNodeID identity.NodeID, 
 	if err := n.store.RemovePairedPeer(ctx, peerNodeID); err != nil {
 		return err
 	}
+	n.mu.Lock()
+	if job := n.recoveries[peerNodeID]; job != nil {
+		// A confirmed remote revocation may be using the recovery context
+		// for this cleanup. Detach it now and cancel only after the purge.
+		defer job.cancel()
+		delete(n.recoveries, peerNodeID)
+	}
+	n.mu.Unlock()
 	n.epSyncMu.Lock()
 	delete(n.epReceipts, peerNodeID)
 	n.epSyncMu.Unlock()
@@ -1142,6 +1130,15 @@ func (n *Node) commitLANAddress(ctx context.Context, observed storage.PairedPeer
 	return changed, err
 }
 
+// maintainStorage prunes expired data independently of outbound catalog work.
+func (n *Node) maintainStorage(ctx context.Context) {
+	_, _ = n.store.PurgeExpiredCaches(ctx)
+	_, _, _ = n.PurgeExpiredOptimizerRecoveries(ctx)
+	if n.peersync != nil {
+		_, _, _ = n.peersync.PurgeExpiredRecoveries(ctx)
+	}
+}
+
 // SyncCycle runs one maintenance round: purges expired caches and recovery
 // entries, announces changed local endpoints, refreshes discovered LAN
 // addresses, reconciles paired peer catalogs, runs the symmetric peer sync
@@ -1154,11 +1151,7 @@ func (n *Node) SyncCycle(ctx context.Context) {
 	if !ok {
 		return
 	}
-	_, _ = n.store.PurgeExpiredCaches(ctx)
-	_, _, _ = n.PurgeExpiredOptimizerRecoveries(ctx)
-	if n.peersync != nil {
-		_, _, _ = n.peersync.PurgeExpiredRecoveries(ctx)
-	}
+	n.maintainStorage(ctx)
 	peers, err := n.store.ListPairedPeers(ctx)
 	if err != nil || len(peers) == 0 {
 		return

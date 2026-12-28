@@ -255,24 +255,29 @@ func (q *Queue) Refresh(ctx context.Context, peer string) ([]Target, error) {
 		}
 		seen[t.LibraryID] = true
 	}
+	if err := q.cacheOffers(ctx, peer, list); err != nil {
+		return nil, err
+	}
+	return list, e
+}
+
+// cacheOffers replaces the last good offers and forgets undelivered sources whose grant was withdrawn.
+func (q *Queue) cacheOffers(ctx context.Context, peer string, list []Target) error {
 	raw, _ := json.Marshal(list)
 	q.deliveryMu.Lock()
 	defer q.deliveryMu.Unlock()
 	tx, err := q.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO download_targets(peer,targets) VALUES(?,?) ON CONFLICT(peer) DO UPDATE SET targets=excluded.targets`, peer, raw); err != nil {
-		return nil, err
+	if _, err = tx.ExecContext(ctx, `INSERT INTO download_targets(peer,targets) VALUES(?,?) ON CONFLICT(peer) DO UPDATE SET targets=excluded.targets WHERE download_targets.targets<>excluded.targets`, peer, raw); err != nil {
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM download_outbox WHERE peer=? AND library NOT IN (SELECT json_extract(value,'$.libraryId') FROM json_each(?))`, peer, string(raw)); err != nil {
-		return nil, err
+		return err
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
-	return list, e
+	return tx.Commit()
 }
 
 // offered checks the exact grant including a possible library hold.

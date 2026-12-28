@@ -53,11 +53,16 @@ func FetchSpeedSpec(level string) (minGap time.Duration, concurrency int) {
 // human-verification or CAPTCHA gate and is paused waiting for the user to
 // complete the check in their own browser or skip the site.
 type PendingChallenge struct {
-	SiteID     string    `json:"siteId"`
-	GroupID    string    `json:"groupId"`
-	Label      string    `json:"label"`
-	URL        string    `json:"url"`
-	DetectedAt time.Time `json:"detectedAt"`
+	SiteID        string    `json:"siteId"`
+	GroupID       string    `json:"groupId"`
+	Label         string    `json:"label"`
+	URL           string    `json:"url"`
+	DetectedAt    time.Time `json:"detectedAt"`
+	Generation    string    `json:"generation"`
+	AffectedWorks int       `json:"affectedWorks"`
+	TaskIDs       []string  `json:"taskIds,omitempty"`
+	Rechecking    bool      `json:"rechecking,omitempty"`
+	LastError     string    `json:"lastError,omitempty"`
 }
 
 // FetchOptions configures a single FetchWorkWithOptions execution, supporting
@@ -117,11 +122,13 @@ type SiteSpec struct {
 
 // SiteStatus holds the latest observed reachability status for one site.
 type SiteStatus struct {
-	SiteID       string `json:"siteId"`
-	Status       string `json:"status"` // "ready", "blocked", "waiting_auth", "rate_limited", "not_configured", "error", "unverified"
-	LatencyMs    int    `json:"latencyMs,omitempty"`
-	NeedsVerify  bool   `json:"needsVerify,omitempty"`
-	ChallengeURL string `json:"challengeUrl,omitempty"`
+	SiteID       string    `json:"siteId"`
+	Status       string    `json:"status"` // "ready", "blocked", "waiting_auth", "rate_limited", "not_configured", "error", "unverified"
+	LatencyMs    int       `json:"latencyMs,omitempty"`
+	NeedsVerify  bool      `json:"needsVerify,omitempty"`
+	ChallengeURL string    `json:"challengeUrl,omitempty"`
+	LastLookup   string    `json:"lastLookup,omitempty"`
+	LastLookupAt time.Time `json:"lastLookupAt,omitzero"`
 }
 
 // ProviderCheckResult summarizes a connectivity check for one provider group.
@@ -143,6 +150,8 @@ type Engine struct {
 	endpoints    map[string]string // providerID -> configured custom base URL
 	siteStatus   map[string]SiteStatus
 	challenges   map[string]PendingChallenge
+	waiters      map[string]map[*Continuation]*blockedLookup
+	running      map[*Continuation]bool
 	skippedSites map[string]bool
 	speed        string
 	httpClient   *http.Client
@@ -200,7 +209,7 @@ func SiteSpecByID(siteID string) (SiteSpec, bool) {
 
 func isValidHTTPURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
 }
 
 // SetSpeedProfile updates the Fetch engine's pacing profile ("gentle",
@@ -245,8 +254,15 @@ func (e *Engine) Concurrency() int {
 // user resolves or skips it.
 // Inputs: siteID and rawURL (must be http/https; falls back to SiteSpec.ProbeURL).
 func (e *Engine) RecordChallenge(siteID, rawURL string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.recordChallengeLocked(siteID, rawURL)
+}
+
+// recordChallengeLocked keeps one generation for all outstanding operations on a site.
+func (e *Engine) recordChallengeLocked(siteID, rawURL string) {
 	sid := strings.TrimSpace(siteID)
-	if sid == "" {
+	if sid == "" || e.skippedSites[sid] || e.challenges[sid].SiteID != "" {
 		return
 	}
 	sp, hasSpec := findSiteSpec(sid)
@@ -267,7 +283,6 @@ func (e *Engine) RecordChallenge(siteID, rawURL string) {
 		label = sid
 	}
 	now := time.Now().UTC()
-	e.mu.Lock()
 	if e.challenges == nil {
 		e.challenges = map[string]PendingChallenge{}
 	}
@@ -277,6 +292,8 @@ func (e *Engine) RecordChallenge(siteID, rawURL string) {
 		Label:      label,
 		URL:        target,
 		DetectedAt: now,
+		Generation: string(identity.NewFileID()),
+		LastError:  "verification_required",
 	}
 	if e.siteStatus == nil {
 		e.siteStatus = map[string]SiteStatus{}
@@ -289,12 +306,16 @@ func (e *Engine) RecordChallenge(siteID, rawURL string) {
 		st.ChallengeURL = target
 	}
 	e.siteStatus[sid] = st
-	e.mu.Unlock()
 }
 
 // PendingChallenges returns a sorted snapshot of all active human-verification
 // challenges waiting for user action.
 func (e *Engine) PendingChallenges() []PendingChallenge {
+	return e.WorkChallenges("")
+}
+
+// WorkChallenges lists only sites blocking mediaID, or all pending sites for an empty ID.
+func (e *Engine) WorkChallenges(mediaID identity.MediaID) []PendingChallenge {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if len(e.challenges) == 0 {
@@ -302,6 +323,23 @@ func (e *Engine) PendingChallenges() []PendingChallenge {
 	}
 	out := make([]PendingChallenge, 0, len(e.challenges))
 	for _, ch := range e.challenges {
+		works := map[identity.MediaID]bool{}
+		tasks := map[string]bool{}
+		for work := range e.waiters[ch.SiteID] {
+			if mediaID != "" && mediaID != work.mediaID {
+				continue
+			}
+			works[work.mediaID] = true
+			if !tasks[work.taskID] {
+				tasks[work.taskID] = true
+				ch.TaskIDs = append(ch.TaskIDs, work.taskID)
+			}
+		}
+		if mediaID != "" && len(works) == 0 {
+			continue
+		}
+		sort.Strings(ch.TaskIDs)
+		ch.AffectedWorks = len(works)
 		out = append(out, ch)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -338,6 +376,10 @@ func (e *Engine) ResolveChallenge(ctx context.Context, siteID string) string {
 		return ""
 	}
 	e.mu.Lock()
+	if len(e.waiters[sid]) != 0 {
+		e.mu.Unlock()
+		return ""
+	}
 	delete(e.challenges, sid)
 	delete(e.skippedSites, sid)
 	if e.siteStatus != nil {
@@ -357,7 +399,7 @@ func (e *Engine) ResolveChallenge(ctx context.Context, siteID string) string {
 		if provs, err := e.store.ListFetchProviders(ctx); err == nil {
 			for _, p := range provs {
 				if (p.ProviderID == sid || p.ProviderID == groupID) && p.Enabled && p.HealthStatus == "blocked" {
-					_ = e.store.UpdateFetchProvider(ctx, p.ProviderID, p.Enabled, p.Priority, "unverified", p.LastLatencyMs, "")
+					_ = e.store.RecordFetchHealth(ctx, p, "unverified", p.LastLatencyMs, "")
 				}
 			}
 		}
@@ -374,11 +416,21 @@ func (e *Engine) SkipChallenge(siteID string) {
 		return
 	}
 	e.mu.Lock()
-	delete(e.challenges, sid)
+	for work := range e.waiters[sid] {
+		e.detachLocked(sid, work)
+	}
+	e.clearChallengeLocked(sid)
 	if e.skippedSites == nil {
 		e.skippedSites = map[string]bool{}
 	}
 	e.skippedSites[sid] = true
+	e.mu.Unlock()
+}
+
+// ClearSkippedSite lifts one explicit skip without satisfying a pending verification request.
+func (e *Engine) ClearSkippedSite(id string) {
+	e.mu.Lock()
+	delete(e.skippedSites, id)
 	e.mu.Unlock()
 }
 
@@ -482,7 +534,7 @@ func (e *Engine) FilterUncachedMediaIDs(ctx context.Context, libraryID identity.
 				continue
 			}
 			cacheKey := fmt.Sprintf("%s:%s:%s", mid, p.ID(), p.Version())
-			if _, hit, _ := e.store.GetFetchCache(ctx, cacheKey); !hit {
+			if cached, hit, _ := e.store.GetFetchCache(ctx, cacheKey); !hit || !usableCache(p, cached) {
 				needsFetch = true
 				break
 			}
@@ -527,7 +579,13 @@ func (e *Engine) effectiveProviders(ctx context.Context, libraryID identity.Libr
 	return recs, nil
 }
 
+// RecordSiteOutcome records an actual lookup separately from connectivity probes.
 func (e *Engine) RecordSiteOutcome(siteID string, latencyMs int, err error) {
+	e.recordLookup(siteID, latencyMs, err, true)
+}
+
+// recordLookup optionally publishes an untracked adapter's challenge immediately.
+func (e *Engine) recordLookup(siteID string, latencyMs int, err error, publish bool) {
 	if siteID == "" || errors.Is(err, ErrNamespaceSkip) {
 		return
 	}
@@ -551,7 +609,9 @@ func (e *Engine) RecordSiteOutcome(siteID string, latencyMs int, err error) {
 		var ce *ChallengeError
 		if errors.As(err, &ce) && ce.IsChallenge {
 			needsVerify = true
-			chalURL = ce.URL
+			if isValidHTTPURL(ce.URL) {
+				chalURL = ce.URL
+			}
 		}
 	case errors.Is(err, ErrRateLimited):
 		status = "rate_limited"
@@ -568,12 +628,11 @@ func (e *Engine) RecordSiteOutcome(siteID string, latencyMs int, err error) {
 		LatencyMs:    latencyMs,
 		NeedsVerify:  needsVerify,
 		ChallengeURL: chalURL,
-	}
-	if status == "ready" && e.challenges != nil {
-		delete(e.challenges, siteID)
+		LastLookup:   lookupStatus(err),
+		LastLookupAt: time.Now().UTC(),
 	}
 	e.mu.Unlock()
-	if needsVerify {
+	if needsVerify && publish {
 		e.RecordChallenge(siteID, chalURL)
 	}
 }
@@ -593,6 +652,8 @@ func NewEngine(ctx context.Context, store *storage.Store) (*Engine, error) {
 		endpoints:    map[string]string{},
 		siteStatus:   map[string]SiteStatus{},
 		challenges:   map[string]PendingChallenge{},
+		waiters:      map[string]map[*Continuation]*blockedLookup{},
+		running:      map[*Continuation]bool{},
 		skippedSites: map[string]bool{},
 		speed:        SpeedBalanced,
 		httpClient:   cli,
@@ -632,7 +693,7 @@ func (e *Engine) clearStaleWaitingAuth(ctx context.Context) {
 			if !r.Enabled {
 				next = "disabled"
 			}
-			_ = e.store.UpdateFetchProvider(ctx, r.ProviderID, r.Enabled, r.Priority, next, r.LastLatencyMs, "")
+			_ = e.store.RecordFetchHealth(ctx, r, next, r.LastLatencyMs, "")
 		}
 	}
 }
@@ -651,12 +712,16 @@ func (e *Engine) SetHTTPClient(cli *http.Client) {
 // SetEndpoint sets the active base URL for a configurable/custom provider.
 func (e *Engine) SetEndpoint(providerID, baseURL string) {
 	e.mu.Lock()
+	old := e.endpoints[providerID]
 	if strings.TrimSpace(baseURL) == "" {
 		delete(e.endpoints, providerID)
 	} else {
 		e.endpoints[providerID] = strings.TrimSpace(baseURL)
 	}
 	e.mu.Unlock()
+	if old != strings.TrimSpace(baseURL) {
+		e.DropProvider(providerID, "")
+	}
 }
 
 // Endpoint returns the configured base URL for providerID, or empty if unset.
@@ -787,7 +852,7 @@ func (e *Engine) CheckProviders(ctx context.Context, libraryID identity.LibraryI
 		}
 		if rec.ProviderID == "local" || rec.AccessMode == "local" {
 			results[i] = ProviderCheckResult{ProviderID: rec.ProviderID, Enabled: true, Status: "ready"}
-			_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, rec.Enabled, rec.Priority, "ready", 0, "")
+			_ = e.store.RecordFetchHealth(ctx, rec, "ready", 0, "")
 			continue
 		}
 		wg.Add(1)
@@ -809,11 +874,12 @@ func (e *Engine) CheckProviders(ctx context.Context, libraryID identity.LibraryI
 							return
 						}
 						st := e.probeSite(ctx, probeCli, spec)
-						siteResults[sj] = st
 						e.mu.Lock()
 						if e.siteStatus == nil {
 							e.siteStatus = map[string]SiteStatus{}
 						}
+						st.LastLookup, st.LastLookupAt = e.siteStatus[spec.ID].LastLookup, e.siteStatus[spec.ID].LastLookupAt
+						siteResults[sj] = st
 						e.siteStatus[spec.ID] = st
 						e.mu.Unlock()
 					}(j, sp)
@@ -833,11 +899,12 @@ func (e *Engine) CheckProviders(ctx context.Context, libraryID identity.LibraryI
 							spec.AuthMode = SiteAuthNone
 						}
 						st := e.probeSite(ctx, probeCli, spec)
-						siteResults = []SiteStatus{st}
 						e.mu.Lock()
 						if e.siteStatus == nil {
 							e.siteStatus = map[string]SiteStatus{}
 						}
+						st.LastLookup, st.LastLookupAt = e.siteStatus[gr.ProviderID].LastLookup, e.siteStatus[gr.ProviderID].LastLookupAt
+						siteResults = []SiteStatus{st}
 						e.siteStatus[gr.ProviderID] = st
 						e.mu.Unlock()
 					}
@@ -853,7 +920,7 @@ func (e *Engine) CheckProviders(ctx context.Context, libraryID identity.LibraryI
 			}
 			if ctx.Err() == nil {
 				orig := globalByID[gr.ProviderID]
-				_ = e.store.UpdateFetchProvider(ctx, orig.ProviderID, orig.Enabled, orig.Priority, groupStatus, bestLat, lastErr)
+				_ = e.store.RecordFetchHealth(ctx, orig, groupStatus, bestLat, lastErr)
 			}
 			results[idx] = ProviderCheckResult{
 				ProviderID: gr.ProviderID,
@@ -935,6 +1002,11 @@ func (e *Engine) FetchWork(ctx context.Context, mediaID identity.MediaID, mode, 
 // optional single-provider retry (OnlyProviderID, bypassing cached misses/hits
 // and paused health status for that provider).
 func (e *Engine) FetchWorkWithOptions(ctx context.Context, mediaID identity.MediaID, opts FetchOptions) (updated bool, conflict bool, logs []string, err error) {
+	return e.fetchWork(ctx, mediaID, opts, &Continuation{engine: e, mediaID: mediaID})
+}
+
+// fetchWork collects results once and applies a single merge after any verification waits.
+func (e *Engine) fetchWork(ctx context.Context, mediaID identity.MediaID, opts FetchOptions, work *Continuation) (updated bool, conflict bool, logs []string, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, false, nil, err
 	}
@@ -971,8 +1043,14 @@ func (e *Engine) FetchWorkWithOptions(ctx context.Context, mediaID identity.Medi
 	if err != nil {
 		return false, false, nil, err
 	}
-	rel, _ := e.store.GetWorkRelations(ctx, mediaID)
-	locksList, _ := e.store.ListFieldLocks(ctx, mediaID)
+	rel, err := e.store.GetWorkRelations(ctx, mediaID)
+	if err != nil {
+		return false, false, nil, err
+	}
+	locksList, err := e.store.ListFieldLocks(ctx, mediaID)
+	if err != nil {
+		return false, false, nil, err
+	}
 	locked := map[string]bool{}
 	for _, f := range locksList {
 		locked[f] = true
@@ -1049,7 +1127,13 @@ func (e *Engine) FetchWorkWithOptions(ctx context.Context, mediaID identity.Medi
 	}
 
 	var candidates []Candidate
+	if work.resuming {
+		candidates = work.candidates
+		recs = nil
+		logs = append(logs, work.logs...)
+	}
 	for _, rec := range recs {
+		work.incomplete = false
 		if err := ctx.Err(); err != nil {
 			return false, false, logs, err
 		}
@@ -1063,23 +1147,22 @@ func (e *Engine) FetchWorkWithOptions(ctx context.Context, mediaID identity.Medi
 			}
 			switch rec.HealthStatus {
 			case "paused", "rate_limited", "waiting_auth":
+				work.issues = append(work.issues, rec.ProviderID)
 				logs = append(logs, fmt.Sprintf("[fetch] %s %s skipped (%s)", w.Code, rec.ProviderID, rec.HealthStatus))
 				continue
 			case "blocked":
-				if len(SiteSpecsByGroup()[rec.ProviderID]) == 0 {
+				if len(SiteSpecsByGroup()[rec.ProviderID]) == 0 && !e.ShouldSkipSite(rec.ProviderID) {
+					work.issues = append(work.issues, rec.ProviderID)
 					logs = append(logs, fmt.Sprintf("[fetch] %s %s skipped (blocked)", w.Code, rec.ProviderID))
 					continue
 				}
 			}
-			if e.ShouldSkipSite(rec.ProviderID) {
-				logs = append(logs, fmt.Sprintf("[fetch] %s %s skipped (waiting_verification)", w.Code, rec.ProviderID))
-				continue
-			}
 		}
 		e.mu.RLock()
 		prov, ok := e.providers[rec.ProviderID]
+		disabled := work.disabled[rec.ProviderID]
 		e.mu.RUnlock()
-		if !ok {
+		if !ok || disabled {
 			continue
 		}
 		if !prov.SupportsNamespace(w.Namespace) {
@@ -1089,7 +1172,7 @@ func (e *Engine) FetchWorkWithOptions(ctx context.Context, mediaID identity.Medi
 
 		cacheKey := fmt.Sprintf("%s:%s:%s", mediaID, prov.ID(), prov.Version())
 		if mode != ModeFullRefresh && opts.OnlyProviderID == "" {
-			if cached, hit, _ := e.store.GetFetchCache(ctx, cacheKey); hit {
+			if cached, hit, _ := e.store.GetFetchCache(ctx, cacheKey); hit && usableCache(prov, cached) {
 				if cached.Status == "ok" {
 					var c Candidate
 					if json.Unmarshal([]byte(cached.PayloadJSON), &c) == nil {
@@ -1102,8 +1185,24 @@ func (e *Engine) FetchWorkWithOptions(ctx context.Context, mediaID identity.Medi
 		}
 
 		start := time.Now()
-		cand, lookupErr := prov.Lookup(ctx, q)
+		var cand Candidate
+		var lookupErr error
+		if chain, ok := prov.(*ChainProvider); ok {
+			cand, lookupErr = chain.lookup(ctx, q, work)
+		} else if work.blocked(prov, prov, q) {
+			logs = append(logs, fmt.Sprintf("[fetch] %s %s skipped (waiting_verification)", w.Code, rec.ProviderID))
+			continue
+		} else {
+			cand, lookupErr = prov.Lookup(ctx, q)
+			work.outcome(prov, prov, q, int(time.Since(start).Milliseconds()), lookupErr)
+		}
 		latMs := int(time.Since(start).Milliseconds())
+		e.mu.RLock()
+		disabled = work.disabled[rec.ProviderID]
+		e.mu.RUnlock()
+		if disabled {
+			continue
+		}
 
 		globalRec := globalByID[rec.ProviderID]
 		if lookupErr != nil {
@@ -1113,58 +1212,60 @@ func (e *Engine) FetchWorkWithOptions(ctx context.Context, mediaID identity.Medi
 			if cerr := ctx.Err(); cerr != nil {
 				return false, false, logs, cerr
 			}
+			if work.waitingForLogin(rec.ProviderID) {
+				logs = append(logs, fmt.Sprintf("[fetch] %s %s awaiting site login", w.Code, rec.ProviderID))
+				continue
+			}
+			if !errors.Is(lookupErr, ErrNamespaceSkip) && !errors.Is(lookupErr, ErrNotFound) && lookupStatus(lookupErr) != "verification_required" {
+				work.issues = append(work.issues, rec.ProviderID)
+			}
 			switch {
 			case errors.Is(lookupErr, ErrNamespaceSkip):
 				logs = append(logs, fmt.Sprintf("[fetch] %s %s skipped (namespace)", w.Code, rec.ProviderID))
 			case errors.Is(lookupErr, ErrNotFound):
 				if globalRec.HealthStatus == "unverified" {
-					_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, globalRec.Enabled, globalRec.Priority, "ready", latMs, "")
+					_ = e.store.RecordFetchHealth(ctx, globalRec, "ready", latMs, "")
 				}
-				_ = e.store.PutFetchCache(ctx, storage.FetchCacheEntry{
-					CacheKey: cacheKey, MediaID: mediaID, ProviderID: prov.ID(),
-					ProviderVersion: prov.Version(), Status: "missing", PayloadJSON: "{}",
-				}, 6*time.Hour)
+				if !work.incomplete {
+					_ = e.store.PutFetchCache(ctx, storage.FetchCacheEntry{
+						CacheKey: cacheKey, MediaID: mediaID, ProviderID: prov.ID(),
+						ProviderVersion: prov.Version(), Status: "missing", PayloadJSON: `{"complete":true}`,
+					}, 6*time.Hour)
+				}
 				logs = append(logs, fmt.Sprintf("[fetch] %s %s no match", w.Code, rec.ProviderID))
 			case errors.Is(lookupErr, ErrUnauthorized):
 				if globalRec.AccessMode == "api_key" || strings.TrimSpace(e.Credential(rec.ProviderID)) != "" {
-					_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, globalRec.Enabled, globalRec.Priority, "waiting_auth", latMs, lookupErr.Error())
+					_ = e.store.RecordFetchHealth(ctx, globalRec, "waiting_auth", latMs, ErrUnauthorized.Error())
 					logs = append(logs, fmt.Sprintf("[fetch] %s %s paused: authorization required", w.Code, rec.ProviderID))
 				} else {
-					_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, globalRec.Enabled, globalRec.Priority, "blocked", latMs, lookupErr.Error())
+					_ = e.store.RecordFetchHealth(ctx, globalRec, "blocked", latMs, ErrUnauthorized.Error())
 					logs = append(logs, fmt.Sprintf("[fetch] %s %s blocked: unauthorized without credentials", w.Code, rec.ProviderID))
 				}
 			case errors.Is(lookupErr, ErrAccessBlocked):
 				var ce *ChallengeError
-				if errors.As(lookupErr, &ce) && ce.IsChallenge {
-					sid := ce.SiteID
-					if sid == "" {
-						sid = rec.ProviderID
-					}
-					e.RecordChallenge(sid, ce.URL)
+				if !errors.As(lookupErr, &ce) || !ce.IsChallenge {
+					_ = e.store.RecordFetchHealth(ctx, globalRec, "blocked", latMs, ErrAccessBlocked.Error())
 				}
-				_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, globalRec.Enabled, globalRec.Priority, "blocked", latMs, lookupErr.Error())
 				logs = append(logs, fmt.Sprintf("[fetch] %s %s access blocked or verification required", w.Code, rec.ProviderID))
 			case errors.Is(lookupErr, ErrRateLimited):
-				_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, globalRec.Enabled, globalRec.Priority, "rate_limited", latMs, lookupErr.Error())
+				_ = e.store.RecordFetchHealth(ctx, globalRec, "rate_limited", latMs, ErrRateLimited.Error())
 				logs = append(logs, fmt.Sprintf("[fetch] %s %s rate limited; other sources continue", w.Code, rec.ProviderID))
 			case errors.Is(lookupErr, ErrLayoutChanged):
-				_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, globalRec.Enabled, globalRec.Priority, "paused", latMs, lookupErr.Error())
+				_ = e.store.RecordFetchHealth(ctx, globalRec, "paused", latMs, ErrLayoutChanged.Error())
 				logs = append(logs, fmt.Sprintf("[fetch] %s %s paused: unexpected structure", w.Code, rec.ProviderID))
 			default:
 				if globalRec.HealthStatus == "unverified" {
-					_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, globalRec.Enabled, globalRec.Priority, "error", latMs, storage.RedactLog(lookupErr.Error()))
+					_ = e.store.RecordFetchHealth(ctx, globalRec, "error", latMs, "fetch: network error")
 				}
-				logs = append(logs, fmt.Sprintf("[fetch] %s %s transient error: %s", w.Code, rec.ProviderID, storage.RedactLog(lookupErr.Error())))
+				logs = append(logs, fmt.Sprintf("[fetch] %s %s transient error", w.Code, rec.ProviderID))
 			}
 			continue
 		}
 
-		_ = e.store.UpdateFetchProvider(ctx, rec.ProviderID, globalRec.Enabled, globalRec.Priority, "ready", latMs, "")
-		rawCand, _ := json.Marshal(cand)
-		_ = e.store.PutFetchCache(ctx, storage.FetchCacheEntry{
-			CacheKey: cacheKey, MediaID: mediaID, ProviderID: prov.ID(),
-			ProviderVersion: prov.Version(), Status: "ok", PayloadJSON: string(rawCand),
-		}, e.cacheTTL)
+		_ = e.store.RecordFetchHealth(ctx, globalRec, "ready", latMs, "")
+		if !work.partial[prov.ID()] && !(work.incomplete && mode == ModeFields) {
+			e.cacheCandidate(ctx, mediaID, prov, cand)
+		}
 		candidates = append(candidates, cand)
 		if len(q.Performers) == 0 && len(cand.Performers) > 0 {
 			q.Performers = append([]string(nil), cand.Performers...)
@@ -1172,6 +1273,21 @@ func (e *Engine) FetchWorkWithOptions(ctx context.Context, mediaID identity.Medi
 		logs = append(logs, fmt.Sprintf("[fetch] %s %s ok", w.Code, rec.ProviderID))
 	}
 
+	if !work.resuming && len(work.requests) != 0 && work.taskID != "" {
+		work.opts.Mode = mode
+		work.candidates = candidates
+		work.targets = targetFields
+		work.locked = locked
+		work.current = CurrentFieldMap(w, rel)
+		work.current["cover"] = w.CoverAsset
+		work.reviewed = w.ReviewState == "reviewed"
+		for _, rec := range recs {
+			work.order = append(work.order, rec.ProviderID)
+		}
+		if work.park() {
+			return false, false, logs, nil
+		}
+	}
 	if len(candidates) == 0 {
 		return false, false, logs, nil
 	}

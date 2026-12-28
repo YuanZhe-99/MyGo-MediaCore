@@ -1301,6 +1301,7 @@ func (s *Store) DeleteLibrary(ctx context.Context, libraryID identity.LibraryID)
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
 	}
+	s.stopPlaybacks("", libraryID)
 	_, err = s.MarkLocalCatalogLibraryDeleted(ctx, libraryID)
 	return err
 }

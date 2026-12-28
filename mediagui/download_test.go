@@ -2,6 +2,8 @@ package mediagui
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +12,33 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 	"github.com/egoist/mygo/ui"
 )
+
+// TestDownloadPrefill exercises the public handoff across initial mount and replacement.
+func TestDownloadPrefill(t *testing.T) {
+	var draft DownloadDraft
+	first := "magnet:?xt=urn:btih:" + strings.Repeat("1", 40)
+	second := "magnet:?xt=urn:btih:" + strings.Repeat("2", 40)
+	if err := draft.Prefill(first, false); err != nil || !draft.HasSource() {
+		t.Fatal(err)
+	}
+	if err := draft.Prefill(second, false); !errors.Is(err, download.ErrConflict) {
+		t.Fatal("draft overwritten", err)
+	}
+	if err := draft.Prefill("invalid", true); !errors.Is(err, download.ErrInvalid) {
+		t.Fatal(err)
+	}
+	if err := draft.Prefill(second, true); err != nil {
+		t.Fatal(err)
+	}
+	draft.ClearPrefill(first)
+	if !draft.HasSource() {
+		t.Fatal("late cancellation lost replacement")
+	}
+	draft.ClearPrefill(second)
+	if draft.HasSource() {
+		t.Fatal("sensitive source retained")
+	}
+}
 
 // TestSeparateDownloads exercises a draft across settings and filtering without mutating the queue.
 func TestSeparateDownloads(t *testing.T) {

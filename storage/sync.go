@@ -2445,6 +2445,7 @@ func (s *Store) DeleteLibraryWithGuard(ctx context.Context, libraryID identity.L
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.stopPlaybacks("", libraryID)
 	if _, err := s.MarkLocalCatalogLibraryDeleted(ctx, libraryID); err != nil {
 		return guard, err
 	}

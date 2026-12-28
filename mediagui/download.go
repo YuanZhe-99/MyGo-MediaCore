@@ -35,6 +35,49 @@ type DownloadDraft struct {
 	selected, uri, filter, notice *ui.Signal[string]
 	busy                          *ui.Signal[bool]
 	defaultChosen                 bool
+	torrent                       *ui.Signal[string]
+	torrentData                   []byte
+}
+
+// init prepares the window's signals before either prefill or first mount.
+func (d *DownloadDraft) init() {
+	if d.uri == nil {
+		d.compose = ui.NewSignal(true)
+		d.uri, d.selected, d.torrent = ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal("")
+		d.filter, d.notice = ui.NewSignal("all"), ui.NewSignal("")
+		d.busy = ui.NewSignal(false)
+	}
+}
+
+// HasSource reports whether this window has an unsubmitted link or torrent.
+func (d *DownloadDraft) HasSource() bool {
+	return d != nil && d.uri != nil && (strings.TrimSpace(d.uri.Peek()) != "" || len(d.torrentData) != 0)
+}
+
+// Prefill stages a compatible magnet in memory, preserving the target and filter.
+// Call on the window thread, with replace set only after approval to discard existing input.
+func (d *DownloadDraft) Prefill(raw string, replace bool) error {
+	if _, e := download.MagnetKey(raw); e != nil {
+		return e
+	}
+	d.init()
+	if d.busy.Peek() || d.HasSource() && !replace {
+		return download.ErrConflict
+	}
+	d.torrentData = nil
+	d.torrent.Set("")
+	d.uri.Set(raw)
+	d.notice.Set("")
+	d.chosenVisibility = true
+	d.compose.Set(true)
+	return nil
+}
+
+// ClearPrefill discards a reviewed candidate without overwriting a subsequent edit.
+func (d *DownloadDraft) ClearPrefill(raw string) {
+	if d != nil && d.uri != nil && d.uri.Peek() == raw {
+		d.uri.Set("")
+	}
 }
 
 // transferView keeps edits independent of refreshes and owns timers until the view unmounts.
@@ -51,6 +94,7 @@ type transferView struct {
 	refreshID     uint64
 	cancelRefresh context.CancelFunc
 	timer         func()
+	focus         download.Item
 }
 
 // mount attaches a draft to the current window and retires outstanding reads on unmount.
@@ -64,12 +108,7 @@ func (p DownloadPanel) mount(draft *DownloadDraft) *transferView {
 	if draft == nil {
 		draft = &DownloadDraft{}
 	}
-	if draft.uri == nil {
-		draft.compose = ui.NewSignal(true)
-		draft.uri, draft.selected = ui.NewSignal(""), ui.NewSignal("")
-		draft.filter, draft.notice = ui.NewSignal("all"), ui.NewSignal("")
-		draft.busy = ui.NewSignal(false)
-	}
+	draft.init()
 	ctx, cancel := context.WithCancel(p.Lifetime)
 	v := &transferView{DownloadPanel: p, DownloadDraft: draft, ctx: ctx, window: ui.Current(),
 		targets:    ui.NewSignalFunc([]download.Destination{}, slices.Equal[[]download.Destination]),
@@ -110,10 +149,35 @@ func (p DownloadPanel) View() {
 // Transfers mounts the new download form and filterable queue inside a host scroll view.
 // Inputs: reuse draft only for the same device and window. Nil starts with a fresh form.
 func (p DownloadPanel) Transfers(draft *DownloadDraft) {
+	p.transfers(draft, "", nil, download.Item{})
+}
+
+// TransfersWithSearch adds a host-owned discovery action to the new transfer form.
+func (p DownloadPanel) TransfersWithSearch(draft *DownloadDraft, label string, start func()) {
+	p.transfers(draft, label, start, download.Item{})
+}
+
+// Queue opens an independent queue focused on a just-approved request, including after delivery.
+// Supply a separate draft so the window's original filter and compose state survive Back.
+func (p DownloadPanel) Queue(draft *DownloadDraft, focus download.Item) {
+	if draft == nil {
+		draft = &DownloadDraft{}
+	}
+	if draft.uri == nil {
+		draft.init()
+		draft.compose = ui.NewSignal(false)
+		draft.chosenVisibility = true
+	}
+	p.transfers(draft, "", nil, focus)
+}
+
+// transfers shares the native editor and queue across ordinary and focused mounts.
+func (p DownloadPanel) transfers(draft *DownloadDraft, label string, start func(), focus download.Item) {
 	v := p.mount(draft)
 	if v == nil {
 		return
 	}
+	v.focus = focus
 	ui.Column().Key("downloads").Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
 			ui.Button(p.Text("new")).Key("compose").Expanded(v.compose).OnClick(func() {
@@ -131,7 +195,14 @@ func (p DownloadPanel) Transfers(draft *DownloadDraft) {
 				}).Style(s.Grow(1), s.MinWidth(0))
 			})
 		})
-		ui.Show(v.compose, func() { downloadCard("new-transfer").Children(func() { v.form(true) }) })
+		ui.Show(v.compose, func() {
+			downloadCard("new-transfer").Children(func() {
+				if start != nil {
+					ui.Button(label).Key("downloads-search").Disabled(v.busy).OnClick(start)
+				}
+				v.form(true)
+			})
+		})
 		v.feedback()
 		ui.Column().Key("queue").Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -204,7 +275,14 @@ func (v *transferView) form(separate bool) {
 		ui.Row().Style(s.Gap(8), s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.PaddingTop(5)).Children(func() {
 			blocked := func() bool { return v.busy.Get() || len(v.targets.Get()) == 0 || v.selected.Get() == "" }
 			ui.PrimaryButton(p.Text("add")).Key("downloads-add").Disabled(func() bool { return blocked() || strings.TrimSpace(v.uri.Get()) == "" }).OnClick(func() { v.submit(false) })
-			ui.Button(p.Text("torrent")).Key("downloads-torrent").Disabled(func() bool { return blocked() || directOnly() }).OnClick(func() { v.submit(true) })
+			ui.Button(p.Text("torrent")).Key("downloads-torrent").Disabled(func() bool { return v.busy.Get() || directOnly() || v.torrent.Get() != "" }).OnClick(v.pickTorrent)
+		})
+		ui.Show(func() bool { return v.torrent.Get() != "" }, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true), s.Align(s.Center)).Children(func() {
+				ui.Text(v.torrent).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
+				ui.Button(p.Text("add") + " · .torrent").Key("downloads-file-add").Disabled(func() bool { return v.busy.Get() || directOnly() || v.selected.Get() == "" }).OnClick(func() { v.submit(true) })
+				ui.Button(p.Text("cancel")).Key("downloads-file-remove").Disabled(v.busy).OnClick(func() { v.torrent.Set(""); v.torrentData = nil })
+			})
 		})
 		if !separate {
 			v.feedback()
@@ -275,6 +353,14 @@ func (v *transferView) rows(separate bool) {
 			return
 		}
 		rows, filter := v.tasks.Get(), v.filter.Get()
+		if v.focus.RequestID != "" && filter == "all" {
+			if i := slices.IndexFunc(rows, v.focused); i > 0 {
+				rows = slices.Clone(rows)
+				item := rows[i]
+				copy(rows[1:], rows[:i])
+				rows[0] = item
+			}
+		}
 		visible := false
 		for _, row := range rows {
 			if filter == "all" || transferGroup(row.State) == filter {
@@ -378,7 +464,7 @@ func (v *transferView) refresh() {
 			if len(snap.Tasks) == 0 && v.filter.Peek() != "all" {
 				v.filter.Set("all")
 			}
-			if !v.chosenVisibility && v.uri.Peek() == "" {
+			if !v.chosenVisibility && !v.HasSource() {
 				v.compose.Set(len(snap.Tasks) == 0)
 				v.chosenVisibility = true
 			}
@@ -468,7 +554,40 @@ func (v *transferView) perform(work func(context.Context) error, success func())
 	}()
 }
 
-// submit takes a fresh snapshot before opening a native picker or sending a request.
+// pickTorrent reads only a bounded draft. The user must still choose a destination and submit.
+func (v *transferView) pickTorrent() {
+	title := v.Text("torrent")
+	var data []byte
+	v.perform(func(ctx context.Context) error {
+		files, e := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: v.Window, Title: title, Filters: []mygo.FileFilter{{Name: title, Extensions: []string{"torrent"}}}})
+		if e != nil {
+			return e
+		}
+		if len(files) == 0 || ctx.Err() != nil {
+			return context.Canceled
+		}
+		f, e := os.Open(files[0])
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		data, e = io.ReadAll(io.LimitReader(f, (4<<20)+1))
+		if e != nil {
+			return e
+		}
+		if len(data) == 0 || len(data) > 4<<20 {
+			return download.ErrInvalid
+		}
+		return nil
+	}, func() {
+		v.torrentData = data
+		v.torrent.Set(".torrent · " + strconv.Itoa(len(data)) + " B")
+		v.chosenVisibility = true
+		v.compose.Set(true)
+	})
+}
+
+// submit dispatches only the approved draft and leaves the other kind intact.
 func (v *transferView) submit(torrent bool) {
 	if v.busy.Peek() {
 		return
@@ -488,26 +607,11 @@ func (v *transferView) submit(torrent bool) {
 	if !torrent && strings.TrimSpace(uri) == "" {
 		return
 	}
-	title := v.Text("torrent")
+	data := v.torrentData
 	v.perform(func(ctx context.Context) error {
 		r := download.Request{LibraryID: d.LibraryID, RequestID: download.NewID()}
 		if torrent {
-			files, e := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: v.Window, Title: title, Filters: []mygo.FileFilter{{Name: title, Extensions: []string{"torrent"}}}})
-			if e != nil {
-				return e
-			}
-			if len(files) == 0 {
-				return context.Canceled
-			}
-			f, e := os.Open(files[0])
-			if e != nil {
-				return e
-			}
-			defer f.Close()
-			r.Torrent, e = io.ReadAll(io.LimitReader(f, (4<<20)+1))
-			if e != nil {
-				return e
-			}
+			r.Torrent = data
 		} else {
 			r.URI = strings.TrimSpace(uri)
 		}
@@ -518,16 +622,29 @@ func (v *transferView) submit(torrent bool) {
 		if !torrent && v.uri.Peek() == uri {
 			v.uri.Set("")
 		}
-		if v.uri.Peek() == "" {
+		if torrent {
+			v.torrentData = nil
+			v.torrent.Set("")
+		}
+		if !v.HasSource() {
 			v.compose.Set(false)
 			v.chosenVisibility = true
 		}
 	})
 }
 
+// focused matches by request across the transition from outbox to accepted task.
+func (v *transferView) focused(t download.Item) bool {
+	return v.focus.RequestID != "" && v.focus.RequestID == t.RequestID && v.focus.Peer == t.Peer && v.focus.LibraryID == t.LibraryID
+}
+
 // task presents scoped actions for the current transition, including the safe local fallback.
 func (v *transferView) task(t download.Item) {
-	ui.Column().Key("transfer-"+t.Peer+"-"+t.ID).Style(s.Width(s.Fill), s.Gap(9), s.Padding(14, 16), s.Radius(12), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+	card := ui.Column().Key("transfer-"+t.Peer+"-"+t.ID).Style(s.Width(s.Fill), s.Gap(9), s.Padding(14, 16), s.Radius(12), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
+	if v.focused(t) {
+		card.Style(s.BorderColor(s.Palette.Accent), s.BorderWidth(2))
+	}
+	card.Children(func() {
 		device := t.Device
 		if t.Peer == "" {
 			device = v.Text("localDevice")

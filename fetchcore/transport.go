@@ -29,9 +29,16 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 	}
 	return &http.Client{
 		Timeout: timeout,
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return errors.New("fetch: too many redirects")
+			}
+			if len(via) != 0 && !strings.EqualFold(origin(req.URL), origin(via[0].URL)) {
+				for _, name := range []string{"Cookie", "Authorization", "ApiKey", "X-Api-Key"} {
+					if via[0].Header.Get(name) != "" {
+						return http.ErrUseLastResponse
+					}
+				}
 			}
 			return nil
 		},
@@ -163,17 +170,44 @@ func DoMetadataGETWithLimit(ctx context.Context, cli *http.Client, lim *HostRate
 			req.Header.Set(k, v)
 		}
 	}
+	if auth, ok := ctx.Value(sessionKey{}).(retrySession); ok && strings.EqualFold(origin(u), auth.origin) {
+		req.Header.Set("Cookie", auth.cookie)
+		// A host-supplied client may have a less restrictive redirect policy.
+		copy := *cli
+		copy.Jar = nil
+		copy.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if !strings.EqualFold(origin(next.URL), auth.origin) {
+				return http.ErrUseLastResponse
+			}
+			if cli.CheckRedirect != nil {
+				return cli.CheckRedirect(next, via)
+			}
+			if len(via) >= 3 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		}
+		return readMetadata(&copy, req, rawURL, maxBytes)
+	}
+	return readMetadata(cli, req, rawURL, maxBytes)
+}
+
+// readMetadata classifies access gates before returning a bounded response body.
+func readMetadata(cli *http.Client, req *http.Request, rawURL string, maxBytes int64) ([]byte, error) {
 	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") {
+		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: true}
+	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		return nil, ErrUnauthorized
 	case http.StatusForbidden:
 		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		isChal := strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") || IsChallengePage(string(peek))
+		isChal := IsChallengePage(string(peek))
 		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: isChal}
 	case http.StatusUnavailableForLegalReasons:
 		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: false}
@@ -181,9 +215,6 @@ func DoMetadataGETWithLimit(ctx context.Context, cli *http.Client, lim *HostRate
 		return nil, ErrNotFound
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		return nil, ErrRateLimited
-	}
-	if strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") {
-		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: true}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("fetch: http %d", resp.StatusCode)
@@ -207,8 +238,7 @@ func IsChallengePage(body string) bool {
 		strings.Contains(low, "turnstile")
 }
 
-// ChainProvider queries ordered sub-providers and returns the first valid
-// Candidate without bypassing access controls or CAPTCHAs.
+// ChainProvider returns the first valid candidate unless the host requests enrichment.
 type ChainProvider struct {
 	ProviderID string
 	Ver        string
@@ -216,6 +246,8 @@ type ChainProvider struct {
 	Members    []Provider
 	OnMember   func(memberID string, latencyMs int, err error)
 	ShouldSkip func(memberID string) bool
+	// MergeMember accumulates a match and returns true to try additional eligible members.
+	MergeMember func(accumulated *Candidate, member Candidate) bool
 }
 
 func (c *ChainProvider) ID() string      { return c.ProviderID }
@@ -227,15 +259,24 @@ func (c *ChainProvider) SupportsNamespace(ns string) bool {
 	return c.Namespaces[catalog().Normalize(ns)]
 }
 
+// Lookup returns the first match, giving interactive gates precedence over partial misses.
 func (c *ChainProvider) Lookup(ctx context.Context, q LookupQuery) (Candidate, error) {
+	return c.lookup(ctx, q, nil)
+}
+
+// lookup tracks only the members visited for this particular operation.
+func (c *ChainProvider) lookup(ctx context.Context, q LookupQuery, work *Continuation) (Candidate, error) {
 	if !c.SupportsNamespace(q.Namespace) {
 		return Candidate{}, ErrNamespaceSkip
 	}
 	var (
+		merged         Candidate
+		found          bool
 		matchedAny     bool
 		sawNotFound    bool
 		missingCreds   int
 		firstBlocked   error
+		challenge      *ChallengeError
 		firstRateLimit error
 		firstUnauth    error
 		firstOther     error
@@ -247,7 +288,17 @@ func (c *ChainProvider) Lookup(ctx context.Context, q LookupQuery) (Candidate, e
 		if !m.SupportsNamespace(q.Namespace) {
 			continue
 		}
-		if c.ShouldSkip != nil && c.ShouldSkip(m.ID()) {
+		skip := c.ShouldSkip != nil && c.ShouldSkip(m.ID())
+		if work != nil && work.blocked(c, m, q) {
+			if work.requests[m.ID()] != nil {
+				challenge = &ChallengeError{SiteID: m.ID(), IsChallenge: true}
+			}
+			continue
+		}
+		if skip {
+			if work != nil {
+				work.incomplete = true
+			}
 			continue
 		}
 		matchedAny = true
@@ -262,10 +313,25 @@ func (c *ChainProvider) Lookup(ctx context.Context, q LookupQuery) (Candidate, e
 				err = &cp
 			}
 		}
-		if c.OnMember != nil {
+		if work != nil {
+			work.outcome(c, m, q, latMs, err)
+		} else if c.OnMember != nil {
 			c.OnMember(m.ID(), latMs, err)
 		}
+		var gate *ChallengeError
+		if errors.As(err, &gate) && gate.IsChallenge {
+			challenge = gate
+		}
 		if err == nil {
+			if c.MergeMember != nil {
+				found = true
+				more := c.MergeMember(&merged, cand)
+				merged.ProviderID = c.ProviderID
+				if more {
+					continue
+				}
+				return merged, nil
+			}
 			cand.ProviderID = c.ProviderID
 			return cand, nil
 		}
@@ -296,6 +362,18 @@ func (c *ChainProvider) Lookup(ctx context.Context, q LookupQuery) (Candidate, e
 				firstOther = err
 			}
 		}
+	}
+	if found {
+		if work != nil && (challenge != nil || work.waitingForLogin(c.ProviderID)) {
+			if work.partial == nil {
+				work.partial = map[string]bool{}
+			}
+			work.partial[c.ProviderID] = true
+		}
+		return merged, nil
+	}
+	if challenge != nil {
+		return Candidate{}, challenge
 	}
 	if !matchedAny {
 		return Candidate{}, ErrNamespaceSkip

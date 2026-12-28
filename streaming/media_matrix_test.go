@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
@@ -89,7 +91,7 @@ func TestRealFFmpegMediaMatrixDirectPlayStreamAndLiveTranscode(t *testing.T) {
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=2",
 		"-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-pix_fmt", "yuv420p",
 		"-c:a", "aac", "-b:a", "96k", mp4H264,
 	).CombinedOutput(); err != nil {
 		t.Fatalf("gen H.264 mp4: %v (%s)", err, string(out))
@@ -206,6 +208,7 @@ func TestRealFFmpegMediaMatrixDirectPlayStreamAndLiveTranscode(t *testing.T) {
 		NodeID: idSrv.NodeID, DisplayName: "ServerMac", Address: ps.Addr(), CertSHA256: idSrv.CertSHA256, Online: true,
 	}
 	mgr := NewManager(idCli)
+	defer mgr.Close()
 	mux := http.NewServeMux()
 	mux.Handle("GET /stream/{ticketID}", mgr)
 	ts := httptest.NewServer(mux)
@@ -227,6 +230,47 @@ func TestRealFFmpegMediaMatrixDirectPlayStreamAndLiveTranscode(t *testing.T) {
 	rawOrig, _ := os.ReadFile(mp4H264)
 	if !bytes.Equal(rangeBody, rawOrig[:1024]) {
 		t.Fatal("remote Direct Play Range bytes mismatch source file")
+	}
+
+	// Verify actual decoded presentation timestamps against the requested offset.
+	// Copy seeks are keyframe-aligned. Re-encoding can also seek between keyframes.
+	for _, mode := range []string{resolver.ModeDirectStream, resolver.ModeLiveTranscode} {
+		t.Run(mode+"-seek", func(t *testing.T) {
+			tid := mgr.Issue(Ticket{Mode: mode, Peer: remotePeer, FileID: mf1.FileID, MaxHeight: 480}, 0)
+			defer mgr.Revoke(tid)
+			offset := 1000
+			if mode == resolver.ModeLiveTranscode {
+				offset = 700
+			}
+			url := ts.URL + "/stream/" + tid + "?startMs=" + strconv.Itoa(offset)
+			head, err := http.Head(url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head.Body.Close()
+			if head.StatusCode != http.StatusOK || head.Header.Get("Content-Type") != "video/mp4" {
+				t.Fatalf("probe failed: %d", head.StatusCode)
+			}
+			out, err := exec.CommandContext(t.Context(), ffprobeBin, "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0", url).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pts []float64
+			for line := range strings.Lines(string(out)) {
+				value, _, _ := strings.Cut(strings.TrimSpace(line), ",")
+				if ts, err := strconv.ParseFloat(value, 64); err == nil {
+					pts = append(pts, ts)
+				}
+			}
+			if len(pts) != (2000-offset)*30/1000 {
+				t.Fatalf("seek to %d ms produced %d frames", offset, len(pts))
+			}
+			span := pts[len(pts)-1] - pts[0] + 1.0/30
+			want := float64(2000-offset) / 1000
+			if span < want-0.01 || span > want+0.01 {
+				t.Fatalf("decoded span %.3fs, expected %.3fs", span, want)
+			}
+		})
 	}
 
 	// 4b. Remote mTLS Direct Stream remux of multi-audio + embedded-sub MKV -> valid MP4 pipe.

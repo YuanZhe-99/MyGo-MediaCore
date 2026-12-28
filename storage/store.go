@@ -36,6 +36,7 @@ var ErrInvalidAssetName = errors.New("storage: invalid asset name")
 // Store manages the node's three SQLite databases and assets directory.
 type Store struct {
 	addressLocks [64]sync.Mutex
+	playbacks    sync.Map // *peerPlayback -> context.CancelFunc
 	dir          string
 	assetsDir    string
 	localNode    identity.NodeID
@@ -150,6 +151,7 @@ func Open(ctx context.Context, dir string, localNode identity.NodeID, clock func
 
 // Close closes all three SQLite database handles.
 func (s *Store) Close() error {
+	s.stopPlaybacks("", "")
 	var errs []error
 	for _, db := range []*sql.DB{s.catalogDB, s.mediaDB, s.userdataDB} {
 		if db != nil {

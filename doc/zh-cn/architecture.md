@@ -8,11 +8,15 @@ MyGo-MediaCore 提供领域中立的本地媒体库存储、无损增量扫描�
 
 同一启动阶段可调用 `fetchcore.InstallCatalog` 注册宿主授权的元数据提供方；默认配置仅启用本地 NFO 与海报伴随文件读取（`fetchcore.LocalSidecarProvider`）。每个 `fetchcore.Engine` 独立维护安全 HTTP 客户端、按域名限流器、系统钥匙串凭据引用与待处理的交互式验证状态，系统凭据服务名由宿主配置决定（`platform.SecretServiceName`）。
 
-[在线适配器](online-adapters.md)由宿主按能力选择。普通检索只返回标题与来源内标识，选定条目后才解析临时播放源。磁力检索需要单独的用户请求。`online` 不依赖节点、元数据引擎、播放器或下载队列。
+[在线适配器](online-adapters.md)由宿主按能力选择。浏览栏目和分类无需输入关键词。目录条目带有标题与来源内标识，选定条目后才解析临时播放源。浏览或检索磁力资源需要单独的用户请求。`online` 不依赖节点、元数据引擎、播放器或下载队列。
 
 `core.Open` 通过 `MyGo-Network/nodeid` 计算并持久化本设备的统一 64 位 `4x4` MyGo `NodeID`，同时完整保留既有 32 位十六进制 `identity.NodeID` 数据库主键与 Ed25519 TLS 1.3 证书指纹钉扎以实现无感升级。它在启动双向 TLS 监听前挂载全部受认证保护的 `/peer/v1/*` 路由，恢复异常中断的任务与文件移动日志，并启动后台文件监听与周期同步协程。连接 `platform.SecretStore` 及移动端的 Android 原生桥接（`androidhost.RegisterNetworkBridge`）后再调用 `node.StartNetwork` 与 `node.Downloads.Start`。`server.NewWithToken` 将 `/api/v1/*`（含 `/api/v1/network/*`）与宿主自定义扩展路由统一置于进程级回环 Bearer 令牌校验之下；跨设备请求一律经过 `peer.Server.HandleAuthenticated`（双向 TLS 1.3 与 Ed25519 证书指纹钉扎，并在每次请求/响应中交换 `HeaderMyGoNodeID` 自动填充与热更新已配对节点的 `mygo_node_id`）及按操作细分的媒体库授权检查。`Node.Close` 依次取消在途任务与后台调度、释放唤醒租约与独立 EasyTier 子进程、等待工作协程与对端连接退出，最后安全关闭三个 SQLite 数据库句柄。
 
 在 `StartNetwork` 之前，`Node.NetworkStatus` 直接读取已保存的配置。已启用的配置在启动前显示为 `inactive`。快照提供平台支持情况和固定版本，安装状态由管理器启动时确认。读取快照不会打开原生库、连接助手或扫描安装目录。
+
+元数据检索受阻时，原任务、作品、指定字段和已规范化的候选结果会保留在内存中。实际站点与验证代次共同决定哪些请求可以续接。复查结果只使用一次，合并前重新读取用户的字段锁。来源链未查完时不会缓存为未命中。详见[验证和重试](user-guide.md#人工验证后继续检索元数据)。
+
+可选的[多人同看](watchparty.md)独立管理监听、临时身份和有序播放指令。每位参与者自行将条目对应到有权使用的来源。加入会话不会授予设备权限，也不会建立目录或个人数据同步关系。重连时只取最新快照，不重放先前的跳转指令。
 
 ## 升级边界
 
@@ -58,7 +62,9 @@ MyGo-MediaCore 提供领域中立的本地媒体库存储、无损增量扫描�
 
 ### 网络生命周期与监听切换
 
-`OpenWithForeground` 在常规循环启动前设定可见性。进入后台立即取消本代常规工作，文件监听、自动抓取和定期同步等待下一次进入前台。恢复前台、身份更新和路由就绪等信号会合并处理。启用远程访问且已有配对时，节点会启动同步。只有配对节点完全缺少候选地址时才会触发恢复扫描，同一前台周期内每 30 秒最多一次。用户仍可手动刷新。有接收目标时才生成端点公告。桌面默认使用 `BackgroundPassiveInbound` 保留被动入站服务。Android 默认使用 `BackgroundSuspend`，若启动时已在后台且空闲，管理器直接挂起。此后进入空闲状态时，资源可保留至宽限期结束，但主动发现立即受限，只有处于前台或持有传输租约时才允许发起。
+`OpenWithForeground` 在启动常规循环前设定可见性。进入后台会立即取消常规工作，直到再次进入前台。桌面端按远程访问设置恢复连接。移动端在首次显示、完成配对或路由就绪时，即使关闭入站访问也会主动恢复配对目录。入站访问关闭时仍不监听或发布局域网通告。
+
+`Node.RefreshPairedCatalogs` 复用按设备调度的恢复请求，最多四台并发，分别计时。目录或授权版本更新时，当前页失效，调度器会重新读取清单并有限重试，遵守 `Retry-After`。宿主可分别监听 `RecoveryChanged` 和 `PeerCatalogChanged`，通过 `QueryLibraryPreview` 在远端摘要补全前先显示已有缓存。地址缺失时，同一前台周期内每 30 秒最多触发一次发现。桌面默认使用 `BackgroundPassiveInbound` 保留被动入站服务。采用 `BackgroundSuspend` 时，启动时不可见且空闲的管理器直接挂起，活跃传输保留自己的网络租约。
 
 列表和标签查询按目录归属向在线节点请求缺失的元数据，每批最多 100 个不同的 ID。已成功取得的条目从后续请求中移除。没有目录归属的条目仍可通过已认证的节点补齐。网络管理器退出时会在下一实例启动前释放自己持有的原生绑定。
 
@@ -101,6 +107,8 @@ MyGo-MediaCore 提供领域中立的本地媒体库存储、无损增量扫描�
 将已绑定媒体库从 `sync` 降级为 `stream` 时会向对端发送双向解绑通知（`GuardActionUnlinked`），离线对端也会在重连后自动收敛。重新配对会通过 `Store.ResetPeerSessionOnPair` 对称清空双方残留的同步权限、游标、请求与挂起项。远端源头的 `paused_warning` 镜像会在重连时与对端实时保护状态对账自愈；路径冲突审核解决或同步恢复正常后会自动清理过期的 `sync_deferred_ops` 与同步异常任务，任务中心亦支持单条移除（`Node.DismissTask`）或批量清除需关注提醒（`Node.ClearAttentionTasks`）。拉取传输依托暂存 `.part` 与 `.meta` 实现断点续传（对快速指纹扫描的文件在首块即回写发送端校验后的 SHA-256，并在首次同步拉取文件前持久化 `InitialDedupDone`），节流推送接收与发送双向 `TransferProgress` 实时进度并联动任务中心，同时开放 `GET /api/v1/sync/progress` 与 `POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`。
 
 ### 个人资料重放、FFmpeg 串流、AV1 优化与诊断导出
+
+播放选源最多同时发出四个请求，共用三秒期限。进度拉取另有 1.2 秒期限。`ReopenPlaybackSession` 跳过进度拉取，保留宿主选定的位置。`Manager.Revoke` 中断单张票据的读取和阻塞写入。`Store.BeginPeerPlayback` 将发送端的取消范围限定在本次配对和相应媒体库内。`ServeLiveStreamHead` 检查授权与可用性，无需启动编码器。
 
 `Store.ApplyPeerUserdataOps` 严格按重看轮次、修订号与设备 ID 排列各版本的续播位置；观看历史携带独立事件 ID，迟到的离线历史不会回退当前播放进度，重复重放相同操作也不会产生多余日志。
 

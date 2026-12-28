@@ -57,6 +57,8 @@ MyGo UI or native bindings.
 | Active multi-step implementation plan (only while a plan is open) | `PLAN.md` |
 | Documentation map and pinned toolchain / runtime versions | `doc/en-us/README.md` |
 | Host bootstrap, library management, pairing, sync, AV1, downloads, Android integration | `doc/en-us/user-guide.md` |
+| Optional independent viewing sessions and playback coordination | `doc/en-us/watchparty.md` |
+| Browsing, category, search, playback and magnet interfaces | `doc/en-us/online-adapters.md` |
 | Host policy freeze, triple-database upgrade boundary, scanning, sync, streaming, AV1, mobile bridges | `doc/en-us/architecture.md` |
 | Package-by-package directory of responsibilities and primary exported entry points | `doc/en-us/functions/INDEX.md` |
 | Download panel mounts, mTLS delegation protocol, staging ownership, desktop & Android aria2 builds | `doc/en-us/downloads.md` |

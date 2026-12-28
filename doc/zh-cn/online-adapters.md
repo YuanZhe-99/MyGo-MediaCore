@@ -8,6 +8,9 @@
 
 | 接口 | 调用 | 返回结果 |
 |---|---|---|
+| `online.Browser` | `Channels(ctx, locale)` 和 `Browse(ctx, query)` | 可用内容栏目及所选栏目下的一页条目。 |
+| `online.CategoryLister` | `Categories(ctx, query)` | 当前栏目或上级分类下的一页分类。 |
+| `online.MagnetBrowser` | `MagnetChannels(ctx, locale)` 和 `BrowseMagnets(ctx, query)` | 由用户单独请求的资源栏目与候选资源页。 |
 | `online.Searcher` | `Search(ctx, query)` | 一页标题和所属来源内的条目标识。每个标识对应一个可选条目或单集。 |
 | `online.PlaybackResolver` | `ResolvePlayback(ctx, request)` | 为已选条目即时解析的播放源列表。每项包含传输格式、显示名称、临时地址和可选的过期时间。 |
 | `online.MagnetSearcher` | `SearchMagnets(ctx, query)` | 独立的磁力候选结果页。文件大小和节点数可以未知。 |
@@ -25,7 +28,15 @@ func find(ctx context.Context, a online.Adapter, q online.Query) (online.Page[on
 }
 ```
 
-[可运行示例](../../online/example_test.go)给出了完整的内存适配器，以及分别调用三种能力的方法。执行 `go test ./online` 即可离线验证。示例只用虚构数据和保留的 `.invalid` 地址。
+执行 `go test ./online` 即可离线验证[检索与播放示例](../../online/example_test.go)和[栏目与分类示例](../../online/browse_test.go)。示例只用虚构数据和保留的 `.invalid` 地址。
+
+## 无关键词浏览
+
+内容栏目和资源栏目分别查询。将已启用适配器返回的 `Channel.Ref` 填入 `BrowseQuery.Channel`。宿主提供显示名称、分类映射、筛选值和排序选项。浏览顶层分类时留空 `Category`，进入下一级时将选中的 `Category.Ref` 交给 `Categories`。用同一个引用调用 `Browse` 可查看该分类下的条目。请求前按适配器自身的栏目定义校验查询，并确认分类属于当前栏目且筛选值有效。
+
+条目栏目可以按发行日 `ReleaseDate` 或上架日 `AdditionDate` 筛选，资源栏目可以按资源发布日期 `PublicationDate` 筛选。按来源的日历计算日期范围，包含起点 `From`，不含终点 `Until`。边界为零值表示该侧不限。日期缺失时保留未知，指定日期范围后排除该项。旧作刚上架时只有 `Added` 符合最近上架的条件，原发行日 `Released` 保持不变。`Magnet.Published` 只表示资源发布日期。
+
+调用 `BrowsePages` 时传入当前账号会话和页面专用的上下文、初始查询及绑定到适配器的一个方法。每次迭代按需读取一页。来源、账号、操作、栏目、上级分类、日期范围、筛选、排序、语言或每页数量变化时，取消旧上下文，从第一页重新开始。宿主保存滚动位置和选中项。迭代器拒绝自带游标的初始查询、重复游标和超出每页数量的响应。调用期间上下文被取消时，丢弃迟到的结果。即使本页没有匹配项，也可能还有下一页。浏览不会解析播放地址或启动传输。
 
 ## 检索与翻页
 
@@ -43,7 +54,7 @@ func find(ctx context.Context, a online.Adapter, q online.Query) (online.Page[on
 
 仅在用户单独发起磁力检索时调用 `SearchMagnets`。将 `Magnet.URI` 视为未经验证的输入，不放入媒体目录或常规日志。`result.Validate(a.ID())` 会检查来源是否一致、数值是否非负，以及 `magnet:` 地址与 `xt` 参数的 URN 格式。显示标题、大小及可用的节点数，供用户核对。未知数量和零分别显示。检索不会发起传输，也不会联系 Tracker。
 
-如果宿主日后提供下载入口，应先让用户确认、选择获准写入的目标媒体库并重新检查授权。随后才可将 `result.URI.Raw()` 交给原有的[下载校验和暂存流程](downloads.md)。支持的哈希类型和 Tracker 仍以现有引擎规则为准。检索结果不能指定引擎参数、文件路径或权限。当前尚未接通下载操作。
+跨来源检索时，由用户编辑并确认标题或宿主提供的标识，仅用这段文字发起新的 `Query`。原来源的引用、游标、会话和播放地址不随请求传递。通过[下载候选复核](downloads.md)离线检查引擎兼容性和重复项。提交前请用户单独确认，选择获准写入的目标媒体库并重新检查授权。检索结果不能指定引擎参数、文件路径或权限。
 
 ## 错误、隐私与测试
 

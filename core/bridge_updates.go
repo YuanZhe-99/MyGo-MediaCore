@@ -195,7 +195,7 @@ func (n *Node) reconcileBridge(ctx context.Context, state *bridgeState, u *bridg
 			}
 		}
 	}
-	changed := false
+	var changed []string
 	failed := false
 	state.pending = keys
 	for key := range keys {
@@ -209,7 +209,7 @@ func (n *Node) reconcileBridge(ctx context.Context, state *bridgeState, u *bridg
 			if updated, err := n.applyBridgeUpdate(ctx, u, binding, key, index[key]); err != nil {
 				failed = true
 			} else if updated {
-				changed = true
+				changed = append(changed, key)
 			}
 		}
 	}
@@ -220,10 +220,15 @@ func (n *Node) reconcileBridge(ctx context.Context, state *bridgeState, u *bridg
 			state.previous, state.last = index, u
 			state.pending = nil
 		}
-		if changed {
+		if len(changed) > 0 {
 			n.notify()
 		}
-		if changed || newManager {
+		n.mu.RLock()
+		mobile := n.mobileClient
+		n.mu.RUnlock()
+		if mobile && len(changed) > 0 {
+			n.routesReady(u.manager, changed)
+		} else if !mobile && (len(changed) > 0 || newManager) {
 			signalWork(n.resumeUpdates)
 		}
 	}

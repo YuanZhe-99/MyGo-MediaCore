@@ -8,6 +8,9 @@ Every adapter provides a stable `ID() string`. The host assigns a unique, non-se
 
 | Interface | Operation | Result |
 |---|---|---|
+| `online.Browser` | `Channels(ctx, locale)` and `Browse(ctx, query)` | Available catalog channels and a page of items from a selected channel. |
+| `online.CategoryLister` | `Categories(ctx, query)` | One page of categories under the selected channel or parent category. |
+| `online.MagnetBrowser` | `MagnetChannels(ctx, locale)` and `BrowseMagnets(ctx, query)` | Separately requested resource channels and candidate pages. |
 | `online.Searcher` | `Search(ctx, query)` | A page of titles and source-scoped references. One reference identifies one selectable item or episode. |
 | `online.PlaybackResolver` | `ResolvePlayback(ctx, request)` | A fresh list of stream choices for one selected reference. Each choice has a format, label, temporary URL and optional expiry. |
 | `online.MagnetSearcher` | `SearchMagnets(ctx, query)` | A separate page of magnet candidates. Size and peer counts can be unknown. |
@@ -25,7 +28,15 @@ func find(ctx context.Context, a online.Adapter, q online.Query) (online.Page[on
 }
 ```
 
-See the [executable example](../../online/example_test.go) for a complete in-memory adapter and separate calls to each capability. Run `go test ./online` without a network connection. The fixture uses invented data and a reserved `.invalid` address.
+Run `go test ./online` offline to exercise the [search and playback example](../../online/example_test.go) and [channel and category examples](../../online/browse_test.go). The fixtures use invented data and a reserved `.invalid` address.
+
+## Browse without a keyword
+
+Discover catalog and resource channels independently. Choose a `Channel.Ref` from the enabled adapter and pass it in `BrowseQuery.Channel`. The host supplies the labels, category mapping, filter values and sort choices. To list top-level categories leave `Category` empty. To descend, repeat `Categories` with the chosen `Category.Ref`. Use that same reference in `Browse` to open its items. Validate the query against the adapter's own channel before requesting a page. Check that the category belongs to that channel and that the supplied filter values are supported.
+
+A channel can select `ReleaseDate` or `AdditionDate` for items, or `PublicationDate` for resources. Use the source's calendar when constructing the inclusive `From` and exclusive `Until` boundaries. A zero boundary is open. Missing dates stay unknown and fail an active range filter. A newly listed older item qualifies by `Added` alone. Its `Released` date stays unchanged. `Magnet.Published` refers only to the resource.
+
+`BrowsePages` takes a context for one account session and view, the initial query, and one bound adapter method. Each iteration reads one page on demand. Cancel that context and start again at page one on a change of source, account, operation, channel, parent, range, filters, sort, locale or limit. Keep scroll and selection in the host. The iterator rejects a supplied initial cursor, repeated continuations and oversized pages. It discards a response if the context was canceled during the call. A page with no matches can still have a continuation. Browsing never requests streams or starts transfers.
 
 ## Search and pagination
 
@@ -43,7 +54,7 @@ After a user selects an item, check `request.Item.Validate(a.ID())` and call `Re
 
 Invoke `SearchMagnets` only for a separate, explicit request. Treat `Magnet.URI` as untrusted and keep it out of the catalog and normal logs. `result.Validate(a.ID())` checks source ownership, nonnegative numbers and the shape of the `magnet:` URI and its `xt` URNs. Show the title, size and available peer counts for review. Unknown counts differ from zero. Searching neither starts a transfer nor contacts a tracker.
 
-If a host later offers downloads, require user confirmation, an authorized destination library and a fresh grant check. Only then supply `result.URI.Raw()` to the normal [download validation and staging path](downloads.md). The existing engine's supported hash and tracker rules apply. Never convert search metadata into engine arguments, paths or permissions. No handoff is implemented here.
+To search another source, let the user edit and confirm a title or host identifier. Start a fresh `Query` with that text alone. Keep references, cursors, sessions and playback links at the original source. Use [download review](downloads.md) to check engine compatibility and duplicates offline. Require a separate confirmation, an authorized destination library and a fresh grant check before submission. Search metadata grants no control over engine arguments, paths or permissions.
 
 ## Errors, privacy and tests
 

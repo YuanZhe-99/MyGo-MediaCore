@@ -29,6 +29,7 @@ func (n *Node) setVisibilityLocked(fg bool) bool {
 	changed := (n.appForeground == nil || *n.appForeground) != fg
 	n.appForeground = &fg
 	if changed {
+		n.recoveries = nil
 		if n.workCancel != nil {
 			n.workCancel()
 			n.workCtx, n.workCancel = nil, nil
@@ -265,6 +266,43 @@ func (n *Node) scheduleSync(gen context.Context, run func(bool, bool, map[string
 func (n *Node) resumeLoop(gen context.Context) {
 	var retryAt time.Time
 	n.scheduleSync(gen, func(resume, periodic bool, targets map[string]bool) bool {
+		n.mu.RLock()
+		mobile := n.mobileClient
+		n.mu.RUnlock()
+		if mobile {
+			// Inbound policy gates listeners and advertisements only. Known routes
+			// can start immediately while a missing route is being discovered.
+			n.RefreshPeerAddresses(gen)
+			peers, err := n.store.ListPeerBindings(gen)
+			if err != nil {
+				return false
+			}
+			for _, p := range peers {
+				if resume || periodic || targets[p.MyGoNodeID] {
+					n.startRecovery(gen, p.NodeID, false, !periodic)
+				}
+			}
+			if resume && needsResumeDiscovery(peers) && !n.clock().Before(retryAt) {
+				retryAt = n.clock().Add(30 * time.Second)
+				n.RunNodeTask(func(context.Context) {
+					ctx, cancel := context.WithTimeout(gen, 5*time.Second)
+					defer cancel()
+					_, _ = n.RefreshDiscovery(ctx)
+					if n.RefreshPeerAddresses(ctx) > 0 {
+						signalWork(n.resumeUpdates)
+					}
+				})
+			}
+			if periodic {
+				n.maintainStorage(gen)
+				if len(peers) > 0 {
+					n.announceEndpointsAsync()
+					_ = n.runPeerSyncCycle(gen)
+					n.RunScheduledBackups(gen)
+				}
+			}
+			return periodic
+		}
 		if !resume && len(targets) == 0 || !n.Config().RemoteAccessEnabled {
 			if periodic {
 				n.SyncCycle(gen)

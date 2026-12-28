@@ -44,6 +44,8 @@ MyGo-MediaCore 将 **Windows、macOS、Linux 与 Android** 均作为一等目标
 
 ## 验证范围与平台限制
 
+[多人同看示例](watchparty.md)使用本机 FFmpeg 和合成视频，在回环网络上运行三个进程，覆盖独立解码、不同剪辑、主动跟随跳转、断线与重连。画面呈现时机、音画同步、跨网连接和移动端实际播放仍需由接入的宿主验证。无损转封装可能从前一个关键帧开始播放。
+
 - **持续集成门禁（`Verify` 工作流）**：在 `ubuntu-latest`、`windows-latest` 与 `macos-latest` 三大平台上全程以 `GOWORK=off` 运行 `gofmt -l .`、`go mod tidy -diff`、`go vet ./...`、`go test ./...`、`go test -race -timeout=45m ./...`（完整覆盖两项 5 万行级 SQLite 规模测试）、`CGO_ENABLED=0 go test ./...`、`go run ./tools/checkdocs` 与 `go tool mygo vet .`。
 - **Go 竞态检测器（`-race`）支持范围**：支持在开启 CGO 的 `linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64` 与 `windows/amd64` 目标上运行。由于 Go 官方工具链暂不支持 `windows/arm64` 原生 `-race`，在 Windows ARM64 设备上开发时可通过 WSL2 Linux 或 x64 CI 运行器执行竞态检测。
 - **依赖真实硬件或图形会话的路径**：独立显卡硬件 AV1 编码（`av1_nvenc`、`av1_qsv`、`av1_amf`）、真实桌面凭据后端（Windows 凭据管理器、macOS 钥匙串、Linux D-Bus Secret Service）以及 Android 实体机 Keystore / 生物识别 / 折叠铰链传感器需在具备对应驱动或系统会话的设备上实测；在无对应硬件的环境中，确定性单元测试会通过模拟 FFmpeg 进程、凭据探针与移动调度边界覆盖协议与恢复逻辑。

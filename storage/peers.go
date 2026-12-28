@@ -1003,6 +1003,7 @@ func (s *Store) resetPeerSessionOnPair(ctx context.Context, p PairedPeer) error 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.stopPlaybacks(p.NodeID, "")
 	_ = s.PrunePeerFromSyncGuards(ctx, p.NodeID)
 	if err := s.RevokePeer(ctx, p.NodeID); err != nil {
 		return err
@@ -1139,6 +1140,7 @@ func (s *Store) upsertPairedPeer(ctx context.Context, p PairedPeer, reset bool) 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.stopPlaybacks(p.NodeID, "")
 	return s.SetPeerOnline(ctx, p.NodeID, p.Online)
 }
 
@@ -1694,6 +1696,7 @@ func (s *Store) RemovePairedPeer(ctx context.Context, peerNode identity.NodeID) 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.stopPlaybacks(peerNode, "")
 	guardErr := s.PrunePeerFromSyncGuards(ctx, peerNode)
 	if err := s.RevokePeer(ctx, peerNode); err != nil {
 		return errors.Join(guardErr, err)

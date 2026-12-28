@@ -16,7 +16,7 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
 
-func newMockMTLSPeer(t *testing.T, handler http.HandlerFunc) (peer.Identity, storage.PairedPeer, *httptest.Server) {
+func newMockMTLSPeer(t testing.TB, handler http.HandlerFunc) (peer.Identity, storage.PairedPeer, *httptest.Server) {
 	t.Helper()
 	srvID, err := peer.LoadOrCreateIdentity(t.TempDir(), identity.NewNodeID())
 	if err != nil {
@@ -40,7 +40,7 @@ func newMockMTLSPeer(t *testing.T, handler http.HandlerFunc) (peer.Identity, sto
 	return srvID, rec, srv
 }
 
-func newLocalStreamServer(t *testing.T, mgr *Manager) *httptest.Server {
+func newLocalStreamServer(t testing.TB, mgr *Manager) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.Handle("GET /stream/{ticketID}", mgr)

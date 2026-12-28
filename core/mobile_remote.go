@@ -320,16 +320,24 @@ func (n *Node) TriggerRemoteManage(ctx context.Context, peerNodeID identity.Node
 	return peer.TriggerRemoteManage(n.peerRequestContext(ctx, p), n.PeerIdentity(), p, req)
 }
 
-// FetchPeerSelfPermissions returns the local node's effective permissions on peerNodeID.
+// FetchPeerSelfPermissions reads grants only for the pairing that started the request.
 func (n *Node) FetchPeerSelfPermissions(ctx context.Context, peerNodeID identity.NodeID) (peer.PeerSelfPermissions, error) {
-	p, err := n.store.GetPairedPeer(ctx, peerNodeID)
+	p, session, err := n.store.BeginPeerSession(ctx, peerNodeID)
 	if err != nil {
 		return peer.PeerSelfPermissions{}, err
 	}
+	defer session.Close()
 	if len(peer.PeerCandidates(p)) == 0 {
 		return peer.PeerSelfPermissions{}, errors.New("core: peer has no address")
 	}
-	return peer.FetchPeerSelfPermissions(n.peerRequestContext(ctx, p), n.PeerIdentity(), p)
+	grants, err := peer.FetchPeerSelfPermissions(n.peerRequestContext(ctx, p), n.PeerIdentity(), p)
+	if err == nil {
+		err = session.Apply(ctx, ctx.Err)
+	}
+	if err != nil {
+		return peer.PeerSelfPermissions{}, err
+	}
+	return grants, nil
 }
 
 func (n *Node) handleInboundManageTrigger(ctx context.Context, req peer.ManageTriggerRequest) (string, error) {

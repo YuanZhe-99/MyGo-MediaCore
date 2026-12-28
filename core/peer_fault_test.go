@@ -124,8 +124,6 @@ func TestDeniedPeerPreservesData(t *testing.T) {
 
 // TestDelayedRevocationAfterPair covers same-pin resets in the same second.
 func TestDelayedRevocationAfterPair(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
 	started, release := make(chan struct{}, 1), make(chan struct{})
 	n, rec := faultPeer(t, func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -134,13 +132,16 @@ func TestDelayedRevocationAfterPair(t *testing.T) {
 		}
 		select {
 		case <-release:
-		case <-ctx.Done():
+		case <-t.Context().Done():
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		json.NewEncoder(w).Encode(map[string]any{"error": "peer_revoked", "confirmed": true})
 	})
+	// Time the probe and re-pair barrier independently of database creation.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := n.ProbePeer(ctx, rec.NodeID); done <- err }()
 	select {

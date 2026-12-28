@@ -7,7 +7,7 @@
 在 Go `1.27.5+` 项目中引入当前发行版本：
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.4.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.5.0
 ```
 
 所有嵌入 `MyGo-MediaCore` 的进程均须遵循固定的四步启动顺序，以确保各类持久化标识符、三套 SQLite 数据库与对等监听端口的一致性：
@@ -54,7 +54,7 @@ if err := node.Downloads.Start(ctx, "Downloads", func() (string, string) {
 
 桌面宿主可通过 `platform.BuildAutostartSpec` 与 `platform.ApplyAutostart` 在无需管理员提权的前提下配置用户登录自启（Windows 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，macOS 写入 `~/Library/LaunchAgents/<LaunchLabel>.plist`，Linux 写入 `~/.config/autostart/<DesktopFile>`）。自启参数固定附加 `platform.LoginLaunchArg`（`--mygo-opened-at-login`），以便宿主静默驻留系统托盘或菜单栏并继续持有单实例数据目录锁。
 
-需要在宿主实现在线检索或播放时，请阅读[在线适配器指南](online-adapters.md)。三个接口均为可选项。可单独运行 `go test ./online` 查看离线示例，无需配置任何来源。
+需要在宿主提供在线栏目、分类目录、检索、播放或资源复核时，请阅读[在线适配器指南](online-adapters.md)。每项能力均可独立选用。运行 `go test ./online` 即可试用离线示例，无需配置任何来源。
 
 ## 2. 本地媒体库管理、增量扫描与无损整理
 
@@ -90,6 +90,16 @@ _ = report
 1. 调用 `organize.PlanLibrary`（或 `POST /api/v1/organize/plan`）生成 Dry Run 预览方案 `organize.Plan`，核查待移动主文件、字幕/NFO/海报伴随文件及跳过原因。
 2. 调用 `organize.ApplyPlanWithProgress`（或 `POST /api/v1/organize/apply`）执行整理：同卷移动采用系统级原子防覆盖重命名；跨卷移动先暂存拷贝并完成 SHA-256 校验与移动日志落盘，提交成功后才移除原路径。
 3. 需要回退时，调用 `organize.UndoBatch`（或 `POST /api/v1/organize/batches/{batchID}/undo`）即可一键撤销整批移动。
+
+### 人工验证后继续检索元数据
+
+保持原检索请求连接。任务处理完其他可执行的作品后，会以 `verification_required` 状态等待。通过另一个已认证的连接调用 `GET /api/v1/sources/challenges`，查看各站点受影响的作品数、任务标识、验证代次和最近的重试结果。连通性检查无法证明原条目已可访问。
+
+如果已登记的 HTTPS 站点支持 Cookie 授权，登录失效时原检索也会保留，`lastError` 显示 `waiting_auth`。通过该站登记的入口登录后，复查原条目。缺少配置或 API 密钥失效时，请在来源设置中更新凭据，此时不会开启 Cookie 会话。
+
+用户完成站点提供的验证后，将所见的 `generation` 提交到 `POST /api/v1/sources/challenges/{siteID}/resolve`。只有注册为 `SiteAuthOptionalCookie` 的站点允许附带临时 `cookie`。`DoMetadataGET` 仅在本次复查时将其发往登记的 HTTPS 同源地址，不会改动已保存的凭据。原请求匹配成功或明确未命中后，即可完成这次查询。失败后刷新列表可获取新的验证代次，并通过 `lastError` 区分验证、登录、限流、访问受限、网络或解析问题。调用 `.../skip` 可跳过该站，也可以取消单个任务。手动暂停仍然有效。若等待 30 分钟仍无作品可继续处理（`verification_expired`），或重启后发现验证已中断（`verification_interrupted`），请重新检索未完成的作品。
+
+`ChainProvider` 默认在首次匹配后停止。宿主可通过 `MergeMember` 合并部分匹配结果，用 `Catalog.NeedsMore` 判断哪些缺失字段值得等待。指定字段刷新按原请求的字段处理。引擎在等待期间保留其他来源的有效结果，恢复时重新检查字段锁和人工审核状态，使用原批次标识一次合并。来源链未完成时不会缓存为未命中。引擎会忽略旧缓存中无法确认的组级未命中记录，已成功匹配的缓存仍可使用。
 
 ## 3. 本机回环 API 服务、检索筛选与串流播放
 
@@ -128,7 +138,17 @@ page, err := node.QueryLibrary(ctx, core.LibraryQuery{
 })
 ```
 
-发起播放时，`resolver.ResolveCandidatesWithCaps` 会结合客户端能力 `resolver.ClientCaps`（AV1/HEVC/H.264 硬解支持、容器兼容性及服务端转码能力）对本机与已授权对端文件排序，再由 `node.OpenPlaybackSession` 签发基于 `streaming.Manager` 的临时回环播放票据：既支持零拷贝 HTTP `Range` 直连播放，也支持不改动源文件的按需 FFmpeg 实时封装/转码，并在客户端断流时立即回收子进程。
+发起播放时，`resolver.ResolveCandidatesWithCaps` 会结合客户端能力 `resolver.ClientCaps`（AV1/HEVC/H.264 硬解支持、容器兼容性及服务端转码能力）对本机与已授权对端文件排序，再由 `node.OpenPlaybackSession` 签发基于 `streaming.Manager` 的临时回环播放票据。可使用 HTTP `Range` 直接播放，也可按需通过 FFmpeg 实时重封装或转码。客户端断流时会立即回收子进程，源文件保持不变。
+
+`node.ResolvePlaybackSourcesWithCaps` 最多并发查询四个来源，整轮共用三秒时限。`node.OpenPlaybackSession` 另用 1.2 秒刷新续播进度，优先查询选定的来源。即使是优先采用的历史记录，只要来自另一版本，`node.ResolveEditionProgress` 也会核对时间轴是否兼容。播放位置已明确时，`node.ReopenPlaybackSession` 跳过进度查询，按相同方式准备播放。
+
+每个播放器分别保管自己的票据，切换或关闭时调用 `node.StreamManager().Revoke(ticketID)`，中止关联的读取和阻塞的写入。解除配对或移除媒体库也会在发送端中止相关响应。
+
+重封装和实时转码的 `HEAD` 预检会核对授权、文件访问和 FFmpeg 可用性，无需启动进程。`GET` 才会生成媒体流。`startMs` 指定输入定位时间，无损重封装从源文件的关键帧开始，可能重播前一关键帧至目标位置的片段。重新编码支持定位到两个关键帧之间。断流后重新发起经过授权的请求，避免拼接未经核实的不同文件版本。
+
+### 独立用户同看
+
+不同用户之间的播放协调见[多人同看](watchparty.md)。请分别邀请每位参与者，让他们在本端选择有权播放的来源，确认时间线兼容后再提供跟随跳转选项。将 FFmpeg 加入 `PATH` 后，运行 `go run ./watchparty/cmd/demo` 可体验三进程示例。仅调用 `core.Open` 不会开启同看会话或监听端口。
 
 ## 4. 私有托管 FFmpeg 与永久 AV1 转码优化
 
@@ -186,6 +206,8 @@ page, err := node.QueryLibrary(ctx, core.LibraryQuery{
 ### 异地组网：应用网络助手与内置独立 EasyTier
 
 调用 `node.StartNetwork(opts)` 后，通过 `node.NetworkStatus()`（`GET /api/v1/network/status`）和 `node.ListPeers().Discovered` 显示被动快照。读取卡片不会发起 DNS 探测或更新观测时间。前台显式刷新时调用 `node.RefreshDiscovery(ctx)`。应用隐藏时立即取消常规工作，获准传输可独立唤醒网络资源。
+
+Android 在首次显示、回到前台和网络路径就绪时会自动连接已配对的电脑，即使已关闭入站访问也能连接。其他宿主嵌入移动客户端时可设置 `NetworkOptions.MobileClient`。下拉刷新调用 `node.RefreshPairedCatalogs(ctx)`，复用正在进行的请求，可缩短本机退避时间，并遵守对端返回的 `Retry-After`。订阅 `RecoveryChanged` 后可通过 `node.CatalogRecovery()` 读取内存中的进度。收到 `PeerCatalogChanged` 时刷新可见页面和授权。`node.QueryLibraryPreview` 可在请求缺失的摘要前先返回本机和缓存条目。切换页面时应取消页面上下文，丢弃迟到的结果。
 
 - **应用网络助手** — `node.SetUseAppAssistant`（`PUT /api/v1/network/assistant`）控制实际监听端口注册、共享网络发现和用户态 SOCKS5 路由。转发入站连接仍须通过 mTLS 认证。局域网直连和独立覆盖网络路径可同时使用。
 - **内置独立 `no_tun` EasyTier（`node.UpsertEasyTierProfile`、`SetEasyTierProfileEnabled`、`DeleteEasyTierProfile`、`/api/v1/network/easytier/profiles`）**：通过 `peerdisc.FormatMeshHostname` 将 `(service, mygoNodeID, dynamicPort)` 编码进组网主机名。在 Windows、macOS 与 Linux（含无头 NAS）上，启用配置后经 `MyGo-Network/etcores` 按需下载并校验 `easytier-core v2.7.2`，以无特权 `--no-tun` 模式启动临时 `127.0.0.1` SOCKS5 代理与 `--tcp-whitelist` 转发，并通过 `ET_NETWORK_SECRET` 环境变量隔离密钥；在 Android 上，直接通过 `dlopen` 进程内运行随包内置的 16 KB 页对齐 `libeasytier_ffi.so`（`v2.7.2`，由 `tools/build_android_easytier.sh` 构建），启用 `no_tun = true`、`use_smoltcp = true`、临时回环 `socks5_proxy` 与 `tcp_whitelist` 入站转发，全程不占用系统 `VpnService`（`EasyTierCoreStatus.Bundled = true`）。全平台只写密钥均存于系统 `SecretStore` 或独立 `0600` 私有文件（绝不写入 `node.json` 或 SQLite）。重叠的配置可由助手接管，断连防抖后恢复。

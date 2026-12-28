@@ -7,7 +7,7 @@ This guide walks host application developers and headless node operators through
 Add `MyGo-MediaCore` to your Go `1.27.5+` module:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.4.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.5.0
 ```
 
 Every process embedding `MyGo-MediaCore` follows a strict four-step startup order so persisted IDs, SQLite databases, and peer listeners remain consistent:
@@ -54,7 +54,7 @@ if err := node.Downloads.Start(ctx, "Downloads", func() (string, string) {
 
 Desktop hosts can register user-space login autostart without administrator privileges via `platform.BuildAutostartSpec` and `platform.ApplyAutostart` (writing `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, `~/Library/LaunchAgents/<LaunchLabel>.plist` on macOS, or `~/.config/autostart/<DesktopFile>` on Linux). Autostart passes `platform.LoginLaunchArg` (`--mygo-opened-at-login`) so the desktop app starts quietly in the system tray while holding the single-instance lock.
 
-See the [online adapter guide](online-adapters.md) when designing optional host search or playback. Run `go test ./online` to exercise the three independent contracts without configuring a source.
+See the [online adapter guide](online-adapters.md) to offer channels, category directories, search, playback or resource review in a host. Each capability is optional. Run `go test ./online` to try the examples without configuring a source.
 
 ## 2. Managing Libraries, Scanning, and Safe Organization
 
@@ -90,6 +90,16 @@ _ = report
 1. Generate a dry-run `organize.Plan` via `organize.PlanLibrary` (or `POST /api/v1/organize/plan`) to inspect planned moves, companion sidecar moves, and skipped items.
 2. Execute the plan with `organize.ApplyPlanWithProgress` (or `POST /api/v1/organize/apply`). Same-volume moves use atomic zero-overwrite OS syscalls; cross-volume moves stage, hash-verify, journal, and commit before removing the source.
 3. Revert an applied batch in one step via `organize.UndoBatch` (or `POST /api/v1/organize/batches/{batchID}/undo`).
+
+### Continue a metadata lookup after verification
+
+Keep the original Fetch request open. A task finishes other runnable works before waiting at `verification_required`. Query `GET /api/v1/sources/challenges` from a second authenticated connection. Each site lists its affected work count, task IDs, generation and latest retry outcome. A connectivity probe cannot confirm access to the original item.
+
+A login rejection from a registered HTTPS cookie site also keeps the original lookup pending with `lastError` set to `waiting_auth`. Use the site's registered sign-in page and retry the original item. Missing configuration and rejected API keys follow the source's credential settings and never open a cookie session.
+
+After the user completes the site's own check, send the observed `generation` to `POST /api/v1/sources/challenges/{siteID}/resolve`. A host may include a temporary `cookie` only for a site registered with `SiteAuthOptionalCookie`. `DoMetadataGET` sends it only to the registered HTTPS origin during this retry. It never updates a saved credential. A match or a definite miss completes the original lookup. On failure, refresh the list to obtain the next generation and inspect `lastError` for verification, login, rate limit, restricted access, network or parsing failures. Use `.../skip` to omit the site, or cancel an individual task. A manual pause remains in effect. After a 30-minute wait without a ready work (`verification_expired`) or an interrupted verification on restart (`verification_interrupted`), start a new Fetch for unfinished works.
+
+`ChainProvider` normally stops at the first match. A host can supply `MergeMember` to accumulate partial matches and `Catalog.NeedsMore` to decide which missing fields justify waiting. Targeted refreshes respect the requested fields. The engine retains healthy replies while waiting, checks current locks and review state on resume, then merges once under the original batch ID. An incomplete chain cannot establish a cached miss. Older ambiguous group misses are ignored while successful cached matches remain usable.
 
 ## 3. Local API Server, Browsing, and Playback Streaming
 
@@ -129,6 +139,16 @@ page, err := node.QueryLibrary(ctx, core.LibraryQuery{
 ```
 
 For playback, `resolver.ResolveCandidatesWithCaps` ranks local files and authorized remote peer files against the client's `resolver.ClientCaps` (hardware AV1/HEVC/H.264 decode, container support, and transcode availability), and `node.OpenPlaybackSession` issues an ephemeral loopback streaming URL backed by `streaming.Manager` (supporting HTTP `Range` direct play and on-demand FFmpeg live remux/transcode with automatic child-process cleanup on client disconnect).
+
+`node.ResolvePlaybackSourcesWithCaps` contacts up to four sources concurrently within a shared three-second window. `node.OpenPlaybackSession` gives resume updates a separate 1.2-second window and queues the selected source first. `node.ResolveEditionProgress` checks timeline compatibility even for a preferred history entry from another edition. Once a position is known, `node.ReopenPlaybackSession` prepares the same delivery path without fetching progress.
+
+Keep each player's ticket separate and call `node.StreamManager().Revoke(ticketID)` when replacing or closing it. This interrupts active reads and blocked writes for that ticket. Removing a pairing or deleting a library also cancels the corresponding responses at the sender.
+
+For remux and live transcode, `HEAD` checks authorization, file access and FFmpeg availability without spawning a process. Actual decoding starts with `GET`. The `startMs` query requests an input seek. Lossless remuxing starts at a source keyframe and may replay the preceding portion of a group of pictures. Re-encoding supports positions between keyframes. After a disconnect, start a new authorized request without appending bytes from an unverified version of the file.
+
+### Independent viewers
+
+To coordinate playback for separate users, follow [Watching together](watchparty.md). Invite each viewer separately, ask them to choose an authorized local source, and confirm timeline compatibility before offering synchronized seeks. Run `go run ./watchparty/cmd/demo` with FFmpeg on `PATH` for a three-process example. Applications using only `core.Open` start no session or listener for this feature.
 
 ## 4. Managed FFmpeg and Permanent AV1 Optimization
 
@@ -186,6 +206,8 @@ Use `PUT /api/v1/peers/{nodeID}/addresses` with exactly one list. `manualAddress
 ### Overlay Networking: App Network Assistant and Standalone EasyTier
 
 After `node.StartNetwork(opts)`, display `node.NetworkStatus()` (`GET /api/v1/network/status`) and `node.ListPeers().Discovered` from passive snapshots. Reading cards does not initiate DNS probes or renew observation times. Call `node.RefreshDiscovery(ctx)` on explicit foreground refresh. Hidden apps cancel routine work immediately. Authorized transfers can wake network resources independently.
+
+Android automatically contacts paired computers on first visibility, resume and route readiness, including when inbound access is disabled. Other hosts embedding a mobile client can set `NetworkOptions.MobileClient`. Use `node.RefreshPairedCatalogs(ctx)` for pull-to-refresh. It joins active requests and can shorten local backoff while respecting `Retry-After`. Subscribe to `RecoveryChanged` to read `node.CatalogRecovery()` without disk access. On `PeerCatalogChanged`, refresh the visible page and grants. `node.QueryLibraryPreview` can publish local and cached rows before it requests missing summaries. Cancel the page context on navigation to discard late results.
 
 - **App Network Assistant** — `node.SetUseAppAssistant` (`PUT /api/v1/network/assistant`) controls registration of the live listener, discovery across shared networks and userspace SOCKS5 routing. Forwarded inbound connections still require mTLS. Direct LAN and independent overlay paths remain available.
 - **Standalone `no_tun` EasyTier (`node.UpsertEasyTierProfile`, `SetEasyTierProfileEnabled`, `DeleteEasyTierProfile`, `/api/v1/network/easytier/profiles`)**: Encodes `(service, mygoNodeID, dynamicPort)` into mesh hostnames via `peerdisc.FormatMeshHostname`. On Windows, macOS, and Linux (including headless NAS), enabling a profile downloads and verifies `easytier-core v2.7.2` on demand via `MyGo-Network/etcores` and runs `--no-tun` with an ephemeral `127.0.0.1` SOCKS5 proxy, `--tcp-whitelist` forwarding, and `ET_NETWORK_SECRET` environment isolation. On Android, enabling a profile runs the bundled 16 KB-aligned `libeasytier_ffi.so` (`v2.7.2`, built by `tools/build_android_easytier.sh`) in-process via `dlopen` with `no_tun = true`, `use_smoltcp = true`, ephemeral loopback `socks5_proxy`, `tcp_whitelist` inbound forwarding, and zero `VpnService` conflict (`EasyTierCoreStatus.Bundled = true`). On all platforms, write-only secrets stay in the OS `SecretStore` or a `0600` private file outside `node.json` and SQLite. Overlapping profiles can delegate to the assistant and resume after disconnect debounce.

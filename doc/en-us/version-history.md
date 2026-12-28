@@ -1,5 +1,14 @@
 # Version history
 
+## v0.5.0
+
+- Added [independent viewing sessions](watchparty.md) with expiring invitations, certificate-bound controls, selective seek following and reconnect snapshots. The demo uses three processes and separate synthetic videos.
+- Added keyword-free browsing and category interfaces, source-scoped date filters and pagination, and explicit magnet review and confirmation for local or paired targets.
+- Retained interrupted metadata operations by site and task. A recheck resumes only the affected works, including single and final items, with field locks and batch undo intact.
+- Mobile clients recover paired catalogs on foreground entry, including with inbound access disabled. A changed grant or advancing catalog triggers a fresh manifest before the affected page is accepted.
+- Bounded concurrent playback lookups, separated known-position reopens, and tied stream cancellation to tickets and grants. Remux and transcode header probes avoid launching FFmpeg.
+- Checked Go `1.27.5`, MyGo `v1.0.0-beta.17` and MyGo-Helper `v0.1.2` (unchanged). Updated MyGo-UI to `v0.3.1` and MyGo-Network to `v0.4.0`.
+
 ## v0.4.0
 
 - Added the public `online` package. Hosts can independently implement catalog search, playback resolution and magnet search. Includes a bilingual integration guide and an executable offline example.

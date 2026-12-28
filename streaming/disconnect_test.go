@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -11,11 +12,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
 )
 
 // init runs the test executable as a producer which outlives a single HTTP write.
 func init() {
+	if marker := os.Getenv("TEST_STREAM_MARKER"); marker != "" {
+		_ = os.WriteFile(marker, []byte("started"), 0600)
+		os.Exit(0)
+	}
 	if os.Getenv("TEST_STREAM_PRODUCER") != "1" {
 		return
 	}
@@ -39,8 +46,9 @@ func (w brokenPlayer) Write([]byte) (int, error) {
 	return 0, errors.New("player closed")
 }
 
-// TestTranscodeStopsOnWriteFailure exercises the actual pipe and child process on each platform.
-func TestTranscodeStopsOnWriteFailure(t *testing.T) {
+// installTestProducer places the test binary on PATH under the platform's encoder name.
+func installTestProducer(t *testing.T) {
+	t.Helper()
 	dir := t.TempDir()
 	exe, err := os.Executable()
 	if err != nil {
@@ -64,6 +72,38 @@ func TestTranscodeStopsOnWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestLiveHeadDoesNotSpawn verifies both the probe response and the absence of a child process.
+func TestLiveHeadDoesNotSpawn(t *testing.T) {
+	installTestProducer(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "child")
+	t.Setenv("TEST_STREAM_MARKER", marker)
+	path := filepath.Join(dir, "synthetic.mp4")
+	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(peer.Identity{})
+	defer m.Close()
+	for _, mode := range []string{resolver.ModeDirectStream, resolver.ModeLiveTranscode} {
+		tid := m.Issue(Ticket{IsLocal: true, Mode: mode, LocalPath: path}, 0)
+		r := httptest.NewRequest(http.MethodHead, "/stream/"+tid, nil)
+		r.SetPathValue("ticketID", tid)
+		w := httptest.NewRecorder()
+		m.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || w.Header().Get(domain.Header("Delivery-Mode")) != mode || w.Body.Len() != 0 {
+			t.Fatalf("%s probe returned %d, %v", mode, w.Code, w.Header())
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("%s probe started the producer", mode)
+		}
+	}
+}
+
+// TestTranscodeStopsOnWriteFailure exercises the actual pipe and child process on each platform.
+func TestTranscodeStopsOnWriteFailure(t *testing.T) {
+	installTestProducer(t)
 	t.Setenv("TEST_STREAM_PRODUCER", "1")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

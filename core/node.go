@@ -10,6 +10,7 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +85,9 @@ type Node struct {
 	resumeUpdates       chan struct{}
 	pathUpdates         chan struct{}
 	pathDevices         map[string]bool
+	mobileClient        bool
+	recoveries          map[identity.NodeID]*catalogRecovery
+	recoveryExtras      chan struct{}
 	statusUpdates       chan struct{}
 	taskNotifier        TaskNotifier
 	peerRevokedNotifier func(nodeID identity.NodeID, displayName string)
@@ -327,6 +331,8 @@ func OpenWithForeground(ctx context.Context, dir string, clock func() time.Time,
 		clock:              clock,
 		bgCtx:              bgCtx,
 		peerSlots:          make(chan struct{}, 4),
+		recoveryExtras:     make(chan struct{}, 4),
+		mobileClient:       peer.DefaultDeviceKind() == storage.DeviceKindMobile,
 		bgCancel:           bgCancel,
 		appForeground:      &foreground,
 		resumeUpdates:      make(chan struct{}, 1),
@@ -353,8 +359,13 @@ func OpenWithForeground(ctx context.Context, dir string, clock func() time.Time,
 	}
 	n.backfillAV1DeviceConfig(ctx)
 	n.streams.SetPeerLookup(func(lctx context.Context, peerID identity.NodeID) (storage.PairedPeer, bool) {
-		p, perr := st.GetPairedPeer(lctx, peerID)
-		return p, perr == nil
+		// Range requests need current trust and routes, never a catalog-wide work count.
+		p, session, err := st.BeginPeerSession(lctx, peerID)
+		if err != nil {
+			return storage.PairedPeer{}, false
+		}
+		session.Close()
+		return p, true
 	})
 	n.streams.SetNetworkManagerLookup(n.networkManager)
 	n.streams.SetOnTicketEndpoint(func(mctx context.Context, rec storage.PairedPeer, ep storage.PeerEndpoint) {
@@ -623,8 +634,10 @@ func (n *Node) IsPlaybackActive() bool {
 type ChangeKind uint32
 
 const (
-	DataChanged    ChangeKind = 1 << iota // Persistent state or an unclassified legacy change.
-	NetworkChanged                        // In-memory network projection only.
+	DataChanged        ChangeKind = 1 << iota // Persistent state or an unclassified legacy change.
+	NetworkChanged                            // In-memory network projection only.
+	RecoveryChanged                           // In-memory foreground catalog activity.
+	PeerCatalogChanged                        // Peer catalog or its outbound availability was refreshed.
 )
 
 // Change names the changed domain and its node-local publication revision.
@@ -841,6 +854,11 @@ func (n *Node) RegisterWork(ctx context.Context, in RegisterWorkInput) (identity
 // ListCatalogPage queries one paginated slice of deduplicated global works and
 // hydrates only that page with local metadata and user favorite status.
 func (n *Node) ListCatalogPage(ctx context.Context, q storage.CatalogQuery) (CatalogSummaryPage, error) {
+	return n.listCatalogPage(ctx, q, nil)
+}
+
+// listCatalogPage reads local and cached rows before any remote hydration.
+func (n *Node) listCatalogPage(ctx context.Context, q storage.CatalogQuery, preview func(CatalogSummaryPage)) (CatalogSummaryPage, error) {
 	page, err := n.store.QueryGlobalCatalog(ctx, q)
 	if err != nil {
 		return CatalogSummaryPage{}, err
@@ -940,6 +958,9 @@ func (n *Node) ListCatalogPage(ctx context.Context, q storage.CatalogQuery) (Cat
 		})
 	}
 	if len(remoteNeedsHydrate) > 0 {
+		if preview != nil && ctx.Err() == nil {
+			preview(CatalogSummaryPage{Items: slices.Clone(out), Total: page.Total, Page: page.Page, Size: page.Size})
+		}
 		n.hydrateRemoteSummaries(ctx, remoteNeedsHydrate, out)
 	}
 	return CatalogSummaryPage{

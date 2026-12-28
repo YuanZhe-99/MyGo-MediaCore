@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/nfo"
@@ -153,8 +151,7 @@ func (p *JSONCatalogProvider) SupportsNamespace(ns string) bool {
 	return p.Namespaces[ns]
 }
 
-// Lookup fetches JSON metadata for q.Code, classifying HTTP 401/403, 404, 429,
-// and malformed payloads cleanly without bypassing access controls.
+// Lookup fetches JSON metadata for q.Code and distinguishes interactive checks from failed login.
 func (p *JSONCatalogProvider) Lookup(ctx context.Context, q LookupQuery) (Candidate, error) {
 	if !p.SupportsNamespace(q.Namespace) {
 		return Candidate{}, ErrNamespaceSkip
@@ -172,46 +169,18 @@ func (p *JSONCatalogProvider) Lookup(ctx context.Context, q LookupQuery) (Candid
 	if err != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") {
 		return Candidate{}, fmt.Errorf("%w: invalid endpoint URL", ErrLayoutChanged)
 	}
-	if p.Limiter != nil {
-		if err := p.Limiter.Wait(ctx, strings.ToLower(parsedBase.Host)); err != nil {
-			return Candidate{}, err
-		}
-	}
-	cli := p.Client
-	if cli == nil {
-		cli = NewSafeHTTPClient(10 * time.Second)
-	}
 	endpoint := strings.TrimRight(baseURL, "/") + "/" + url.PathEscape(q.Code) + ".json"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return Candidate{}, err
-	}
 	apiKey := strings.TrimSpace(p.APIKey)
 	if p.APIKeyFn != nil {
 		if k := strings.TrimSpace(p.APIKeyFn()); k != "" {
 			apiKey = k
 		}
 	}
+	headers := map[string]string{"Accept": "application/json"}
 	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		headers["Authorization"] = "Bearer " + apiKey
 	}
-	resp, err := cli.Do(req)
-	if err != nil {
-		return Candidate{}, err
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return Candidate{}, ErrUnauthorized
-	case http.StatusNotFound:
-		return Candidate{}, ErrNotFound
-	case http.StatusTooManyRequests:
-		return Candidate{}, ErrRateLimited
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Candidate{}, fmt.Errorf("fetch: http %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, err := DoMetadataGET(ctx, p.Client, p.Limiter, endpoint, headers)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -227,6 +196,9 @@ func (p *JSONCatalogProvider) Lookup(ctx context.Context, q LookupQuery) (Candid
 		Tags        []string `json:"tags"`
 	}
 	if err := json.Unmarshal(body, &wire); err != nil {
+		if IsChallengePage(string(body)) {
+			return Candidate{}, &ChallengeError{SiteID: p.ID(), URL: endpoint, Status: http.StatusOK, IsChallenge: true}
+		}
 		return Candidate{}, fmt.Errorf("%w: invalid json", ErrLayoutChanged)
 	}
 	if wire.Title == "" && wire.Studio == "" && wire.ReleaseDate == "" && len(wire.Performers) == 0 {

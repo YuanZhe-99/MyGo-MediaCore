@@ -29,10 +29,13 @@ import (
 // on-demand EasyTier connectivity manager. Unset naming fields default to
 // domain.Current() so MediaCore remains 100% domain-neutral.
 type NetworkOptions struct {
-	AppID             string
-	AppName           string
-	ServiceName       string
-	BackgroundPolicy  bridge.BackgroundPolicy
+	AppID            string
+	AppName          string
+	ServiceName      string
+	BackgroundPolicy bridge.BackgroundPolicy
+	// MobileClient enables foreground contact with paired computers on a listener-less host.
+	// Mobile platforms already use this policy by default.
+	MobileClient      bool
 	InitialForeground *bool
 	IdleGrace         time.Duration
 	BridgeClient      *bridge.Client
@@ -164,22 +167,28 @@ func (n *Node) buildNetworkManager(opts NetworkOptions) *peer.NetworkManager {
 		n.announceEndpointsAsync()
 	}
 	nc.OnStandalonePeers = func(ids []string) {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		if n.network != nm || n.bgCtx.Err() != nil || n.appForeground != nil && !*n.appForeground {
-			return
-		}
-		if n.pathDevices == nil {
-			n.pathDevices = make(map[string]bool)
-		}
-		for _, id := range ids {
-			n.pathDevices[id] = true
-		}
-		signalWork(n.pathUpdates)
+		n.routesReady(nm, ids)
 	}
 	nm = peer.NewNetworkManager(nc)
 	nm.SetProfiles(cfg.EasyTierProfiles)
 	return nm
+}
+
+// routesReady merges simultaneous route updates by device. Status-only changes
+// and stale managers cannot start catalog work on unrelated computers.
+func (n *Node) routesReady(nm *peer.NetworkManager, ids []string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.network != nm || n.bgCtx.Err() != nil || n.appForeground != nil && !*n.appForeground {
+		return
+	}
+	if n.pathDevices == nil {
+		n.pathDevices = make(map[string]bool)
+	}
+	for _, id := range ids {
+		n.pathDevices[id] = true
+	}
+	signalWork(n.pathUpdates)
 }
 
 // StartNetwork configures and starts the node's coordinated network manager
@@ -224,12 +233,14 @@ func (n *Node) StartNetwork(opts NetworkOptions) error {
 		return context.Canceled
 	}
 	n.network = nm
+	n.mobileClient = opts.MobileClient || peer.DefaultDeviceKind() == storage.DeviceKindMobile
+	mobile := n.mobileClient
 	n.mu.Unlock()
 	// A replacement between Start and publication could not notify this manager.
 	nm.NotifyLocalListenerChanged()
 	signalWork(n.statusUpdates)
 	n.onBridgePeersUpdated(nil, nil)
-	if old != nil {
+	if old != nil || mobile && n.BackgroundWorkAllowed() {
 		signalWork(n.resumeUpdates)
 	}
 	return nil
@@ -625,6 +636,7 @@ func (n *Node) SetForeground(fg bool) {
 	n.mu.Lock()
 	changed := n.setVisibilityLocked(fg)
 	nm := n.network
+	mobile := n.mobileClient
 	n.mu.Unlock()
 	if fg {
 		wakeNativeBridge()
@@ -636,7 +648,9 @@ func (n *Node) SetForeground(fg bool) {
 	}
 	if changed && fg {
 		n.onBridgePeersUpdated(nil, nil)
-		if n.store != nil {
+		// A mobile manifest carries the name. Avoid queuing redundant name
+		// announcements ahead of the catalog in the same network slots.
+		if n.store != nil && !mobile {
 			n.announceDisplayNameAsync()
 		}
 		signalWork(n.resumeUpdates)

@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/backup"
@@ -52,46 +54,24 @@ func (n *Node) ResolvePlaybackSources(ctx context.Context, mediaID identity.Medi
 	return n.ResolvePlaybackSourcesWithCaps(ctx, mediaID, editionID, policy, resolver.DefaultClientCaps())
 }
 
-// ResolveEditionProgress finds the best saved playback progress for target on
-// mediaID, checking exact EditionID matches (target.EditionID and any
-// preferredEditionIDs) first and falling back to cross-device synced progress
-// rows on mediaID only when their timeline duration matches target within
-// identity.TimelineToleranceMs (never inheriting blindly across different cuts
-// or multi-part splits).
+// ResolveEditionProgress prefers the target's bookmark and compatible history rows.
+// A preferred ID from a different edition still needs a matching timeline and work.
 func (n *Node) ResolveEditionProgress(ctx context.Context, mediaID identity.MediaID, target identity.Edition, preferredEditionIDs ...identity.EditionID) (storage.EditionProgress, error) {
 	hasActivity := func(p storage.EditionProgress) bool {
 		return p.PositionMs > 0 || p.Completed || p.PlayCount > 0
 	}
-	var bestExact storage.EditionProgress
-	var foundExact bool
-	checkID := func(id identity.EditionID) error {
-		if id == "" {
-			return nil
-		}
-		p, err := n.store.GetEditionProgress(ctx, id)
+	best := storage.EditionProgress{EditionID: target.EditionID, MediaID: mediaID}
+	if target.EditionID != "" {
+		p, err := n.store.GetEditionProgress(ctx, target.EditionID)
 		if err != nil {
-			return err
-		}
-		if hasActivity(p) && (!foundExact || p.LastPlayedAt.After(bestExact.LastPlayedAt)) {
-			bestExact = p
-			foundExact = true
-		}
-		return nil
-	}
-	if err := checkID(target.EditionID); err != nil {
-		return storage.EditionProgress{}, err
-	}
-	for _, pref := range preferredEditionIDs {
-		if pref == target.EditionID {
-			continue
-		}
-		if err := checkID(pref); err != nil {
 			return storage.EditionProgress{}, err
 		}
-	}
-	if foundExact {
-		bestExact.EditionID = target.EditionID
-		return bestExact, nil
+		if hasActivity(p) && (mediaID == "" || p.MediaID == mediaID) {
+			best = p
+			if !slices.ContainsFunc(preferredEditionIDs, func(id identity.EditionID) bool { return id != "" && id != target.EditionID }) {
+				return best, nil
+			}
+		}
 	}
 	if target.DurationMs <= 0 && target.EditionID != "" && mediaID != "" {
 		if files, ferr := n.store.ListMediaFiles(ctx, mediaID); ferr == nil {
@@ -101,22 +81,32 @@ func (n *Node) ResolveEditionProgress(ctx context.Context, mediaID identity.Medi
 		}
 	}
 	if mediaID == "" || target.DurationMs <= 0 || target.PartCount > 1 {
-		return storage.EditionProgress{EditionID: target.EditionID, MediaID: mediaID}, nil
+		return best, nil
 	}
 
 	allProg, err := n.store.ListMediaProgress(ctx, mediaID)
 	if err != nil || len(allProg) == 0 {
-		return storage.EditionProgress{EditionID: target.EditionID, MediaID: mediaID}, err
+		return best, err
 	}
-	localEds, _ := n.store.ListEditions(ctx, mediaID)
+	localEds, err := n.store.ListEditions(ctx, mediaID)
+	if err != nil {
+		return best, err
+	}
 	localByID := make(map[identity.EditionID]identity.Edition, len(localEds))
 	for _, le := range localEds {
 		localByID[le.EditionID] = le
 	}
+	// Rows are newest first. Keep the newest compatible fallback while looking
+	// for a preferred bookmark newer than the original target's own position.
+	exact := hasActivity(best)
 	for _, p := range allProg {
-		if !hasActivity(p) {
+		if exact && !p.LastPlayedAt.After(best.LastPlayedAt) {
+			break
+		}
+		if !hasActivity(p) || p.EditionID == target.EditionID {
 			continue
 		}
+		dur := p.DurationMs
 		if other, ok := localByID[p.EditionID]; ok {
 			if target.CutKind != "" && other.CutKind != "" && !identity.SameTimeline(target, other) {
 				continue
@@ -124,36 +114,61 @@ func (n *Node) ResolveEditionProgress(ctx context.Context, mediaID identity.Medi
 			if other.PartCount > 1 {
 				continue
 			}
-			dur := other.DurationMs
-			if dur <= 0 {
-				dur = p.DurationMs
+			if other.DurationMs > 0 {
+				dur = other.DurationMs
 			}
-			if dur <= 0 {
-				continue
-			}
-			diff := target.DurationMs - dur
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= identity.TimelineToleranceMs(target.DurationMs, dur) {
-				p.EditionID = target.EditionID
-				return p, nil
-			}
+		}
+		if dur <= 0 {
 			continue
 		}
-		if p.DurationMs <= 0 {
-			continue
-		}
-		diff := target.DurationMs - p.DurationMs
+		diff := target.DurationMs - dur
 		if diff < 0 {
 			diff = -diff
 		}
-		if diff <= identity.TimelineToleranceMs(target.DurationMs, p.DurationMs) {
-			p.EditionID = target.EditionID
+		if diff > identity.TimelineToleranceMs(target.DurationMs, dur) {
+			continue
+		}
+		preferred := slices.Contains(preferredEditionIDs, p.EditionID)
+		p.EditionID = target.EditionID
+		if preferred {
 			return p, nil
 		}
+		if !hasActivity(best) {
+			best = p
+		}
 	}
-	return storage.EditionProgress{EditionID: target.EditionID, MediaID: mediaID}, nil
+	return best, nil
+}
+
+// playbackRound limits interactive peer requests independently of routine discovery slots.
+// Each caller owns one deadline and merges completed results by the original catalog index.
+func (n *Node) playbackRound(ctx context.Context, ids []identity.NodeID, budget time.Duration, visit func(context.Context, int, storage.PairedPeer, *storage.PeerSession)) {
+	if len(ids) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	defer wg.Wait()
+	for i, id := range ids {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			p, session, err := n.store.BeginPeerSession(ctx, id)
+			if err != nil {
+				return
+			}
+			defer session.Close()
+			if p.Online && len(peer.PeerCandidates(p)) != 0 {
+				visit(ctx, i, p, session)
+			}
+		})
+	}
 }
 
 // ResolvePlaybackSourcesWithCaps aggregates available local and authorized
@@ -197,21 +212,16 @@ func (n *Node) ResolvePlaybackSourcesWithCaps(ctx context.Context, mediaID ident
 		detail peer.RemoteWorkDetail
 		rttMs  int
 	}
-	var fetched []fetchedPeer
-	if peerIDs, err := n.store.ListPeerNodesForMedia(ctx, mediaID); err == nil {
-		for _, pid := range peerIDs {
-			p, err := n.store.GetPairedPeer(ctx, pid)
-			if err != nil || !p.Online || len(peer.PeerCandidates(p)) == 0 {
-				continue
-			}
-			start := time.Now()
-			routeCtx := n.peerRequestContext(ctx, p)
-			rctx, cancel := context.WithTimeout(routeCtx, 3*time.Second)
-			remote, err := peer.FetchRemoteWorkDetail(rctx, n.PeerIdentity(), p, mediaID)
-			cancel()
-			if err != nil {
-				continue
-			}
+	peerIDs, _ := n.store.ListPeerNodesForMedia(ctx, mediaID)
+	fetched := make([]fetchedPeer, len(peerIDs))
+	n.playbackRound(ctx, peerIDs, 3*time.Second, func(ctx context.Context, i int, p storage.PairedPeer, session *storage.PeerSession) {
+		start := time.Now()
+		remote, err := peer.FetchRemoteWorkDetail(n.peerRequestContext(ctx, p), n.PeerIdentity(), p, mediaID)
+		if err != nil || remote.NodeID != "" && remote.NodeID != p.NodeID || remote.Work.MediaID != "" && remote.Work.MediaID != mediaID {
+			return
+		}
+		elapsed := max(1, int(time.Since(start).Milliseconds()))
+		_ = session.Apply(ctx, func() error {
 			rtt := p.LastRTTMs
 			now := n.clock().UTC()
 			lastAt := n.getPeerRTTTime(p.NodeID)
@@ -220,23 +230,26 @@ func (n *Node) ResolvePlaybackSourcesWithCaps(ctx context.Context, mediaID ident
 			}
 			stale := lastAt.IsZero() || now.Sub(lastAt) >= peerRTTCacheTTL
 			if rtt <= 0 || stale {
-				rtt = int(time.Since(start).Milliseconds())
-				if rtt < 1 {
-					rtt = 1
-				}
+				rtt = elapsed
 				_ = n.store.SetPeerRTT(ctx, p.NodeID, rtt)
 				n.setPeerRTTTime(p.NodeID, now)
 			}
-			if editionID != "" {
-				for _, ed := range remote.Editions {
-					if ed.EditionID == editionID {
-						targetEd = ed
-						hasTargetEd = true
-						break
-					}
+			fetched[i] = fetchedPeer{peer: p, detail: remote, rttMs: rtt}
+			return nil
+		})
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if editionID != "" {
+		for _, fp := range fetched {
+			for _, ed := range fp.detail.Editions {
+				if ed.EditionID == editionID {
+					targetEd = ed
+					hasTargetEd = true
+					break
 				}
 			}
-			fetched = append(fetched, fetchedPeer{peer: p, detail: remote, rttMs: rtt})
 		}
 	}
 
@@ -354,13 +367,29 @@ func (n *Node) ResolveFailoverWithCaps(ctx context.Context, mediaID identity.Med
 // pulling fresh incremental userdata from online paired peers advertising the
 // work so subsequent progress resolution sees recent cross-device playback.
 func (n *Node) OpenPlaybackSession(ctx context.Context, cand resolver.Candidate, localAPIAddr string) (PlaybackSession, error) {
+	return n.openPlaybackSession(ctx, cand, localAPIAddr, true)
+}
+
+// ReopenPlaybackSession prepares playback when the player already owns the resume position.
+// Source switches and reconnects still verify the local file or current pairing before delivery.
+func (n *Node) ReopenPlaybackSession(ctx context.Context, cand resolver.Candidate, localAPIAddr string) (PlaybackSession, error) {
+	return n.openPlaybackSession(ctx, cand, localAPIAddr, false)
+}
+
+// openPlaybackSession checks the target and issues a ticket only while the load remains current.
+func (n *Node) openPlaybackSession(ctx context.Context, cand resolver.Candidate, localAPIAddr string, refreshProgress bool) (PlaybackSession, error) {
 	sess := PlaybackSession{Candidate: cand}
 	if cand.IsLocal {
 		absPath, _, err := n.ResolveLocalStreamFile(ctx, cand.FileID)
 		if err != nil {
 			return PlaybackSession{}, err
 		}
-		n.pullUserdataForMediaBounded(ctx, cand.MediaID, 2*time.Second)
+		if refreshProgress {
+			n.pullUserdataForMediaBounded(ctx, cand.MediaID, 2*time.Second)
+		}
+		if err := ctx.Err(); err != nil {
+			return PlaybackSession{}, err
+		}
 		sess.LocalPath = absPath
 		if cand.Mode == resolver.ModeDirectStream || cand.Mode == resolver.ModeLiveTranscode {
 			tid := n.streams.Issue(streaming.Ticket{
@@ -382,27 +411,37 @@ func (n *Node) OpenPlaybackSession(ctx context.Context, cand resolver.Candidate,
 		return PlaybackSession{}, streaming.ErrNoPlayableSource
 	}
 
-	p, err := n.store.GetPairedPeer(ctx, cand.NodeID)
+	p, session, err := n.store.BeginPeerSession(ctx, cand.NodeID)
 	if err != nil {
 		return PlaybackSession{}, err
 	}
-	n.pullUserdataFromPeerBounded(ctx, p, 2*time.Second)
-	n.pullUserdataForMediaBounded(ctx, cand.MediaID, 2*time.Second)
+	defer session.Close()
+	if refreshProgress {
+		n.pullUserdataForMediaBounded(ctx, cand.MediaID, 2*time.Second, p.NodeID)
+	}
+	if err := ctx.Err(); err != nil {
+		return PlaybackSession{}, err
+	}
 	mode := cand.Mode
 	if mode == "" {
 		mode = resolver.ModeDirectPlay
 	}
-	tid := n.streams.Issue(streaming.Ticket{
-		Mode:           mode,
-		MaxHeight:      cand.MaxHeight,
-		MaxBitrateKbps: cand.MaxBitrateKbps,
-		IsLocal:        false,
-		Peer:           p,
-		FileID:         cand.FileID,
-	}, 2*time.Hour)
-	sess.TicketID = tid
+	err = session.Apply(ctx, func() error {
+		sess.TicketID = n.streams.Issue(streaming.Ticket{
+			Mode:           mode,
+			MaxHeight:      cand.MaxHeight,
+			MaxBitrateKbps: cand.MaxBitrateKbps,
+			IsLocal:        false,
+			Peer:           p,
+			FileID:         cand.FileID,
+		}, 2*time.Hour)
+		return nil
+	})
+	if err != nil {
+		return PlaybackSession{}, err
+	}
 	if localAPIAddr != "" {
-		sess.StreamURL = fmt.Sprintf("http://%s/stream/%s", localAPIAddr, tid)
+		sess.StreamURL = fmt.Sprintf("http://%s/stream/%s", localAPIAddr, sess.TicketID)
 	}
 	return sess, nil
 }
@@ -439,19 +478,20 @@ func (n *Node) pullUserdataFromPeerBounded(ctx context.Context, p storage.Paired
 	}
 }
 
-func (n *Node) pullUserdataForMediaBounded(ctx context.Context, mediaID identity.MediaID, minInterval time.Duration) {
-	if ctx.Err() != nil || mediaID == "" {
+// pullUserdataForMediaBounded prioritizes the chosen source even without a current catalog row.
+func (n *Node) pullUserdataForMediaBounded(ctx context.Context, mediaID identity.MediaID, minInterval time.Duration, selected ...identity.NodeID) {
+	if ctx.Err() != nil {
 		return
 	}
-	peerIDs, err := n.store.ListPeerNodesForMedia(ctx, mediaID)
-	if err != nil || len(peerIDs) == 0 {
-		return
+	var peerIDs []identity.NodeID
+	if mediaID != "" {
+		peerIDs, _ = n.store.ListPeerNodesForMedia(ctx, mediaID)
 	}
-	for _, pid := range peerIDs {
-		p, err := n.store.GetPairedPeer(ctx, pid)
-		if err != nil || !p.Online || len(p.EffectiveAddresses()) == 0 {
-			continue
-		}
+	if len(selected) > 0 {
+		peerIDs = slices.DeleteFunc(peerIDs, func(id identity.NodeID) bool { return slices.Contains(selected, id) })
+		peerIDs = append(selected, peerIDs...)
+	}
+	n.playbackRound(ctx, peerIDs, 1200*time.Millisecond, func(ctx context.Context, _ int, p storage.PairedPeer, _ *storage.PeerSession) {
 		n.pullUserdataFromPeerBounded(ctx, p, minInterval)
-	}
+	})
 }

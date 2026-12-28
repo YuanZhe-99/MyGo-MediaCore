@@ -10,6 +10,7 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
+	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
 
 // observedStream checks task ownership while writing a range response.
@@ -98,5 +99,52 @@ func TestStreamRequiresCaller(t *testing.T) {
 	s.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/peer/v1/files/file/stream", nil))
 	if w.Code != http.StatusForbidden && w.Code != http.StatusUnauthorized {
 		t.Fatal(w.Code)
+	}
+}
+
+// TestSenderPlaybackWithdrawal changes trust in the middle of a local file write.
+func TestSenderPlaybackWithdrawal(t *testing.T) {
+	for _, action := range []string{"remove", "replace", "deleteLibrary", "guardLibrary"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			n := newStreamNode(t, ctx, "sample", "127.0.0.1")
+			path := filepath.Join(n.file.RootPath, n.file.RelPath)
+			if err := os.WriteFile(path, make([]byte, 256<<10), 0600); err != nil {
+				t.Fatal(err)
+			}
+			caller := storage.PairedPeer{NodeID: identity.NewNodeID(), CertSHA256: string(identity.NewNodeID())}
+			if err := n.db.UpsertPairedPeer(ctx, caller); err != nil {
+				t.Fatal(err)
+			}
+			caller, err := n.db.GetPairedPeer(ctx, caller.NodeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequestWithContext(context.WithValue(ctx, peerCtxKey{}, caller), http.MethodGet, "/", nil)
+			r.SetPathValue("fileID", string(n.file.FileID))
+			writes := 0
+			w := observedStream{httptest.NewRecorder(), func() {
+				writes++
+				if writes > 1 {
+					return
+				}
+				switch action {
+				case "remove":
+					err = n.db.RemovePairedPeer(ctx, caller.NodeID)
+				case "replace":
+					err = n.db.ResetPeerSessionOnPair(ctx, caller)
+				case "deleteLibrary":
+					err = n.db.DeleteLibrary(ctx, n.file.LibraryID)
+				case "guardLibrary":
+					_, err = n.db.DeleteLibraryWithGuard(ctx, n.file.LibraryID, "", "")
+				}
+			}}
+			n.srv.handlePeerFileStream(func(context.Context, identity.FileID) (string, string, error) {
+				return path, "video/mp4", nil
+			}, nil)(w, r)
+			if err != nil || writes != 1 || w.Code != http.StatusOK {
+				t.Fatalf("%d writes, status %d, withdrawal error %v", writes, w.Code, err)
+			}
+		})
 	}
 }

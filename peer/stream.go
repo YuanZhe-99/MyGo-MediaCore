@@ -127,18 +127,19 @@ func (s *Server) handlePeerFileStream(resolveFileFn func(context.Context, identi
 			http.Error(w, "file not found", http.StatusNotFound)
 			return
 		}
-		perm, err := s.store.GetPeerLibraryPermission(r.Context(), caller.NodeID, mf.LibraryID)
-		if err != nil || !perm.CanPlay {
+		ctx, finish, allowed := s.store.BeginPeerPlayback(r.Context(), caller, mf.LibraryID)
+		defer finish()
+		if !allowed {
 			http.Error(w, "play permission denied", http.StatusForbidden)
 			return
 		}
 
-		absPath, ct, err := resolveFileFn(r.Context(), fid)
-		if err != nil {
+		absPath, ct, err := resolveFileFn(ctx, fid)
+		if err != nil || ctx.Err() != nil {
 			http.Error(w, "file unavailable", http.StatusForbidden)
 			return
 		}
-		serveAuthorizedStream(w, r, mf, absPath, ct, begin)
+		serveAuthorizedStream(w, r.WithContext(ctx), mf, absPath, ct, begin)
 	}
 }
 
@@ -152,24 +153,17 @@ func serveAuthorizedStream(w http.ResponseWriter, r *http.Request, mf identity.M
 			return
 		}
 		r = r.WithContext(ctx)
-		controller := http.NewResponseController(w)
-		done := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() {
-			defer close(done)
-			_ = controller.SetWriteDeadline(time.Now())
-		})
-		defer func() {
-			if !stop() {
-				<-done
-			}
-			_ = controller.SetWriteDeadline(time.Time{})
-		}()
-		w = &streamTaskWriter{ResponseWriter: w, ctx: ctx, controller: controller}
 	}
+	w, release := BindStreamResponse(r.Context(), w)
+	defer release()
 	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
 	if mode == resolver.ModeDirectStream || mode == resolver.ModeLiveTranscode {
 		height, _ := strconv.Atoi(r.URL.Query().Get("height"))
 		bitrate, _ := strconv.Atoi(r.URL.Query().Get("bitrate"))
+		if r.Method == http.MethodHead {
+			ServeLiveStreamHead(w, absPath, mode, height, bitrate)
+			return
+		}
 		startMs, _ := strconv.ParseInt(r.URL.Query().Get("startMs"), 10, 64)
 		ServeLiveStreamAt(r.Context(), w, absPath, mode, height, bitrate, startMs)
 		return
@@ -196,6 +190,23 @@ func serveAuthorizedStream(w http.ResponseWriter, r *http.Request, mf identity.M
 	http.ServeContent(w, r, filepath.Base(absPath), st.ModTime(), f)
 }
 
+// BindStreamResponse interrupts stalled writes when a peer grant or loopback ticket ends.
+// Defer release before returning from the HTTP handler to retire the deadline callback.
+func BindStreamResponse(ctx context.Context, w http.ResponseWriter) (http.ResponseWriter, func()) {
+	controller := http.NewResponseController(w)
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = controller.SetWriteDeadline(time.Now())
+	})
+	return &streamTaskWriter{ResponseWriter: w, ctx: ctx, controller: controller}, func() {
+		if !stop() {
+			<-done
+		}
+		_ = controller.SetWriteDeadline(time.Time{})
+	}
+}
+
 // streamTaskWriter interrupts stalled direct and transcoded responses.
 type streamTaskWriter struct {
 	http.ResponseWriter
@@ -210,6 +221,37 @@ func (w *streamTaskWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+// ServeLiveStreamHead checks an already authorized input and executable without starting FFmpeg.
+// A successful probe does not guarantee the container and codecs will decode.
+func ServeLiveStreamHead(w http.ResponseWriter, absPath, mode string, height, bitrate int) {
+	f, err := os.Open(absPath)
+	if err != nil {
+		http.Error(w, "file unavailable", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		http.Error(w, "file unavailable", http.StatusNotFound)
+		return
+	}
+	if _, _, ok := ffmpegbin.ResolveFFmpeg(); !ok {
+		http.Error(w, "ffmpeg not installed on source node for live transcoding", http.StatusServiceUnavailable)
+		return
+	}
+	writeLiveHeaders(w, mode, height, bitrate)
+}
+
+// writeLiveHeaders describes fragmented MP4 output without promising a byte length.
+func writeLiveHeaders(w http.ResponseWriter, mode string, height, bitrate int) {
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set(domain.Header("Delivery-Mode"), mode)
+	if mode == resolver.ModeLiveTranscode {
+		nh, _, _ := NormalizeTranscodeProfile(height, bitrate)
+		w.Header().Set(domain.Header("Transcode-Height"), strconv.Itoa(nh))
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 // ServeLiveStream streams a previously authorized local file from the start
@@ -248,12 +290,6 @@ func ServeLiveStreamAt(ctx context.Context, w http.ResponseWriter, absPath, mode
 	// Reap the child on write errors and on an aborted HTTP handler even when the
 	// request context remains live. A producer cannot finish writing an unread pipe.
 	defer func() { stop(); _ = stdout.Close(); _ = cmd.Wait() }()
-	w.Header().Set("Content-Type", "video/mp4")
-	w.Header().Set(domain.Header("Delivery-Mode"), mode)
-	if mode == resolver.ModeLiveTranscode {
-		nh, _, _ := NormalizeTranscodeProfile(height, bitrate)
-		w.Header().Set(domain.Header("Transcode-Height"), strconv.Itoa(nh))
-	}
-	w.WriteHeader(http.StatusOK)
+	writeLiveHeaders(w, mode, height, bitrate)
 	_, _ = io.Copy(w, stdout)
 }

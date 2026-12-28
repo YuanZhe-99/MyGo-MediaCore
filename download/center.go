@@ -43,6 +43,8 @@ type Center struct {
 	Archive    func(context.Context, string) error
 	mu         sync.RWMutex
 	settings   Settings
+	reviewMu   sync.Mutex
+	magnetKeys map[requestScope]string
 }
 
 // NewCenter reads small local preferences. Malformed values never enable an external server.
@@ -226,6 +228,7 @@ func (c *Center) Snapshot(ctx context.Context) (Snapshot, error) {
 		targets []Target
 		tasks   []Task
 		offline bool
+		err     error
 	}
 	results := make([]result, len(devices))
 	slots := make(chan struct{}, 6)
@@ -259,6 +262,11 @@ func (c *Center) Snapshot(ctx context.Context) (Snapshot, error) {
 			if err == nil {
 				results[i].tasks, err = p.List(call)
 			}
+			if errors.Is(err, ErrForbidden) {
+				// A live refusal supersedes an offer obtained earlier in this read.
+				results[i] = result{err: q.cacheOffers(ctx, dev.ID, []Target{})}
+				return
+			}
 			if err != nil {
 				results[i].offline = true
 				results[i].tasks = nil
@@ -271,6 +279,9 @@ func (c *Center) Snapshot(ctx context.Context) (Snapshot, error) {
 	}
 	for i, d := range devices {
 		r := results[i]
+		if r.err != nil {
+			return Snapshot{}, r.err
+		}
 		if r.offline {
 			snap.Unavailable = append(snap.Unavailable, d.Name)
 		}

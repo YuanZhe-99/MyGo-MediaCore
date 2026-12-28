@@ -57,3 +57,6 @@ Run `go run ./tools/checkdocs` from the repository root after editing any docume
 | Online adapter | 在线适配器 |
 | Playback resolver | 播放源解析器 |
 | Magnet search | 磁力链接检索 |
+| Watch party | 多人同看 |
+| Playback drift | 播放偏差 |
+| Catalog recovery | 目录恢复 |

@@ -15,6 +15,43 @@ type peerKey struct {
 	id    identity.NodeID
 }
 
+// peerPlayback scopes an active response to a single peer and a single library.
+type peerPlayback struct {
+	peer    identity.NodeID
+	library identity.LibraryID
+}
+
+// BeginPeerPlayback checks the caller's current pin and play grant, registering
+// cancellation before the checks so a concurrent removal cannot miss a stream.
+// Always defer the returned finish function, including on denial.
+func (s *Store) BeginPeerPlayback(parent context.Context, caller PairedPeer, library identity.LibraryID) (context.Context, context.CancelFunc, bool) {
+	ctx, cancel := context.WithCancel(parent)
+	key := &peerPlayback{caller.NodeID, library}
+	s.playbacks.Store(key, cancel)
+	finish := func() {
+		s.playbacks.Delete(key)
+		cancel()
+	}
+	current, err := s.GetPairedPeerByCert(ctx, caller.CertSHA256)
+	if err != nil || current.NodeID != caller.NodeID || !current.PairedAt.Equal(caller.PairedAt) || current.GrantedPermVersion != caller.GrantedPermVersion {
+		return ctx, finish, false
+	}
+	perm, err := s.GetPeerLibraryPermission(ctx, caller.NodeID, library)
+	return ctx, finish, err == nil && perm.CanPlay && ctx.Err() == nil
+}
+
+// stopPlaybacks interrupts affected responses after a trust or library change commits.
+// Empty selectors match all peers or libraries, respectively.
+func (s *Store) stopPlaybacks(id identity.NodeID, library identity.LibraryID) {
+	s.playbacks.Range(func(k, v any) bool {
+		p := k.(*peerPlayback)
+		if (id == "" || p.peer == id) && (library == "" || p.library == library) {
+			v.(context.CancelFunc)()
+		}
+		return true
+	})
+}
+
 // peerGate serializes local commits with pairing changes. Network I/O never
 // owns this lock. Generations need only outlive outstanding operations.
 type peerGate struct {

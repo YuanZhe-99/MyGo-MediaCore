@@ -6,7 +6,6 @@ package streaming
 import (
 	"context"
 	"errors"
-	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"io"
 	"net/http"
 	"net/url"
@@ -16,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
 	"github.com/YuanZhe-99/MyGo-MediaCore/ffmpegbin"
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/peer"
@@ -49,6 +49,12 @@ type activeTicket struct {
 	matched storage.PeerEndpoint
 }
 
+// activeStream identifies one in-flight request, even after ticket expiry.
+type activeStream struct {
+	ticketID string
+	cancel   context.CancelFunc
+}
+
 // Manager issues and serves short-lived 128-bit loopback stream tickets,
 // reuses bounded pinned mTLS HTTP clients per peer to prevent socket and
 // goroutine leaks across high-frequency Range requests, fails over across
@@ -59,8 +65,7 @@ type Manager struct {
 	localID               peer.Identity
 	tickets               map[string]activeTicket
 	clients               map[identity.NodeID]peerHTTPClient
-	nextStreamID          uint64
-	activeStreams         map[identity.NodeID]map[uint64]context.CancelFunc
+	activeStreams         map[identity.NodeID]map[*activeStream]struct{}
 	responseHeaderTimeout time.Duration
 	bodyIdleTimeout       time.Duration
 	peerLookup            func(context.Context, identity.NodeID) (storage.PairedPeer, bool)
@@ -87,7 +92,7 @@ func NewManager(localID peer.Identity) *Manager {
 		localID:       localID,
 		tickets:       map[string]activeTicket{},
 		clients:       map[identity.NodeID]peerHTTPClient{},
-		activeStreams: map[identity.NodeID]map[uint64]context.CancelFunc{},
+		activeStreams: map[identity.NodeID]map[*activeStream]struct{}{},
 	}
 }
 
@@ -203,11 +208,26 @@ func (m *Manager) Close() {
 	}
 }
 
-// Revoke deletes an active playback ticket.
+// Revoke withdraws a ticket and interrupts its requests without affecting other sessions.
 func (m *Manager) Revoke(ticketID string) {
 	m.mu.Lock()
 	delete(m.tickets, ticketID)
+	var cancels []context.CancelFunc
+	for peerID, streams := range m.activeStreams {
+		for stream := range streams {
+			if stream.ticketID == ticketID {
+				cancels = append(cancels, stream.cancel)
+				delete(streams, stream)
+			}
+		}
+		if len(streams) == 0 {
+			delete(m.activeStreams, peerID)
+		}
+	}
 	m.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 // RevokePeer invalidates every active playback ticket referencing peerNodeID,
@@ -246,8 +266,8 @@ func (m *Manager) drainPeerCancelsLocked(peerNodeID identity.NodeID) []context.C
 		return nil
 	}
 	cancels := make([]context.CancelFunc, 0, len(byID))
-	for _, cancel := range byID {
-		cancels = append(cancels, cancel)
+	for stream := range byID {
+		cancels = append(cancels, stream.cancel)
 	}
 	delete(m.activeStreams, peerNodeID)
 	return cancels
@@ -255,12 +275,9 @@ func (m *Manager) drainPeerCancelsLocked(peerNodeID identity.NodeID) []context.C
 
 func (m *Manager) drainAllCancelsLocked() []context.CancelFunc {
 	var cancels []context.CancelFunc
-	for _, byID := range m.activeStreams {
-		for _, cancel := range byID {
-			cancels = append(cancels, cancel)
-		}
+	for peerID := range m.activeStreams {
+		cancels = append(cancels, m.drainPeerCancelsLocked(peerID)...)
 	}
-	m.activeStreams = map[identity.NodeID]map[uint64]context.CancelFunc{}
 	return cancels
 }
 
@@ -279,21 +296,20 @@ func (m *Manager) beginStream(parent context.Context, ticketID string) (Ticket, 
 		return Ticket{}, nil, nil, false
 	}
 	ctx, cancel := context.WithCancel(parent)
-	m.nextStreamID++
-	sid := m.nextStreamID
+	stream := &activeStream{ticketID: ticketID, cancel: cancel}
 	var peerKey identity.NodeID
 	if !t.IsLocal {
 		peerKey = t.Peer.NodeID
 	}
 	if m.activeStreams == nil {
-		m.activeStreams = map[identity.NodeID]map[uint64]context.CancelFunc{}
+		m.activeStreams = map[identity.NodeID]map[*activeStream]struct{}{}
 	}
 	byID := m.activeStreams[peerKey]
 	if byID == nil {
-		byID = map[uint64]context.CancelFunc{}
+		byID = map[*activeStream]struct{}{}
 		m.activeStreams[peerKey] = byID
 	}
-	byID[sid] = cancel
+	byID[stream] = struct{}{}
 	leaseFn := m.leaseAcquire
 	m.mu.Unlock()
 	var releaseLease func()
@@ -307,7 +323,7 @@ func (m *Manager) beginStream(parent context.Context, ticketID string) (Ticket, 
 		}
 		m.mu.Lock()
 		if cur := m.activeStreams[peerKey]; cur != nil {
-			delete(cur, sid)
+			delete(cur, stream)
 			if len(cur) == 0 {
 				delete(m.activeStreams, peerKey)
 			}
@@ -355,6 +371,8 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer cleanup()
+	w, release := peer.BindStreamResponse(ctx, w)
+	defer release()
 
 	if !t.IsLocal {
 		m.proxyRemoteRange(ctx, w, r, t)
@@ -409,19 +427,26 @@ func sameStreamPath(a, b storage.PeerEndpoint) bool {
 	return a.Addr == b.Addr && a.NetworkID == b.NetworkID && a.Source == b.Source
 }
 
+// idleWatchdogReader bounds each upstream read independently of downstream write time.
 type idleWatchdogReader struct {
 	r       io.Reader
 	timeout time.Duration
 	onIdle  func()
+	timer   *time.Timer
 }
 
+// Read reuses one timer per response and disarms it during player backpressure.
 func (ir *idleWatchdogReader) Read(p []byte) (int, error) {
 	if ir.timeout <= 0 {
 		return ir.r.Read(p)
 	}
-	timer := time.AfterFunc(ir.timeout, ir.onIdle)
+	if ir.timer == nil {
+		ir.timer = time.AfterFunc(ir.timeout, ir.onIdle)
+	} else {
+		ir.timer.Reset(ir.timeout)
+	}
 	n, err := ir.r.Read(p)
-	timer.Stop()
+	ir.timer.Stop()
 	return n, err
 }
 
@@ -504,7 +529,7 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 
 	attemptAddr := func(reqCtx context.Context, addr string) (*http.Response, error) {
 		method := http.MethodGet
-		if r.Method == http.MethodHead && t.Mode == resolver.ModeDirectPlay {
+		if r.Method == http.MethodHead {
 			method = http.MethodHead
 		}
 		req, err := http.NewRequestWithContext(reqCtx, method, buildTargetURL(addr), nil)
@@ -553,10 +578,7 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 	reader := &idleWatchdogReader{
 		r:       resp.Body,
 		timeout: m.idleTimeout(),
-		onIdle: func() {
-			reqCancel()
-			cli.CloseIdleConnections()
-		},
+		onIdle:  reqCancel,
 	}
 	_, _ = io.Copy(w, reader)
 }
@@ -564,6 +586,10 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 func (m *Manager) serveFFmpegPipe(ctx context.Context, w http.ResponseWriter, r *http.Request, t Ticket) {
 	if !t.IsLocal || t.LocalPath == "" {
 		http.Error(w, "live transcoding requires local input path", http.StatusBadRequest)
+		return
+	}
+	if r != nil && r.Method == http.MethodHead {
+		peer.ServeLiveStreamHead(w, t.LocalPath, t.Mode, t.MaxHeight, t.MaxBitrateKbps)
 		return
 	}
 	peer.ServeLiveStreamAt(ctx, w, t.LocalPath, t.Mode, t.MaxHeight, t.MaxBitrateKbps, resolveStartMs(r, t))

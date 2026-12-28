@@ -44,6 +44,8 @@ MyGo-MediaCore supports **Windows, macOS, Linux, and Android** as first-class ta
 
 ## Verification scope and platform limitations
 
+The [watch party demo](watchparty.md) runs three processes on loopback with synthetic media and a local FFmpeg executable. It exercises independent decoders, a different cut, deliberate seek following, interruption and reconnect. Display timing, audio synchronization, WAN connectivity and mobile playback require verification by the integrating host. Lossless remuxing can start at the preceding keyframe.
+
 - **Continuous Integration (`Verify` workflow)**: Runs on `ubuntu-latest`, `windows-latest`, and `macos-latest` with `GOWORK=off`, executing `gofmt -l .`, `go mod tidy -diff`, `go vet ./...`, `go test ./...`, `go test -race -timeout=45m ./...` (covering both 50,000-row SQLite scale scenarios), `CGO_ENABLED=0 go test ./...`, `go run ./tools/checkdocs`, and `go tool mygo vet .`.
 - **Go race detector (`-race`)**: Supported on CGO-enabled `linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, and `windows/amd64` targets. Go's upstream race runtime is not supported on `windows/arm64`; run `-race` on Linux (including WSL2) or x64 CI runners when developing on Windows ARM64 hardware.
 - **Hardware-dependent paths**: GPU AV1 encoding (`av1_nvenc`, `av1_qsv`, `av1_amf`), live OS credential backends (Windows Credential Manager, macOS Keychain, Linux D-Bus Secret Service), and physical Android Keystore / biometric / hinge sensors depend on physical host drivers or OS sessions; deterministic unit tests simulate FFmpeg encoders, secret-store probes, and mobile scheduler boundaries when hardware is absent.

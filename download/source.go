@@ -157,13 +157,20 @@ func (r Request) validate() error {
 	return e
 }
 
+// MagnetKey returns the engine's canonical v1 comparison key without DNS, tracker or engine activity.
+// Keep this private key in memory and out of user-visible diagnostics.
+func MagnetKey(raw string) (string, error) {
+	key, _, err := magnet(raw)
+	return key, err
+}
+
 // magnet extracts only a v1 infohash and vetted trackers. Additional sources never reach the engine.
 func magnet(raw string) (string, []string, error) {
-	if len(raw) > 32768 {
+	if len(raw) > 32768 || !utf8.ValidString(raw) {
 		return "", nil, ErrInvalid
 	}
 	u, e := url.Parse(raw)
-	if e != nil || u.Scheme != "magnet" || u.Opaque != "" || u.Host != "" || u.Path != "" {
+	if e != nil || u.Scheme != "magnet" || u.Opaque != "" || u.Host != "" || u.User != nil || u.Path != "" || u.Fragment != "" {
 		return "", nil, ErrInvalid
 	}
 	values, e := url.ParseQuery(u.RawQuery)

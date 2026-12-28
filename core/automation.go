@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -102,51 +103,35 @@ func (n *Node) ListFetchChallenges() []fetch.PendingChallenge {
 	return n.fetchEng.PendingChallenges()
 }
 
-// ResolveFetchChallenge saves an optional user-supplied session cookie for
-// siteID, clears its pending verification challenge, resets its blocked status,
-// and resumes any fetch task that auto-paused waiting for verification.
-// Inputs: ctx, siteID, and optional cookie string (empty if verified by IP/session).
-// Returns: an error if siteID is empty or saving the cookie fails.
+// ListWorkFetchChallenges returns prompts linked to this work and the tasks requesting it.
+func (n *Node) ListWorkFetchChallenges(id identity.MediaID) []fetch.PendingChallenge {
+	if id == "" || n.fetchEng == nil {
+		return nil
+	}
+	return n.fetchEng.WorkChallenges(id)
+}
+
+// ResolveFetchChallenge requests an original lookup retry for the current site prompt.
 func (n *Node) ResolveFetchChallenge(ctx context.Context, siteID, cookie string) error {
-	sid := strings.TrimSpace(siteID)
-	if sid == "" {
-		return errors.New("core: site ID is required")
-	}
-	if clean := strings.TrimSpace(cookie); clean != "" {
-		if err := n.SetFetchCredential(ctx, sid, clean); err != nil {
-			return err
-		}
-	}
-	n.fetchEng.ResolveChallenge(ctx, sid)
-	n.resumeVerifyPausedTasks(ctx)
-	n.notify()
-	return nil
+	return n.RecheckFetchChallenge(ctx, siteID, "", cookie)
+}
+
+// RecheckFetchChallenge guards asynchronous browser callbacks with the observed generation.
+// The optional cookie is temporary and can never replace a saved API key.
+func (n *Node) RecheckFetchChallenge(ctx context.Context, siteID, generation, cookie string) error {
+	return n.fetchEng.Recheck(ctx, strings.TrimSpace(siteID), generation, strings.TrimSpace(cookie), n.notify)
 }
 
 // SkipFetchChallenge dismisses a pending verification prompt for siteID,
-// keeping that site skipped until the user resolves it or checks connections,
-// and resumes any fetch task waiting on verification.
+// leaving unrelated sites and manual task pauses untouched.
 func (n *Node) SkipFetchChallenge(ctx context.Context, siteID string) error {
 	sid := strings.TrimSpace(siteID)
 	if sid == "" {
 		return errors.New("core: site ID is required")
 	}
 	n.fetchEng.SkipChallenge(sid)
-	n.resumeVerifyPausedTasks(ctx)
 	n.notify()
 	return nil
-}
-
-func (n *Node) resumeVerifyPausedTasks(ctx context.Context) {
-	n.taskMu.Lock()
-	var ids []string
-	for tid := range n.taskVerifyPaused {
-		ids = append(ids, tid)
-	}
-	n.taskMu.Unlock()
-	for _, tid := range ids {
-		_ = n.ResumeTask(ctx, tid)
-	}
 }
 
 // ListFetchProviders returns the host-configured metadata source
@@ -180,6 +165,9 @@ func (n *Node) UpdateFetchProvider(ctx context.Context, providerID string, enabl
 			}
 			if err := n.store.UpdateFetchProvider(ctx, providerID, enabled, priority, status, p.LastLatencyMs, p.LastError); err != nil {
 				return err
+			}
+			if !enabled {
+				n.fetchEng.DropProvider(providerID, "")
 			}
 			n.notify()
 			return nil
@@ -227,12 +215,12 @@ func (n *Node) SetFetchCredential(ctx context.Context, providerID, secret string
 				newStatus = "waiting_auth"
 			}
 			if newStatus != p.HealthStatus {
-				_ = n.store.UpdateFetchProvider(ctx, p.ProviderID, p.Enabled, p.Priority, newStatus, p.LastLatencyMs, "")
+				_ = n.store.RecordFetchHealth(ctx, p, newStatus, p.LastLatencyMs, "")
 			}
 		}
 	}
 	if clean != "" {
-		n.fetchEng.ResolveChallenge(ctx, pid)
+		n.fetchEng.ClearSkippedSite(pid)
 	}
 	n.notify()
 	return nil
@@ -440,6 +428,11 @@ func (n *Node) ReplaceLibraryFetchProviders(ctx context.Context, libraryID ident
 	if err := n.store.ReplaceLibraryFetchProviders(ctx, libraryID, providers); err != nil {
 		return err
 	}
+	for _, p := range providers {
+		if !p.Enabled {
+			n.fetchEng.DropProvider(p.ProviderID, libraryID)
+		}
+	}
 	n.bumpLibraryPolicyRev(ctx, libraryID)
 	n.notifyPeersIfReady(ctx, libraryID, "policy")
 	n.notify()
@@ -636,18 +629,30 @@ func (n *Node) triggerAutoFetch(libraryID identity.LibraryID, force bool) {
 	}()
 }
 
+// RunFetchIDsWithOptions processes each work once and retains blocked operations between worker rounds.
+// Results are scoped to this task. Manual pauses remain independent of verification waits.
 func (n *Node) RunFetchIDsWithOptions(ctx context.Context, libraryID identity.LibraryID, ids []identity.MediaID, opts fetch.FetchOptions) (fetch.BatchResult, error) {
-	task, _ := n.store.CreateTask(ctx, storage.TaskRecord{
+	seen := make(map[identity.MediaID]bool, len(ids))
+	ids = slices.DeleteFunc(slices.Clone(ids), func(id identity.MediaID) bool {
+		duplicate := seen[id]
+		seen[id] = true
+		return duplicate
+	})
+	opts.Fields = slices.Clone(opts.Fields)
+	task, err := n.store.CreateTask(ctx, storage.TaskRecord{
 		Kind:      "fetch",
 		Title:     "Fetch metadata",
 		Detail:    fmt.Sprintf("Processing %d works", len(ids)),
 		Status:    "running",
 		LibraryID: string(libraryID),
 	})
-	n.notify()
+	if err != nil {
+		return fetch.BatchResult{}, err
+	}
 
 	taskCtx, cleanup := n.registerTaskForLibrary(ctx, task.TaskID, libraryID)
 	defer cleanup()
+	n.notify()
 
 	res := fetch.BatchResult{BatchID: string(identity.NewFileID())}
 	if opts.BatchID != "" {
@@ -659,16 +664,13 @@ func (n *Node) RunFetchIDsWithOptions(ctx context.Context, libraryID identity.Li
 	}
 
 	var (
-		resMu          sync.Mutex
-		lastNotify     time.Time
-		cancelledErr   error
-		knownChallenge = map[string]bool{}
+		resMu        sync.Mutex
+		lastNotify   time.Time
+		cancelledErr error
+		pending      = map[*fetch.Continuation]identity.MediaID{}
+		ready        = make(chan *fetch.Continuation, len(ids))
 	)
-	for _, ch := range n.fetchEng.PendingChallenges() {
-		knownChallenge[ch.SiteID] = true
-	}
-
-	processOne := func(mid identity.MediaID) bool {
+	processOne := func(mid identity.MediaID, resume *fetch.Continuation) bool {
 		if err := n.waitIfTaskPaused(taskCtx, task.TaskID); err != nil {
 			resMu.Lock()
 			if cancelledErr == nil {
@@ -677,20 +679,36 @@ func (n *Node) RunFetchIDsWithOptions(ctx context.Context, libraryID identity.Li
 			resMu.Unlock()
 			return false
 		}
-		upd, conf, logs, ferr := n.fetchEng.FetchWorkWithOptions(taskCtx, mid, opts)
-		if upd {
-			_ = n.store.PublishWorkCatalogRevision(ctx, mid)
+		var result fetch.WorkResult
+		var ferr error
+		if resume == nil {
+			result, ferr = n.fetchEng.StartWork(taskCtx, mid, opts, task.TaskID, ready)
+		} else {
+			result, ferr = resume.Resume()
+		}
+		if result.Updated {
 			_, _ = n.SyncWorkSidecars(ctx, mid)
 		}
 		resMu.Lock()
+		res.LogLines = append(res.LogLines, result.Logs...)
+		for _, source := range result.PausedSources {
+			if !slices.Contains(res.PausedSources, source) {
+				res.PausedSources = append(res.PausedSources, source)
+			}
+		}
+		if result.Waiting != nil {
+			pending[result.Waiting] = mid
+			resMu.Unlock()
+			n.notify()
+			return taskCtx.Err() == nil
+		}
 		res.ProcessedWorks++
-		if upd {
+		if result.Updated {
 			res.UpdatedWorks++
 		}
-		if conf {
+		if result.Conflict {
 			res.ConflictsFound++
 		}
-		res.LogLines = append(res.LogLines, logs...)
 		if ferr != nil {
 			if errors.Is(ferr, context.Canceled) && taskCtx.Err() != nil && cancelledErr == nil {
 				cancelledErr = ferr
@@ -699,40 +717,14 @@ func (n *Node) RunFetchIDsWithOptions(ctx context.Context, libraryID identity.Li
 		}
 		done := res.ProcessedWorks
 		pct := (done * 100) / max(len(ids), 1)
-		newChal := false
-		for _, ch := range n.fetchEng.PendingChallenges() {
-			if !knownChallenge[ch.SiteID] {
-				knownChallenge[ch.SiteID] = true
-				newChal = true
-			}
-		}
-		shouldNotify := done == len(ids) || time.Since(lastNotify) >= 200*time.Millisecond || newChal
+		shouldNotify := done == len(ids) || time.Since(lastNotify) >= 200*time.Millisecond
 		if shouldNotify {
 			lastNotify = time.Now()
 		}
-		resMu.Unlock()
-
-		if newChal && done < len(ids) && taskCtx.Err() == nil && task.TaskID != "" {
-			if hasOnline, herr := n.fetchEng.HasEnabledOnlineProvider(taskCtx, libraryID); herr == nil && !hasOnline {
-				n.taskMu.Lock()
-				if n.taskPaused == nil {
-					n.taskPaused = map[string]bool{}
-				}
-				if n.taskVerifyPaused == nil {
-					n.taskVerifyPaused = map[string]bool{}
-				}
-				n.taskPaused[task.TaskID] = true
-				n.taskVerifyPaused[task.TaskID] = true
-				n.taskMu.Unlock()
-				_ = n.store.UpdateTask(context.Background(), task.TaskID, "paused", "verification_required", pct, "")
-				n.notify()
-				return true
-			}
-		}
-
 		if !n.isTaskPaused(task.TaskID) && taskCtx.Err() == nil {
-			_ = n.store.UpdateTask(ctx, task.TaskID, "running", fmt.Sprintf("%d / %d works", done, len(ids)), pct, "")
+			_ = n.store.UpdateTask(taskCtx, task.TaskID, "running", fmt.Sprintf("%d / %d works", done, len(ids)), pct, "")
 		}
+		resMu.Unlock()
 		if shouldNotify {
 			n.notify()
 		}
@@ -742,7 +734,7 @@ func (n *Node) RunFetchIDsWithOptions(ctx context.Context, libraryID identity.Li
 	workers := n.fetchEng.Concurrency()
 	if workers <= 1 || len(ids) <= 1 {
 		for _, mid := range ids {
-			if !processOne(mid) {
+			if !processOne(mid, nil) {
 				break
 			}
 		}
@@ -757,7 +749,7 @@ func (n *Node) RunFetchIDsWithOptions(ctx context.Context, libraryID identity.Li
 			go func() {
 				defer wg.Done()
 				for mid := range workCh {
-					if !processOne(mid) {
+					if !processOne(mid, nil) {
 						return
 					}
 				}
@@ -775,27 +767,49 @@ func (n *Node) RunFetchIDsWithOptions(ctx context.Context, libraryID identity.Li
 		wg.Wait()
 	}
 
-	res.Challenges = n.fetchEng.PendingChallenges()
+	// All workers are now free. Only this task coordinator waits for user action.
+	for len(pending) > 0 && taskCtx.Err() == nil {
+		if len(ready) == 0 {
+			n.taskMu.Lock()
+			n.taskVerifyPaused[task.TaskID] = true
+			manual := n.taskPaused[task.TaskID]
+			n.taskMu.Unlock()
+			if !manual {
+				_ = n.store.UpdateTask(taskCtx, task.TaskID, "paused", "verification_required", res.ProcessedWorks*100/len(ids), "")
+				n.notify()
+			}
+		}
+		select {
+		case <-taskCtx.Done():
+		case <-time.After(30 * time.Minute):
+			_ = n.store.UpdateTask(taskCtx, task.TaskID, "needs_attention", "verification_expired", res.ProcessedWorks*100/len(ids), "")
+			for work := range pending {
+				work.Cancel()
+			}
+			n.notify()
+			return res, context.DeadlineExceeded
+		case work := <-ready:
+			n.taskMu.Lock()
+			delete(n.taskVerifyPaused, task.TaskID)
+			n.taskMu.Unlock()
+			mid := pending[work]
+			delete(pending, work)
+			processOne(mid, work)
+		}
+	}
 	if cancelledErr != nil || taskCtx.Err() != nil {
 		if cancelledErr == nil {
 			cancelledErr = taskCtx.Err()
+		}
+		for work := range pending {
+			work.Cancel()
 		}
 		_ = n.store.UpdateTask(context.Background(), task.TaskID, "cancelled", "Cancelled by user", (res.ProcessedWorks*100)/max(len(ids), 1), "")
 		n.notify()
 		return res, cancelledErr
 	}
 
-	if provs, perr := n.store.ListFetchProviders(ctx); perr == nil {
-		for _, p := range provs {
-			if !p.Enabled {
-				continue
-			}
-			switch p.HealthStatus {
-			case "paused", "rate_limited", "waiting_auth", "blocked", "error":
-				res.PausedSources = append(res.PausedSources, p.ProviderID)
-			}
-		}
-	}
+	slices.Sort(res.PausedSources)
 	finalStatus := "completed"
 	if res.ConflictsFound > 0 {
 		finalStatus = "needs_attention"
@@ -1395,9 +1409,13 @@ func (n *Node) PauseTask(ctx context.Context, taskID string) error {
 func (n *Node) ResumeTask(ctx context.Context, taskID string) error {
 	n.taskMu.Lock()
 	delete(n.taskPaused, taskID)
-	delete(n.taskVerifyPaused, taskID)
+	waiting := n.taskVerifyPaused[taskID]
 	n.taskMu.Unlock()
-	if err := n.store.UpdateTask(ctx, taskID, "running", "Resumed", -1, ""); err != nil {
+	status, detail := "running", "Resumed"
+	if waiting {
+		status, detail = "paused", "verification_required"
+	}
+	if err := n.store.UpdateTask(ctx, taskID, status, detail, -1, ""); err != nil {
 		return err
 	}
 	n.notify()
