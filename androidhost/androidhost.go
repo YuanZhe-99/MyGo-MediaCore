@@ -2,7 +2,7 @@
 // device info, Android 12+ Material You dynamic palette, MediaCodec AV1/HEVC/H.264
 // hardware decoder detection, Jetpack Window foldable hinge posture, Android
 // Keystore master key, biometric/device-credential authentication, and an
-// embedded AndroidX Media3 / ExoPlayer native video view.
+// embedded AndroidX Media3 / ExoPlayer view and isolated WebView profiles.
 package androidhost
 
 import (
@@ -139,6 +139,29 @@ type Host interface {
 	// LinkSnapshotsJSON returns active Android ConnectivityManager network links
 	// serialized as a JSON array matching []androidbridge.LinkSnapshot.
 	LinkSnapshotsJSON() string
+}
+
+// SiteDocument carries one bounded, same-origin document or a failed main-frame navigation.
+type SiteDocument struct {
+	Address string
+	HTML    string
+	Status  int
+	Failed  bool
+}
+
+// SiteView owns a single-use Android WebView with a separate, disposable profile.
+// No JavaScript bridge is exposed to the page. Close destroys the view and retires the profile.
+//
+//mygo:native
+type SiteView interface {
+	native.View
+	io.Closer
+	// WatchPage subscribes to document reads and navigation failures before loading.
+	WatchPage(onPage func(SiteDocument)) io.Closer
+	// Load opens an HTTPS address once. Only document reads may seed host-scoped verification cookies.
+	Load(address, script string, document bool, cookies []string) error
+	// VerificationCookies returns cookie records for the original visible page only.
+	VerificationCookies() ([]string, error)
 }
 
 // ExoPlayerView embeds an AndroidX Media3 PlayerView backed by ExoPlayer

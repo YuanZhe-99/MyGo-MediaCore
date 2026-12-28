@@ -1,5 +1,11 @@
 # Version history
 
+## v0.6.0
+
+- Added [embedded website controls](online-adapters.md) that keep the original player and its session in place. Hosts can request a bounded wait for dynamically rendered cards before reading a document.
+- Extended isolated browsing and playback to optional WebKitGTK 6.0 on Linux and AndroidX WebKit `1.14.0` on Android. Android hosts can present a private verification view, retry the interrupted request and clear the view's data on close. See [engine requirements](platform-notes.md).
+- Go `1.27.5`, MyGo `v1.0.0-beta.17`, MyGo-UI `v0.3.1`, MyGo-Network `v0.4.0` and MyGo-Helper `v0.1.2` checked, unchanged.
+
 ## v0.5.1
 
 - Added reusable origin policies, isolated sessions, document loading and checked playback relay. Native hosts can use the system browser engine and automatically hand playback to the website.

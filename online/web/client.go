@@ -36,7 +36,23 @@ var (
 	ErrWebsite      = errors.New("web: website playback only")
 	ErrLayout       = errors.New("web: page format changed")
 	ErrNetwork      = errors.New("web: connection failed")
+	// ErrNoRenderer permits direct reads only when no browser request was started.
+	ErrNoRenderer = errors.New("web: isolated browser unavailable")
 )
+
+// readySelectorKey scopes a host's optional card selector to one document read.
+type readySelectorKey struct{}
+
+// WithReadySelector asks a browser renderer to wait briefly for asynchronously inserted content.
+func WithReadySelector(ctx context.Context, selector string) context.Context {
+	return context.WithValue(ctx, readySelectorKey{}, selector)
+}
+
+// ReadySelector returns the host's CSS selector, or an empty string for immediate reads.
+func ReadySelector(ctx context.Context) string {
+	s, _ := ctx.Value(readySelectorKey{}).(string)
+	return s
+}
 
 // Status records only a completed page request and its sanitized result.
 type Status struct {
@@ -47,7 +63,7 @@ type Status struct {
 
 // Client synchronizes per-source opt-in and session replacement across UI workers.
 type Client struct {
-	// RenderPage is installed by the desktop host before the first request.
+	// RenderPage is installed by the graphical host before the first request.
 	// It loads one film document with the system browser's native user agent.
 	RenderPage func(context.Context, string, []*http.Cookie) (string, string, int, error)
 	mu         sync.Mutex
@@ -539,7 +555,7 @@ func (c *Client) Cover(ctx context.Context, source string, link online.Link) ([]
 	return b, nil
 }
 
-// filmDocument bounds the desktop engine's result before parsing it. Browser
+// filmDocument bounds the browser engine's result before parsing it. Browser
 // failures do not silently resubmit a search through another network client.
 func (c *Client) filmDocument(ctx context.Context, source, raw string) ([]byte, *url.URL, error) {
 	u, err := url.Parse(raw)
@@ -606,9 +622,11 @@ func (c *Client) Document(ctx context.Context, source, raw string) (*html.Node, 
 	var b []byte
 	var u *url.URL
 	var err error
-	if c.RenderPage != nil && c.policies[source].Render {
+	render := c.RenderPage != nil && c.policies[source].Render
+	if render {
 		b, u, err = c.filmDocument(ctx, source, raw)
-	} else {
+	}
+	if !render || err == ErrNoRenderer {
 		b, u, err = c.read(ctx, source, raw, Page, 4<<20)
 		if err == nil && verification(b) {
 			err = ErrVerification

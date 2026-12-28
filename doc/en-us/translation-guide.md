@@ -55,6 +55,7 @@ Run `go run ./tools/checkdocs` from the repository root after editing any docume
 | Fusion sentinel | 融合模式内部哨兵地址 |
 | Bare overlay zone | 裸覆盖网域名后缀 |
 | Online adapter | 在线适配器 |
+| Isolated WebView profile | 独立 WebView 配置 |
 | Playback resolver | 播放源解析器 |
 | Magnet search | 磁力链接检索 |
 | Watch party | 多人同看 |

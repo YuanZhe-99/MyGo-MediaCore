@@ -27,6 +27,7 @@ Android Kotlin 桥接模块（`androidhost` 与 `download/transferhost`）链接
 |---|---|---|---|
 | AndroidX Media3 (`media3-exoplayer`, `media3-ui`) | 1.5.1 | Apache-2.0 | 内嵌 `ExoPlayerView` 原生视频渲染与音轨/字幕控制 |
 | AndroidX Window (`androidx.window:window`) | 1.4.0 | Apache-2.0 | 折叠屏 `FoldingFeature` 铰链姿态实时监听 |
+| AndroidX WebKit (`androidx.webkit:webkit`) | 1.14.0 | Apache-2.0 | 使用独立 WebView 配置读取文档和播放网站视频 |
 | ZXing Android Embedded / ZXing Core | 4.3.0 / 3.5.3 | Apache-2.0 | 用于双向 TLS 设备配对的相机二维码扫描 |
 
 分发 Android 二进制产物时须随附 Apache-2.0 许可证文本及适用的上游声明。

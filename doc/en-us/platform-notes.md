@@ -2,7 +2,7 @@
 
 MyGo-MediaCore supports **Windows, macOS, Linux, and Android** as first-class targets. This document summarizes the concrete OS integration mechanisms, runtime discovery paths, verification scope, and real platform boundaries on each operating system.
 
-Windows uses WebView2 and macOS uses WKWebView with the native user agent. Linux awaits optional WebKitGTK integration. Android provides only the default web store without independent temporary sessions. Both use direct page reads and host-provided external browser playback when necessary.
+Windows uses WebView2, macOS uses WKWebView and Linux loads WebKitGTK 6.0 when available. Desktop views use the installed engine's user agent and an ephemeral session. Android uses a native WebView when AndroidX WebKit supports `MULTI_PROFILE` and `DELETE_BROWSING_DATA`. Each view gets a new randomly named profile before navigation. Android may write profile data to disk. Closing destroys the view, clears site data asynchronously and requests profile deletion. Chromium may defer deleting a loaded profile until the next process starts. The module retries deletion on its first browser initialization in that process. An unavailable isolated engine leaves direct document reads and host-provided external playback available.
 
 ## Platform capability matrix
 

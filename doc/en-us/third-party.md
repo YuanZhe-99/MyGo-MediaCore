@@ -27,6 +27,7 @@ The Android Kotlin bridges (`androidhost` and `download/transferhost`) link the 
 |---|---|---|---|
 | AndroidX Media3 (`media3-exoplayer`, `media3-ui`) | 1.5.1 | Apache-2.0 | Embedded `ExoPlayerView` video playback and track control |
 | AndroidX Window (`androidx.window:window`) | 1.4.0 | Apache-2.0 | Foldable `FoldingFeature` hinge posture observation |
+| AndroidX WebKit (`androidx.webkit:webkit`) | 1.14.0 | Apache-2.0 | Isolated WebView profiles for document reading and website playback |
 | ZXing Android Embedded / ZXing Core | 4.3.0 / 3.5.3 | Apache-2.0 | Camera QR code scanning for mTLS device pairing |
 
 Include the Apache-2.0 license and applicable upstream notices in Android binary distributions.

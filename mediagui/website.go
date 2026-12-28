@@ -2,25 +2,56 @@ package mediagui
 
 import (
 	"context"
+	_ "embed"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"runtime"
+	"strings"
 	"sync"
 
+	"github.com/YuanZhe-99/MyGo-MediaCore/androidhost"
 	"github.com/YuanZhe-99/MyGo-MediaCore/online/web"
 	"github.com/egoist/mygo"
 )
 
+//go:embed website_player.js
+var playerLayout string
+
+// playerScript passes only the trusted host selector as a JSON string to the layout code.
+func playerScript(selector string) string {
+	if strings.TrimSpace(selector) == "" {
+		return ""
+	}
+	quoted, _ := json.Marshal(selector)
+	return strings.Replace(playerLayout, "/*selector*/", string(quoted), 1)
+}
+
+// documentScript returns a synchronous reader for both desktop and Android engines.
+// A false result requests another DOM check. The final attempt always takes a snapshot.
+func documentScript(ctx context.Context) string {
+	selector, _ := json.Marshal(web.ReadySelector(ctx))
+	return `(force => {
+const selector=` + string(selector) + `;
+if (!force && selector && !document.querySelector(selector)) return false;
+const doc=document.documentElement.cloneNode(true);
+doc.querySelectorAll('script,style,input,textarea').forEach(node=>node.remove());
+const html=doc.outerHTML;
+return {html:html.length<=4194304?html:null,status:performance.getEntriesByType('navigation')[0]?.responseStatus||0};
+})`
+}
+
 // siteView pins the allowed origin before the first document commits. MyGo's
 // default untrusted origin is still empty during an initial HTTP redirect.
-func siteView(w *mygo.Window, target string, session *mygo.Session, filters ...*mygo.ContentRules) (*mygo.WebView, error) {
+func siteView(w *mygo.Window, target string, session *mygo.Session, script string, filters ...*mygo.ContentRules) (*mygo.WebView, error) {
 	origin, err := url.Parse(target)
 	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil {
 		return nil, web.ErrRestricted
 	}
 	// The system engine supplies its installed user agent and isolates the page from Go.
-	v, err := w.NewWebView(mygo.WebViewOptions{URL: target, Page: mygo.PageOptions{Untrusted: true, Session: session, ContentRules: filters}})
+	v, err := w.NewWebView(mygo.WebViewOptions{URL: target, Page: mygo.PageOptions{Untrusted: true, Session: session, ContentRules: filters, PreloadScript: script}})
 	if err != nil {
 		return nil, err
 	}
@@ -33,10 +64,11 @@ func siteView(w *mygo.Window, target string, session *mygo.Session, filters ...*
 	return v, nil
 }
 
-// NewPageRenderer bounds concurrent browser work for one profile. Returns nil without an isolated engine. Each page
-// has a fresh untrusted session. No page can call app methods or open popups.
+// NewPageRenderer bounds concurrent browser work for one profile. Desktop returns nil without an
+// isolated engine. Android checks availability before navigation. Each page has a fresh untrusted
+// session. No page can call app methods or open popups.
 func NewPageRenderer(w *mygo.Window) func(context.Context, string, []*http.Cookie) (string, string, int, error) {
-	if !browserAvailable(w) {
+	if runtime.GOOS != "android" && !browserAvailable(w) {
 		return nil
 	}
 	slots := make(chan struct{}, 2)
@@ -55,6 +87,9 @@ func NewPageRenderer(w *mygo.Window) func(context.Context, string, []*http.Cooki
 		u, err := url.Parse(raw)
 		if err != nil {
 			return "", "", 0, web.ErrRestricted
+		}
+		if runtime.GOOS == "android" {
+			return androidDocument(ctx, u, cookies)
 		}
 		filter, err := rules()
 		if err != nil {
@@ -78,7 +113,7 @@ func NewPageRenderer(w *mygo.Window) func(context.Context, string, []*http.Cooki
 			if ctx.Err() != nil {
 				return
 			}
-			view, err = siteView(w, raw, session, filter)
+			view, err = siteView(w, raw, session, "", filter)
 			if err != nil || view == nil {
 				return
 			}
@@ -105,11 +140,14 @@ func NewPageRenderer(w *mygo.Window) func(context.Context, string, []*http.Cooki
 		if err != nil || base.Scheme != "https" || base.Host != u.Host || base.User != nil {
 			return "", "", 0, web.ErrRestricted
 		}
-		// Read the rendered markup only. Exclude executable code and form values.
-		data, err := page.EvalContext(ctx, `const doc=document.documentElement.cloneNode(true);
-doc.querySelectorAll('script,style,input,textarea').forEach(node=>node.remove());
-const html=doc.outerHTML;
-return {html:html.length<=4194304?html:null,status:performance.getEntriesByType('navigation')[0]?.responseStatus||0}`)
+		// Ordinary reads take a single snapshot. Dynamic cards get at most 2.5 s.
+		data, err := page.EvalContext(ctx, `const read=`+documentScript(ctx)+`;
+for (let i=0; i<25; i++) {
+  const result=read(false);
+  if (result !== false) return result;
+  await new Promise(resolve=>setTimeout(resolve,100));
+}
+return read(true);`)
 		if err != nil || page.URL() != final {
 			return "", "", 0, web.ErrNetwork
 		}
@@ -123,19 +161,66 @@ return {html:html.length<=4194304?html:null,status:performance.getEntriesByType(
 	}
 }
 
+// androidDocument owns a detached native view until one snapshot, load failure or cancellation.
+func androidDocument(ctx context.Context, u *url.URL, cookies []*http.Cookie) (string, string, int, error) {
+	v, err := androidhost.NewSiteView()
+	if err != nil {
+		return "", "", 0, web.ErrNoRenderer
+	}
+	defer v.Close()
+	ready := make(chan androidhost.SiteDocument, 1)
+	sub := v.WatchPage(func(d androidhost.SiteDocument) {
+		select {
+		case ready <- d:
+		default:
+		}
+	})
+	defer sub.Close()
+	if ctx.Err() != nil {
+		return "", "", 0, ctx.Err()
+	}
+	if err := v.Load(u.String(), documentScript(ctx), true, documentCookies(u.EscapedPath(), cookies)); err != nil {
+		return "", "", 0, web.ErrNetwork
+	}
+	select {
+	case d := <-ready:
+		if d.Failed {
+			return "", "", 0, web.ErrNetwork
+		}
+		return d.HTML, d.Address, d.Status, nil
+	case <-ctx.Done():
+		return "", "", 0, ctx.Err()
+	}
+}
+
 // browserAvailable reports whether the native host can isolate a website from app storage.
 func browserAvailable(w *mygo.Window) bool {
-	return w != nil && (runtime.GOOS == "windows" || runtime.GOOS == "darwin") && mygo.WebViewAvailable()
+	return w != nil && (runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "linux") && mygo.WebViewAvailable()
 }
 
 // WebsitePlayer owns one UI-thread-only untrusted view. Its zero value is ready for use.
-type WebsitePlayer struct{ view *mygo.WebView }
+type WebsitePlayer struct {
+	// Selector identifies the unique player container to expand in place. Empty shows the whole page.
+	Selector string
+	view     *mygo.WebView
+	android  androidhost.SiteView
+	sub      io.Closer
+}
 
 // View returns the current surface for ui.WebView, or nil after Close or external handoff.
 func (p *WebsitePlayer) View() *mygo.WebView { return p.view }
 
+// AndroidView returns the isolated Android surface for ui.NativeView, or nil when inactive.
+func (p *WebsitePlayer) AndroidView() androidhost.SiteView { return p.android }
+
 // Close releases the view and its temporary store, invalidating late callbacks.
 func (p *WebsitePlayer) Close() {
+	if v := p.android; v != nil {
+		p.android = nil
+		_ = p.sub.Close()
+		p.sub = nil
+		_ = v.Close()
+	}
 	if v := p.view; v != nil {
 		p.view = nil
 		v.Destroy()
@@ -148,15 +233,36 @@ func NeedsWebsite(reason error) bool {
 }
 
 // Open hands a selected page to an isolated browser or, if unavailable, the system browser.
-// Call on the UI thread. A nil View after success means external playback. The host owns
+// Call on the UI thread. If both views are nil after success playback is external. The host owns
 // playback intent, authorization and cancellation. post schedules a callback on the UI thread.
 func (p *WebsitePlayer) Open(w *mygo.Window, client *web.Client, source, target string, open func(string) error, post func(func()), failed func(error)) error {
 	if !client.Enabled(source) || !client.AllowedPage(source, target) {
 		return web.ErrRestricted
 	}
 	p.Close()
+	script := playerScript(p.Selector)
+	if runtime.GOOS == "android" {
+		if v, err := androidhost.NewSiteView(); err == nil {
+			p.android = v
+			p.sub = v.WatchPage(func(d androidhost.SiteDocument) {
+				if d.Failed {
+					post(func() {
+						if p.android == v {
+							p.Close()
+							failed(web.ErrNetwork)
+						}
+					})
+				}
+			})
+			if err := v.Load(target, script, false, nil); err != nil {
+				p.Close()
+				return web.ErrNetwork
+			}
+			return nil
+		}
+	}
 	if browserAvailable(w) {
-		v, err := siteView(w, target, mygo.NewEphemeralSession())
+		v, err := siteView(w, target, mygo.NewEphemeralSession(), script)
 		if err == nil && v != nil {
 			p.view = v
 			v.Page().OnDidFailLoad(func(*mygo.LoadError) {

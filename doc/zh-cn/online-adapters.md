@@ -6,7 +6,11 @@
 
 `online/web` 不预置站点。宿主为每个稳定来源标识提供 `Site`，声明默认域名、是否允许修改、同站跳转、逻辑路径、页面渲染和资源主机规则。用 `New` 创建客户端，调用 `SetEnabled` 后通过 `Request` 执行可取消的 `Document` 读取。用 `SetDomain` 更换域名会撤销旧请求、Cookie、路径和分页会话，宿主需再次启用。直接请求只访问通过公网地址检查的 HTTPS 目标。封面与播放不带页面 Cookie。
 
-在创建客户端后、发起请求前设置 `mediagui.NewPageRenderer`。系统内核执行网页脚本并管理子资源。保留站点选择器、条目标识和本地偏好设置在宿主中。`Client.DirectStreams` 从已核对的详情页提取直接播放选项。`Client.ServeStream` 通过临时回环地址提供直接媒体和受支持的未加密播放列表，逐项检查目标。取消上下文会关闭中继。`mediagui.WebsitePlayer` 仅对需要站点播放器或浏览器检查的播放请求接管。宿主需在锁定、隐藏或退出时关闭视图。
+在创建客户端后、发起请求前设置 `mediagui.NewPageRenderer`。系统内核执行网页脚本并管理子资源。对于异步填充卡片的页面，宿主可以通过 `web.WithReadySelector` 指定要等待的元素。内核在原请求的时限内短暂等待。站点选择器、条目标识和偏好设置由宿主管理。`Client.DirectStreams` 从已核对的详情页提取直接播放选项。`Client.ServeStream` 通过临时回环地址提供直接媒体和受支持的未加密播放列表，逐项检查目标。取消上下文会关闭中继。
+
+将 `mediagui.WebsitePlayer.Selector` 设为宿主提供的可信播放器容器 CSS 选择器。内核原地放大唯一匹配的容器，保留脚本、控件和媒体会话。未匹配时仍可在原页面登录或完成验证。桌面端用 `ui.WebView` 挂载 `View()`，Android 用 `ui.NativeView` 挂载 `AndroidView()`。交给系统浏览器后两者均为空。锁定、隐藏或退出时关闭播放器。推荐条目使用宿主的原生导航。
+
+在 Android 上需要用户亲自验证时，通过 `mediagui.NewSiteVerification` 打开已批准的原地址，挂载 `View()`，仅在用户主动复查时调用 `Cookies()`。此操作需要 `GET_COOKIE_INFO`。将符合范围的记录交给原请求的 `Client.Verification` 回调，以重试结果判断页面是否可访问。取消或切到后台时关闭验证视图，丢弃未提交的记录。
 
 ## 选择需要的能力
 
