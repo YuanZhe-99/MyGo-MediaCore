@@ -26,12 +26,12 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）面向 **Windows、mac
 |---|---|---|
 | 模块当前发行标签 | v0.6.0 | Git 标签 / [version-history.md](version-history.md) |
 | Go | 1.27.5 | `go.mod` |
-| MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.17 | `go.mod` |
+| MyGo (`github.com/egoist/mygo`) | v1.0.0-beta.18 | `go.mod` |
 | MyGo-Helper (`github.com/YuanZhe-99/MyGo-Helper`) | v0.1.2 | `go.mod` |
 | MyGo-UI (`github.com/YuanZhe-99/MyGo-UI`) | v0.3.1 | `go.mod` |
 | MyGo-Network (`github.com/YuanZhe-99/MyGo-Network`) | v0.4.0 | `go.mod` |
 | SQLite 驱动 (`modernc.org/sqlite`) | v1.64.0 | `go.mod` |
-| fsnotify (`github.com/fsnotify/fsnotify`) | v1.8.0 | `go.mod` |
+| fsnotify (`github.com/fsnotify/fsnotify`) | v1.10.1 | `go.mod` |
 | EasyTier（桌面 `no_tun` 核心 / Android `libeasytier_ffi.so`） | v2.7.2 | `MyGo-Network/etcores`（`PinnedTag`）/ `tools/build_android_easytier.sh` |
 | FFmpeg（桌面端可选私有托管安装） | 9.1 | `ffmpegbin/ffmpegbin.go` (`DesktopVersion`) |
-| aria2（桌面端按需安装 / Android 内置 PIE） | 1.37.0-motrix.28 / 1.37.0 | `download/install.go` / `tools/build_android_aria2.sh` |
+| aria2（桌面端按需安装 / Android 内置 PIE） | 1.37.0-motrix.30 / 1.37.0 | `download/install.go` / `tools/build_android_aria2.sh` |

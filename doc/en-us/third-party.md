@@ -12,7 +12,7 @@ MyGo-MediaCore (`github.com/YuanZhe-99/MyGo-MediaCore`) is licensed under **AGPL
 | `github.com/YuanZhe-99/MyGo-Network` | MIT | Unified `4x4` `NodeID`, `mygo-netbridge/v1` App Network Assistant client, duplicate-mesh arbitration, on-demand EasyTier core cache, endpoint sanitization, overlay SOCKS5 dialing, and Android bridge helpers |
 | `github.com/YuanZhe-99/MyGo-Helper` | MIT | Atomic filesystem and authenticated local IPC utilities used transitively by `MyGo-Network` |
 | `modernc.org/sqlite` | BSD-3-Clause | Pure-Go SQLite engine backing `catalog.db`, `media.db`, and `userdata.db` |
-| `github.com/fsnotify/fsnotify` v1.8.0 | BSD-3-Clause | Direct dependency of `watcher` for filesystem notifications |
+| `github.com/fsnotify/fsnotify` v1.10.1 | BSD-3-Clause | Direct dependency of `watcher` for filesystem notifications |
 | `github.com/ulikunitz/xz` | BSD-3-Clause | Pure-Go `.tar.xz` decompression for optional Linux managed FFmpeg archives |
 | `golang.org/x/sys`, `golang.org/x/text`, Go standard library | BSD-3-Clause | OS syscalls (atomic renames, file locks) and Unicode normalization |
 | `golang.org/x/net`, `golang.org/x/image` | BSD-3-Clause | HTML parsing, public suffixes and image decoding. Retain copyright, license conditions and disclaimer. |
@@ -25,10 +25,10 @@ The Android Kotlin bridges (`androidhost` and `download/transferhost`) link the 
 
 | Component | Version | License | Purpose |
 |---|---|---|---|
-| AndroidX Media3 (`media3-exoplayer`, `media3-ui`) | 1.5.1 | Apache-2.0 | Embedded `ExoPlayerView` video playback and track control |
-| AndroidX Window (`androidx.window:window`) | 1.4.0 | Apache-2.0 | Foldable `FoldingFeature` hinge posture observation |
-| AndroidX WebKit (`androidx.webkit:webkit`) | 1.14.0 | Apache-2.0 | Isolated WebView profiles for document reading and website playback |
-| ZXing Android Embedded / ZXing Core | 4.3.0 / 3.5.3 | Apache-2.0 | Camera QR code scanning for mTLS device pairing |
+| AndroidX Media3 (`media3-exoplayer`, `media3-ui`) | 1.11.2 | Apache-2.0 | Embedded `ExoPlayerView` video playback and track control |
+| AndroidX Window (`androidx.window:window`) | 1.5.1 | Apache-2.0 | Foldable `FoldingFeature` hinge posture observation |
+| AndroidX WebKit (`androidx.webkit:webkit`) | 1.18.0 | Apache-2.0 | Isolated WebView profiles for document reading and website playback |
+| ZXing Android Embedded / ZXing Core | 4.3.0 / 3.6.0 | Apache-2.0 | Camera QR code scanning for mTLS device pairing |
 
 Include the Apache-2.0 license and applicable upstream notices in Android binary distributions.
 
@@ -38,6 +38,6 @@ External media and download engines execute strictly as **separate child process
 
 - **FFmpeg & FFprobe (`ffmpegbin`)**: Probed at runtime from custom paths, `<dataDir>/bin`, bundles, `PATH`, or OS package managers. Only when a desktop user explicitly triggers managed installation (`ffmpegbin.Install` / `Node.InstallManagedFFmpeg`) does the node download pinned, SHA-256-verified **GPL-3.0** FFmpeg `9.1` archives directly from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (Windows and Linux) or [Martin Riedl FFmpeg Builds](https://ffmpeg.martin-riedl.de/) (macOS) into the user's private `<dataDir>/bin`. No FFmpeg binary is committed to this repository or bundled in desktop releases.
 - **aria2 ([download engine](downloads.md))**: Runs as an independent child process (`aria2c`).
-  - **Desktop**: No binary or tracker list is bundled in this repository. On explicit user request, `download.Install` downloads the standalone [Motrix aria2 build](https://github.com/motrixapp/aria2/releases/tag/v1.37.0-motrix.28) (`1.37.0-motrix.28`) into `<dataDir>/bin`, and `download.RefreshTrackers` reads `ngosang/trackerslist` over HTTPS.
+  - **Desktop**: No binary or tracker list is bundled in this repository. On explicit user request, `download.Install` downloads the standalone [Motrix aria2 build](https://github.com/motrixapp/aria2/releases/tag/v1.37.0-motrix.30) (`1.37.0-motrix.30`) into `<dataDir>/bin`, and `download.RefreshTrackers` reads `ngosang/trackerslist` over HTTPS.
   - **Android unified build**: `tools/build_android_aria2.sh` builds `aria2 1.37.0` (**GPL-2.0-or-later** with OpenSSL linking exceptions in individual source files) linked against `OpenSSL 3.5.10` (**Apache-2.0**) and `zlib 1.3.1` (**zlib**) into `libaria2c.so`. Redistributors shipping Android packages must include all notices, exception texts, build scripts, and complete corresponding source for those separate programs. See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) for full details.
 - **EasyTier (`MyGo-Network/etcores` & `tools/build_android_easytier.sh`)**: Official [EasyTier v2.7.2](https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2) (**LGPL-3.0-or-later**). On desktop, `easytier-core` and `easytier-cli` run strictly as separate child processes downloaded on demand with SHA-256 verification into the shared per-user MyGo core cache only when an enabled standalone profile is not covered by `EasyTier MyGo`. On Android, `tools/build_android_easytier.sh` builds the 16 KB-aligned `libeasytier_ffi.so` shared library loaded via `dlopen`; no binary is committed to this repository, and Android redistributors must preserve EasyTier's LGPL-3.0-or-later notices and provide complete corresponding source and build scripts.

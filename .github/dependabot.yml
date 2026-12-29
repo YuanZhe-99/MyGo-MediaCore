@@ -8,3 +8,11 @@ updates:
       actions:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        patterns: ["*"]

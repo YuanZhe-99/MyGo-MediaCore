@@ -49,7 +49,7 @@ MyGo-MediaCore 提供统一的传输与委派下载服务（涵盖 `download`、
 本地下载执行层严格实施暂存隔离、强校验断点续传与外部进程边界：
 
 - **托管 RPC 与 HTTP 直链**：私有托管 `aria2c` 每次启动均生成全新的随机 RPC 密钥并绑定临时 IPv4 回环端口（在 Windows 上自动隐藏控制台窗口）。HTTP 直链在每次连接与重定向时都会校验目标地址，且仅在响应具备强校验标识（`ETag` / `If-Range`）时才允许断点续传；若上游资源的强 `ETag` 发生变化，当前分段请求会立即中止，下次重试前自动丢弃过期的临时分片与控制文件并重新拉取完整新文件。
-- **桌面引擎查找与按需私有安装**：`download.FindEngine` 依次探测用户自定义路径、`<dataDir>/bin/aria2c`、应用随包目录、常见 macOS/Linux 包管理前缀（`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/opt/local/bin`）以及系统 `PATH`。`download.Install` 仅在用户显式触发时下载固定版本的 Motrix `aria2` 归档（`1.37.0-motrix.28`），在落盘前同时校验压缩包 SHA-256 摘要与解压后 PE/Mach-O/ELF 可执行文件头架构。
+- **桌面引擎查找与按需私有安装**：`download.FindEngine` 依次探测用户自定义路径、`<dataDir>/bin/aria2c`、应用随包目录、常见 macOS/Linux 包管理前缀（`/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/opt/local/bin`）以及系统 `PATH`。`download.Install` 仅在用户显式触发时下载固定版本的 Motrix `aria2` 归档（`1.37.0-motrix.30`），在落盘前同时校验压缩包 SHA-256 摘要与解压后 PE/Mach-O/ELF 可执行文件头架构。
 - **外部 RPC 边界**：配置外部 `aria2` RPC 地址后，仅由该设备本机提交的本地任务会发往该外部服务器存储（RPC 密钥保存在 `platform.SecretStore` 中）；来自已配对节点的委派任务始终使用接收端自己的托管引擎或 HTTP 直链回退执行。
 - **BitTorrent 隔离与做种上限**：托管 BT 任务先获取并核验元数据信息哈希与相对文件名，剥离 Web Seed，关闭直接 DHT、对端交换（PEX）与本地对端发现（LPD），并通过本机回环桥接器发起 Tracker 通告。私有种子仅访问自带 Tracker；公开种群可在用户显式触发时调用 `download.RefreshTrackers` 通过 HTTPS 从 `ngosang/trackerslist` 更新 Tracker 列表。并发任务数范围为 `1–8`，单任务连接数上限为 `10–200`，限速设为 `0` 表示不限速；做种默认关闭，可选档位为 `15`、`60`、`180` 分钟或分享率 `0.5`、`1`、`2`，先达到任一条件即自动停止。
 - **`.owner` 暂存归属核验与零覆盖入库**：下载中的临时文件隔离在扫描目录之外的隐藏暂存区（`domain.Hidden("staging")`）。每个任务子目录都写入绑定设备、媒体库、根目录与任务 ID 的 `.owner` 归属文件：中断任务仅在校验归属有效时才允许续传，入库与清理流程绝不触碰无法证明归属的既有目录。完成下载准备入库前，节点会再次核验媒体库授权与挂载健康状态，严禁覆盖任何已有目标文件，并在做种未结束前通过硬链接维持暂存文件引用。

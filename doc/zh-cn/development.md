@@ -5,7 +5,7 @@
 ## 前置条件
 
 - **Go `1.27.5`**（与 `go.mod` 保持一致）。
-- **MyGo `v1.0.0-beta.17`**（已在 `go.mod` 中声明为 `tool` 依赖，通过 `go tool mygo` 直接调用）。
+- **MyGo `v1.0.0-beta.18`**（已在 `go.mod` 中声明为 `tool` 依赖，通过 `go tool mygo` 直接调用）。
 - **MyGo-UI `v0.3.1`**、**MyGo-Network `v0.4.0`** 与 **MyGo-Helper `v0.1.2`**（由 `go.mod` 自动解析）。
 - **支持 CGO 的 C 工具链**：用于运行 `go test -race`（支持 `linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64` 与 `windows/amd64`）。若当前开发主机架构暂不支持 Go 原生竞态检测（如 `windows/arm64`），请在启用 CGO 的 Linux 环境（如 WSL2）或 CI 运行器上执行 `-race`。
 - **可选外部媒体与下载工具**：用于实测实时转码、编码器探测及托管 RPC 下载流程的 `ffmpeg` / `ffprobe` 与 `aria2c`。
@@ -56,6 +56,8 @@ go tool mygo i18n check -generated
 
 ## 持续集成与发布验证
 
+Dependabot 每周检查 GitHub Actions 和 Go 模块。更新 MyGo 时，用 `go tool mygo migrate-ui .` 预览迁移建议，并在合并前验证实际界面行为。
+
 `CI` 检查拉取请求、推送到 `main` 的提交和手动运行。`Result` 按变更分类检查各任务的结果。普通文档改动可跳过平台任务。基准不明、修改版本历史或手动检查时运行完整矩阵。`GOWORK=off` 隔离当前模块。CI 执行 `python3 -B -m unittest discover -s .github/scripts`，并使用经过摘要校验的 actionlint 检查工作流语法。
 
 手动运行 `Release` 可预览发布结果，无需正式签名密钥，也不会公开版本。修改交付脚本的拉取请求同样会生成预览。仅推送附注标签 `vX.Y.Z` 才能发布。先推送提交，等待 `main` 的完整 CI 通过，再推送标签。预检核对同一提交、版本号和两种语言的版本历史。发布时检查远端草稿和公开后的文件，不覆盖有冲突的草稿或已公开版本。可在 `release-preview` 产物中查看双语页面。
@@ -70,4 +72,6 @@ go tool mygo i18n check -generated
 
 自建机应使用隔离的一次性环境，仅对受信任的工作流开放。在系统、架构及 `self-hosted` 标签外，测试机使用 `mygo-native`，签名机使用 `mygo-release`，独立的 Linux ARM64 实验任务使用 `mygo-apple-lab`。仅靠标签无法限制访问。注册前需配置访问控制，来自外部的拉取请求继续使用托管环境。
 
-`MYGO_MACOS_UNDER_LINUX` 默认 `off`。`manual` 允许在 `main` 手动试验，`shadow` 还会随 `main` 推送并行运行。实验先执行无需 Apple SDK 的 Darwin 交叉编译。只有在授权条件满足、独立 Linux 运行器已部署适配程序并设置 `MYGO_APPLE_LAB_APPROVED=true` 时，才执行 `/opt/mygo-lab/bin/macos-under-linux`，传入 `--source`、`--output`、`--commit`。发布流程不读取实验产物，仍须通过原生检查。
+在 `main` 手动运行 **macOS under Linux** 时，选择 `hosted-arm64` 或 `hosted-x64` 即可在 GitHub 托管机器上检查一次，无需开启常驻实验。工作流使用 `CGO_ENABLED=0` 交叉编译 Darwin ARM64 / x86_64，链接 `./config`，再用固定版本的 [owngoal 验证器](https://github.com/owngoal-dev/xcodebuild-linux-action-arm64/tree/v1.3.0/actions/verify) 核对 Mach-O 架构。编译用时见任务摘要，环境准备和验证用时见对应步骤。该路径不使用 Apple SDK、客体系统或签名密钥，也不上传发布文件。
+
+`configured` 遵循 `MYGO_MACOS_UNDER_LINUX`。默认 `off` 关闭这条路径，`manual` 允许手动运行，`shadow` 还会随 `main` 推送并行运行。只有另行授权的独立一次性 Linux ARM64 运行器设置 `MYGO_APPLE_LAB_APPROVED=true` 后才可启动客体。默认的 `adapter` 驱动向 `/opt/mygo-lab/bin/macos-under-linux` 传入 `--source`、`--output` 和 `--commit`。使用 `MYGO_APPLE_LAB_DRIVER=idroid` 时，将 v1.3.0 启动脚本置于 `/opt/mygo-lab/bin/run-xcodebuild-linux.sh`，并预置隔离的 `/opt/mygo-lab/guest/root` 和配套的 `/opt/mygo-lab/guest/build-ikernel/ikernel`。脚本校验启动文件摘要，独占客体，并要求 `TestNormalizeSyncDeleteRecoveryDays` 实际通过。部署前须核实适用的 Apple 授权，任务结束后销毁运行器。原生 macOS 检查和发布签名保持独立。

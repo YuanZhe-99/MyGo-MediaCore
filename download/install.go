@@ -23,18 +23,18 @@ import (
 )
 
 // DesktopVersion pins the standalone release, independently of the host application's version.
-const DesktopVersion = "1.37.0-motrix.28"
+const DesktopVersion = "1.37.0-motrix.30"
 
 // artifact describes one upstream archive and its expected digest.
 type artifact struct{ suffix, sha string }
 
 var releases = map[string]artifact{
-	"windows/arm64": {"win32-arm64.zip", "2436c89f061aac48bd22b1361b1c0fe741ad2488cd08bab2ec832dcbd35243ec"},
-	"windows/amd64": {"win32-x64.zip", "05d1116cb253eef51f1b5b3c8e98d47aed2ed299495114ab68e130855cffe7f6"},
-	"linux/arm64":   {"linux-arm64.tar.gz", "2b67269740ee61b86a14f5aec21b85024a3d4fe543549cc774accd5c52322fd8"},
-	"linux/amd64":   {"linux-x64.tar.gz", "b7a15e35309e59b26a4d36dd8d35d21dab407f4a5e5bbc55254ddbe2769fc3e9"},
-	"darwin/arm64":  {"darwin-arm64.tar.gz", "6b80f9ac0b8b2b4a328985848ed8ca520be1716d52f7286981c1c5d8765699ea"},
-	"darwin/amd64":  {"darwin-x64.tar.gz", "ef0abfc7e6cfce64053b10c15deb3422656169f3736c02766a3a10a5e514eeb2"},
+	"windows/arm64": {"win32-arm64.zip", "0179ee9f958910780510696f11aa651a22a70a811c214c6b55f8842f4c076363"},
+	"windows/amd64": {"win32-x64.zip", "50c075d2c222e7d27bd3a6b48fcd8ac6cb057a1c3ddf51790c20858f33a0f5ab"},
+	"linux/arm64":   {"linux-arm64.tar.gz", "3b497c700dd78897841d37791173eedd0a9d26bc586237bf56dc1dcf4b3f1761"},
+	"linux/amd64":   {"linux-x64.tar.gz", "0cbceba00c620535f856cbaadcd9bc321e801b91732484af7eac6b971a270a22"},
+	"darwin/arm64":  {"darwin-arm64.tar.gz", "2859fc9aec98dcf3e811bf90f2ce53ba0bc3244dc44b7ca2914f7504fa89e218"},
+	"darwin/amd64":  {"darwin-x64.tar.gz", "218c13b07f12f43b3abe1b94cfe913523e01848a8647a778b4ff432e479edc7f"},
 }
 
 // executableName gives the platform leaf of the independently managed process.

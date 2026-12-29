@@ -2,15 +2,15 @@
 
 MyGo (MIT), modernc.org/sqlite (BSD-3-Clause). Go and its standard library are distributed under the BSD 3-Clause license. The maintenance skill comes from MyGo. The documentation checker is adapted from the maintainer's own implementation.
 
-[golang.org/x/net](https://github.com/golang/net/blob/v0.63.0/LICENSE) and [golang.org/x/image](https://github.com/golang/image/blob/v0.49.0/LICENSE) are distributed under BSD-3-Clause. Copyright 2009 The Go Authors. Retain their copyright, license conditions and disclaimer in source and binary distributions.
+[golang.org/x/net](https://github.com/golang/net/blob/v0.65.0/LICENSE) and [golang.org/x/image](https://github.com/golang/image/blob/v0.49.0/LICENSE) are distributed under BSD-3-Clause. Copyright 2009 The Go Authors. Retain their copyright, license conditions and disclaimer in source and binary distributions.
 
-The reusable media implementation by YuanZhe-99 remains under AGPL-3.0-only. AndroidX Media3 1.5.1, AndroidX Window 1.4.0, AndroidX WebKit 1.14.0, ZXing Android Embedded 4.3.0 and ZXing Core 3.5.3 use [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). Redistributors must include the license and applicable notices. FFmpeg and ffprobe are external runtime tools.
+The reusable media implementation by YuanZhe-99 remains under AGPL-3.0-only. AndroidX Media3 1.11.2, AndroidX Window 1.5.1, AndroidX WebKit 1.18.0, ZXing Android Embedded 4.3.0 and ZXing Core 3.6.0 use [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). Redistributors must include the license and applicable notices. FFmpeg and ffprobe are external runtime tools.
 
 ## Optional download programs
 
 [aria2 1.37.0](https://github.com/aria2/aria2/releases/tag/release-1.37.0) is an independent executable by Tatsuhiro Tsujikawa and contributors. Its source is licensed GPL-2.0-or-later, with OpenSSL linking exceptions as stated in the individual source files. The Android build links [OpenSSL 3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) under Apache-2.0 and [zlib 1.3.1](https://github.com/madler/zlib/releases/tag/v1.3.1) under the zlib license. Preserve the copyright, license and exception texts and make complete corresponding source with build scripts available alongside binary distributions. See `tools/build_android_aria2.sh` for archive digests and build flags. No prebuilt engine is committed here.
 
-Desktop installation downloads a separate [Motrix aria2 build](https://github.com/motrixapp/aria2/releases/tag/v1.37.0-motrix.28) at the user's request. An optional refresh reads [ngosang/trackerslist](https://github.com/ngosang/trackerslist) over HTTPS. No tracker list archive is bundled.
+Desktop installation downloads a separate [Motrix aria2 build](https://github.com/motrixapp/aria2/releases/tag/v1.37.0-motrix.30) at the user's request. An optional refresh reads [ngosang/trackerslist](https://github.com/ngosang/trackerslist) over HTTPS. No tracker list archive is bundled.
 
 Optional desktop FFmpeg installation (`ffmpegbin.Install`) downloads separate checksum-verified GPL-3.0 FFmpeg 9.1 executables at the user's explicit request from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (Windows/Linux) and [Martin Riedl FFmpeg Builds](https://ffmpeg.martin-riedl.de/) (macOS) into the user's private `<dataDir>/bin`. No FFmpeg binary is bundled or redistributed in desktop releases. Archive decompression for `.tar.xz` uses `github.com/ulikunitz/xz` (BSD-3-Clause).
 
@@ -98,7 +98,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## fsnotify
 
-The `watcher` package directly depends on `github.com/fsnotify/fsnotify` v1.8.0 (BSD-3-Clause) for filesystem events. The following text is from its `LICENSE` file.
+The `watcher` package directly depends on `github.com/fsnotify/fsnotify` v1.10.1 (BSD-3-Clause) for filesystem events. The following text is from its `LICENSE` file.
 
 ```text
 Copyright © 2012 The Go Authors. All rights reserved.
