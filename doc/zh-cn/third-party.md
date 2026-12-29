@@ -9,13 +9,13 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）采用 **AGPL-3.0-only
 | `github.com/YuanZhe-99/MyGo-MediaCore` | AGPL-3.0-only | 三库存储、扫描整理、串流播放、mTLS 对等网络、双向同步、多节点备份、AV1 优化、下载服务、可复用 UI 面板与移动端桥接 |
 | `github.com/egoist/mygo` | MIT | 原生跨平台 UI 运行时、系统凭据存储抽象及构建与原生绑定工具链 |
 | `github.com/YuanZhe-99/MyGo-UI` | MIT | 窗口级响应式辅助工具与滚动位置注册表（`mediagui`） |
-| `github.com/YuanZhe-99/MyGo-Network` | MIT | 统一 `4x4` `NodeID`、`mygo-netbridge/v1` 应用网络助手客户端、去重仲裁、按需 EasyTier 核心缓存、端点净化、覆盖网 SOCKS5 拨号与 Android 桥接辅助 |
-| `github.com/YuanZhe-99/MyGo-Helper` | MIT | 由 `MyGo-Network` 传递使用的原子文件系统与认证本机 IPC 工具 |
+| `github.com/YuanZhe-99/MyGo-Network` | MIT | 统一 `4x4` `NodeID`、`mygo-netbridge/v1` App 组网助手客户端、去重仲裁、按需 EasyTier 核心缓存、端点净化、覆盖网 SOCKS5 拨号与 Android 桥接辅助 |
+| `github.com/YuanZhe-99/MyGo-Helper` | MIT | 原子文件系统与认证本机 IPC 工具，由 `MyGo-Network` 使用，本模块的组网助手桥接测试也会直接调用（`localipc`） |
 | `modernc.org/sqlite` | BSD-3-Clause | 支撑 `catalog.db`、`media.db` 与 `userdata.db` 的纯 Go SQLite 驱动 |
 | `github.com/fsnotify/fsnotify` v1.10.1 | BSD-3-Clause | `watcher` 直接依赖，用于接收文件系统事件 |
 | `github.com/ulikunitz/xz` | BSD-3-Clause | 用于 Linux 桌面端按需解压托管 FFmpeg `.tar.xz` 归档的纯 Go 解压库 |
 | `golang.org/x/sys`、`golang.org/x/text`、Go 标准库 | BSD-3-Clause | 底层系统调用（原子防覆盖重命名、内核文件锁）与 Unicode 规范化处理 |
-| `golang.org/x/net`, `golang.org/x/image` | BSD-3-Clause | HTML 解析、公共后缀和图片格式检查，分发时保留版权、许可条件与免责声明。 |
+| `golang.org/x/net`、`golang.org/x/image` | BSD-3-Clause | 为 `online/web` 提供 HTML 解析与公共后缀判断，并用于 WebP 图片解码 |
 
 分发源码或二进制产物时，请完整保留上述 MIT 与 BSD-3-Clause 版权声明及免责声明。
 
@@ -25,12 +25,12 @@ Android Kotlin 桥接模块（`androidhost` 与 `download/transferhost`）链接
 
 | 组件名称 | 版本 | 许可证 | 用途说明 |
 |---|---|---|---|
-| AndroidX Media3 (`media3-exoplayer`, `media3-ui`) | 1.11.2 | Apache-2.0 | 内嵌 `ExoPlayerView` 原生视频渲染与音轨/字幕控制 |
+| AndroidX Media3 (`media3-exoplayer`, `media3-exoplayer-hls`, `media3-ui`) | 1.11.2 | Apache-2.0 | 内嵌 `ExoPlayerView` 原生视频渲染、HLS 流播放与音轨/字幕控制 |
 | AndroidX Window (`androidx.window:window`) | 1.5.1 | Apache-2.0 | 折叠屏 `FoldingFeature` 铰链姿态实时监听 |
-| AndroidX WebKit (`androidx.webkit:webkit`) | 1.18.0 | Apache-2.0 | 使用独立 WebView 配置读取文档和播放网站视频 |
+| AndroidX WebKit (`androidx.webkit:webkit`) | 1.18.0 | Apache-2.0 | 为 `androidhost.SiteView` 提供一次性隔离 WebView 配置，用于读取文档与内嵌网站播放 |
 | ZXing Android Embedded / ZXing Core | 4.3.0 / 3.6.0 | Apache-2.0 | 用于双向 TLS 设备配对的相机二维码扫描 |
 
-分发 Android 二进制产物时须随附 Apache-2.0 许可证文本及适用的上游声明。
+分发 Android 二进制产物时须随附 Apache-2.0 许可证文本及适用的上游声明。桌面端构建不会编译或链接这些 Android 库；桌面网站视图使用操作系统自带的内核（WebView2、WKWebView 或 WebKitGTK 6.0）。
 
 ## 可选独立外部运行时程序
 

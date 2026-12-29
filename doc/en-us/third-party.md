@@ -10,12 +10,12 @@ MyGo-MediaCore (`github.com/YuanZhe-99/MyGo-MediaCore`) is licensed under **AGPL
 | `github.com/egoist/mygo` | MIT | Native cross-platform UI runtime, OS secret store abstraction, and build/native binding toolchain |
 | `github.com/YuanZhe-99/MyGo-UI` | MIT | Window-local reactive helpers and scroll-position registry (`mediagui`) |
 | `github.com/YuanZhe-99/MyGo-Network` | MIT | Unified `4x4` `NodeID`, `mygo-netbridge/v1` App Network Assistant client, duplicate-mesh arbitration, on-demand EasyTier core cache, endpoint sanitization, overlay SOCKS5 dialing, and Android bridge helpers |
-| `github.com/YuanZhe-99/MyGo-Helper` | MIT | Atomic filesystem and authenticated local IPC utilities used transitively by `MyGo-Network` |
+| `github.com/YuanZhe-99/MyGo-Helper` | MIT | Atomic filesystem and authenticated local IPC utilities used by `MyGo-Network` and by this module's assistant-bridge tests (`localipc`) |
 | `modernc.org/sqlite` | BSD-3-Clause | Pure-Go SQLite engine backing `catalog.db`, `media.db`, and `userdata.db` |
 | `github.com/fsnotify/fsnotify` v1.10.1 | BSD-3-Clause | Direct dependency of `watcher` for filesystem notifications |
 | `github.com/ulikunitz/xz` | BSD-3-Clause | Pure-Go `.tar.xz` decompression for optional Linux managed FFmpeg archives |
 | `golang.org/x/sys`, `golang.org/x/text`, Go standard library | BSD-3-Clause | OS syscalls (atomic renames, file locks) and Unicode normalization |
-| `golang.org/x/net`, `golang.org/x/image` | BSD-3-Clause | HTML parsing, public suffixes and image decoding. Retain copyright, license conditions and disclaimer. |
+| `golang.org/x/net`, `golang.org/x/image` | BSD-3-Clause | HTML parsing and public suffixes for `online/web`, and WebP image decoding |
 
 Preserve all MIT and BSD-3-Clause copyright notices and disclaimers when redistributing source or binaries.
 
@@ -25,12 +25,12 @@ The Android Kotlin bridges (`androidhost` and `download/transferhost`) link the 
 
 | Component | Version | License | Purpose |
 |---|---|---|---|
-| AndroidX Media3 (`media3-exoplayer`, `media3-ui`) | 1.11.2 | Apache-2.0 | Embedded `ExoPlayerView` video playback and track control |
+| AndroidX Media3 (`media3-exoplayer`, `media3-exoplayer-hls`, `media3-ui`) | 1.11.2 | Apache-2.0 | Embedded `ExoPlayerView` video playback, HLS streams, and track control |
 | AndroidX Window (`androidx.window:window`) | 1.5.1 | Apache-2.0 | Foldable `FoldingFeature` hinge posture observation |
-| AndroidX WebKit (`androidx.webkit:webkit`) | 1.18.0 | Apache-2.0 | Isolated WebView profiles for document reading and website playback |
+| AndroidX WebKit (`androidx.webkit:webkit`) | 1.18.0 | Apache-2.0 | Single-use isolated WebView profiles (`androidhost.SiteView`) for document reading and embedded website playback |
 | ZXing Android Embedded / ZXing Core | 4.3.0 / 3.6.0 | Apache-2.0 | Camera QR code scanning for mTLS device pairing |
 
-Include the Apache-2.0 license and applicable upstream notices in Android binary distributions.
+Include the Apache-2.0 license and applicable upstream notices in Android binary distributions. Desktop builds do not compile or link these Android libraries; desktop website views use the operating system's own engine (WebView2, WKWebView, or WebKitGTK 6.0).
 
 ## Optional external runtime programs
 

@@ -1,25 +1,27 @@
 # User Guide
 
-This guide walks host application developers and headless node operators through integrating `github.com/YuanZhe-99/MyGo-MediaCore`, configuring process policy, managing local media libraries, serving loopback and peer playback streams, probing and running permanent AV1 optimization, pairing devices over mutual TLS 1.3, mounting download UI panels, and wiring Android native services.
+This guide shows host application developers and headless node operators how to wire `github.com/YuanZhe-99/MyGo-MediaCore` into a host, step by step. Each section covers one task: initializing the process, managing libraries, serving the loopback API and playback, running managed FFmpeg and AV1 optimization, pairing and synchronizing devices, mounting download panels, adding optional online sources and website playback, coordinating independent viewers, wiring Android services, and upgrading safely. Code snippets are fragments: they assume a surrounding function that returns `error` and variables such as `ctx`, `dataDir` and `node` from earlier steps.
 
-`online/web` isolates website sessions and playback relays without GUI dependencies. Hosts can integrate `mediagui.NewPageRenderer`, `mediagui.WebsitePlayer` and Android’s `mediagui.NewSiteVerification` as described in [online adapters](online-adapters.md).
+For system boundaries and invariants read [architecture](architecture.md). Package responsibilities are listed in the [function index](functions/INDEX.md), and per-platform mechanisms and limits are in [platform notes](platform-notes.md).
 
-## 1. Installation and Host Initialization
+## 1. Install and Initialize a Host
 
-Add `MyGo-MediaCore` to your Go `1.27.5+` module:
+Add the module to a Go `1.27.5+` module:
 
 ```bash
 go get github.com/YuanZhe-99/MyGo-MediaCore@v0.6.0
 ```
 
-Every process embedding `MyGo-MediaCore` follows a strict four-step startup order so persisted IDs, SQLite databases, and peer listeners remain consistent:
+The module builds against MyGo `v1.0.0-beta.18`, MyGo-UI `v0.3.1`, MyGo-Network `v0.4.0`, MyGo-Helper `v0.1.2` and `modernc.org/sqlite` `v1.64.0`. The headless node, storage and transfer packages never import `mediagui` or MyGo-UI, and `storage`, `download`, `online`, `online/web` and `watchparty` do not depend on MyGo at all. Reactive views live in `mediagui`; Android services live in the `androidhost` and `download/transferhost` native modules.
 
-1. **Freeze process policy (`domain.Install`)**: Call `domain.Install(spec)` once before `core.Open` or any call to `domain.Current()`. Changing `WorkHashPrefix`, `RootHashPrefix`, `Scheme`, `PairPrefix`, or `BundleMagic` on an existing installation would split deterministic IDs or reject existing root markers and backup bundles. If your host registers external metadata adapters, call `fetchcore.InstallCatalog(catalog)` during the same startup phase; by default, only local NFO and poster sidecars are enabled.
-2. **Acquire the data-directory lock (`platform.LockDataDir`)**: Prevents a desktop GUI instance and a `--headless` daemon from opening the same SQLite WAL files or peer port concurrently.
-3. **Open the node (`core.Open`)**: Loads or generates `node.json`, verifies or rolls back any interrupted schema upgrade (`db/.schema-upgrading`), opens `catalog.db`, `media.db`, and `userdata.db`, reconciles stale tasks and file-safety journals, prunes excess `upgrade-backup-*` snapshots beyond `updater.DefaultMaxBackups` (`7`), and starts background file watching and peer listeners when enabled.
-4. **Attach OS credentials, start overlay networking, and start downloads**: Connect `platform.NewSecretStore("")` via `node.SetSecretStore(&secrets)`, invoke `node.StartNetwork(core.NetworkOptions{})` after Android native bridges (if any) are registered, and invoke `node.Downloads.Start` once credentials are ready.
+### Startup Order
 
-For an initially hidden app use `core.OpenWithForeground(ctx, dir, clock, false)`. `core.Open` assumes foreground operation, suitable for headless nodes. Forward visibility changes to `node.SetForeground`. Keep `NetworkOptions.InitialForeground` consistent if supplied. Schedule routine work with `RunBackgroundWork` or use `BackgroundWorkContext` and defer its cancel function. `RunNodeTask` tracks lifecycle work through shutdown. Callbacks must honor cancellation and must never wait for `Close`.
+Every process that embeds the module follows the same four steps so persisted IDs, SQLite databases and peer listeners stay consistent:
+
+1. **Freeze process policy (`domain.Install`)**: Call `domain.Install(spec)` once before `core.Open` or any call to `domain.Current()`. Start from `domain.Default()`, which describes a file-only library with no catalog matcher, and supply the host's naming, `Parse`/`ParsePath` callbacks and storage conventions. Never change `WorkHashPrefix`, `RootHashPrefix`, `Scheme`, `PairPrefix` or `BundleMagic` for an existing installation: doing so splits deterministic IDs and rejects existing root markers and backup bundles. A host that registers external metadata adapters calls `fetchcore.InstallCatalog(catalog)` in the same phase, before the first node opens. Without a catalog, only local NFO and poster sidecars are read.
+2. **Lock the data directory (`platform.LockDataDir`)**: The lock on `<dataDir>/media.instance.lock` prevents a desktop GUI and a `--headless` daemon from opening the same SQLite WAL files or peer listener. It returns `platform.ErrInstanceAlreadyRunning` while another live process holds it. The kernel releases the lock if the process crashes.
+3. **Open the node (`core.Open`)**: Loads or creates `node.json`, applies a staged database restore, rolls back an interrupted schema upgrade (`db/.schema-upgrading`), opens `catalog.db`, `media.db` and `userdata.db`, reconciles stale tasks and file-safety journals, prunes `upgrade-backup-*` snapshots beyond `updater.DefaultMaxBackups` (`7`), and starts file watching and peer listeners when enabled.
+4. **Attach credentials, networking and downloads**: Pass `platform.NewSecretStore("")` to `node.SetSecretStore`, call `node.StartNetwork` after any Android native bridges are registered, then call `node.Downloads.Start` once credentials and native services are ready.
 
 ```go
 spec := domain.Default()
@@ -52,17 +54,23 @@ if err := node.Downloads.Start(ctx, "Downloads", func() (string, string) {
 }
 ```
 
+`NewSecretStore` does not contact the OS backend. Call `secrets.IsAvailable()` once at startup to learn whether macOS Keychain, Windows Credential Manager, Linux Secret Service or Android Keystore responds; headless Linux without a Secret Service reports `false`. Unset `NetworkOptions` naming fields default to `domain.Current()`. The `Downloads.Start` arguments are a localized name for device storage and a thread-safe provider of generic notification copy.
+
+### Visibility and Background Work
+
+`core.Open` assumes foreground operation, which suits headless nodes. A GUI that starts hidden uses `core.OpenWithForeground(ctx, dataDir, nil, false)` so no watcher, periodic synchronization or advertising starts before the first window appears. Forward later visibility changes to `node.SetForeground`, and keep `NetworkOptions.InitialForeground` consistent if you set it.
+
+Schedule routine work with `node.RunBackgroundWork`, or obtain a context from `node.BackgroundWorkContext` and defer its cancel function. Hiding the app cancels routine work immediately. `node.RunNodeTask` tracks lifecycle work through shutdown. Callbacks must honor cancellation and must never wait for `node.Close`. Authorized transfers hold a wake lease (`node.AcquireNetworkLease`) independently of visibility.
+
 ### Desktop Login Autostart
 
-Desktop hosts can register user-space login autostart without administrator privileges via `platform.BuildAutostartSpec` and `platform.ApplyAutostart` (writing `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, `~/Library/LaunchAgents/<LaunchLabel>.plist` on macOS, or `~/.config/autostart/<DesktopFile>` on Linux). Autostart passes `platform.LoginLaunchArg` (`--mygo-opened-at-login`) so the desktop app starts quietly in the system tray while holding the single-instance lock.
+`platform.ApplyAutostart(true)` registers a user-space login entry for the running executable without administrator rights, and `ApplyAutostart(false)` removes it. Windows writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, macOS writes `~/Library/LaunchAgents/<LaunchLabel>.plist` and Linux writes `~/.config/autostart/<DesktopFile>`, using the `LaunchLabel` and `DesktopFile` fields of the installed `DomainSpec`. Android returns `errors.ErrUnsupported`. `platform.BuildAutostartSpec(targetOS, homeDir, execPath)` previews the entry. The entry passes `platform.LoginLaunchArg` (`--mygo-opened-at-login`) rather than `--headless`, so the desktop app starts quietly in the system tray or menu bar while holding the single-instance lock.
 
-See the [online adapter guide](online-adapters.md) to offer channels, category directories, search, playback or resource review in a host. Each capability is optional. Run `go test ./online` to try the examples without configuring a source.
+## 2. Manage Libraries
 
-## 2. Managing Libraries, Scanning, and Safe Organization
+### Create and Scan Libraries
 
-### Creating and Scanning Libraries
-
-Register one or more filesystem directories (local disks or mounted NAS shares) as a library and run an incremental scan:
+Register one or more directories (local disks or mounted network shares) as a library and run an incremental scan:
 
 ```go
 lib, err := node.CreateLibrary(ctx, core.CreateLibraryInput{
@@ -81,33 +89,35 @@ if err != nil {
 _ = report
 ```
 
-- **Non-destructive scanning (`scanner`)**: Extracts host-normalized catalog codes (`domain.DomainSpec.Parse`), container/codec/resolution metadata (`probe`), Kodi-compatible `<movie>` XML sidecars (`nfo`), and companion posters without moving or renaming any files.
-- **File watching** — `watcher` uses fsnotify directory events and repeated stable observations before scheduling incremental scans. An hourly reconciliation catches missed changes on silent mounts. Hiding the app cancels routine watching. Resume allows reconciliation again.
-- **Root-health and mass-delete guards (`safefs.CheckRootHealth`)**: Each initialized root holds a hidden marker token (`domain.Hidden("root-id")`). If a drive unmounts, loses its marker token, becomes unreadable, or drops past the mass-delete threshold, the library trips a `SyncLibraryGuard` and pauses scanning, downloads, and peer sync rather than deleting missing entries. Local guards never auto-resume on restart; call `node.ResumeLibrarySync` after verifying the mount.
+- **Non-destructive scanning (`scanner`)**: Extracts host-normalized catalog codes (`DomainSpec.Parse`), container, codec and resolution metadata (`probe`), Kodi-compatible `<movie>` NFO sidecars (`nfo`) and companion posters without moving or renaming files. `node.ScanLibraryFullHash` also computes full SHA-256 hashes for new, changed or unhashed files.
+- **File watching (`watcher`)**: fsnotify directory events are confirmed by repeated stable observations before an incremental scan is scheduled. An hourly reconciliation repairs lost events and silent network mounts, and a failed walk never establishes absence. Hiding the app cancels routine watching; returning to the foreground allows reconciliation again.
+- **Root-health and mass-delete guards (`safefs.CheckRootHealth`)**: Each initialized root holds a hidden marker token named by `domain.Hidden("root-id")`. If a drive unmounts, loses or mismatches its marker, becomes unreadable or crosses the mass-delete threshold, the library trips a `SyncLibraryGuard` and pauses scanning, downloads and peer sync instead of deleting entries. Local guards never auto-resume on restart. After verifying the mount, call `node.ResumeLibrarySync` (or `POST /api/v1/sync/libraries/{libraryID}/resume`) with `peersync.ResumeOptions`; it re-checks root health and returns an error while the root is still unhealthy or a mass deletion is unconfirmed.
 
-### Dry-Run Organization and Batch Undo
+### Preview Organization and Undo Batches
 
-`organize` previews and applies deterministic path templates (`{Year}/{Studio}/{Code} - {Title}/{Code}.{Ext}`) without ever overwriting an existing destination file:
+`organize` previews and applies deterministic path templates (`organize.DefaultTemplate` is `{Year}/{Studio}/{Code} - {Title}/{Code}.{Ext}`) and never overwrites an existing destination:
 
-1. Generate a dry-run `organize.Plan` via `organize.PlanLibrary` (or `POST /api/v1/organize/plan`) to inspect planned moves, companion sidecar moves, and skipped items.
-2. Execute the plan with `organize.ApplyPlanWithProgress` (or `POST /api/v1/organize/apply`). Same-volume moves use atomic zero-overwrite OS syscalls; cross-volume moves stage, hash-verify, journal, and commit before removing the source.
-3. Revert an applied batch in one step via `organize.UndoBatch` (or `POST /api/v1/organize/batches/{batchID}/undo`).
+1. Generate a dry-run `organize.Plan` with `node.PlanLibraryOrganize` (or `POST /api/v1/organize/plan`) and inspect planned moves, companion sidecar moves and skipped items.
+2. Apply the reviewed plan with `node.ApplyLibraryOrganizePlan` (or `POST /api/v1/organize/apply`). Same-volume moves use atomic no-overwrite OS renames. Cross-volume moves stage, hash-verify and journal the copy before removing the source.
+3. Revert an applied batch in one step with `node.UndoOrganizeBatch` (or `POST /api/v1/organize/batches/{batchID}/undo`).
+
+The lower-level `organize.PlanLibrary`, `organize.ApplyPlanWithProgress` and `organize.UndoBatch` functions operate directly on a `*storage.Store`.
 
 ### Continue a metadata lookup after verification
 
-Keep the original Fetch request open. A task finishes other runnable works before waiting at `verification_required`. Query `GET /api/v1/sources/challenges` from a second authenticated connection. Each site lists its affected work count, task IDs, generation and latest retry outcome. A connectivity probe cannot confirm access to the original item.
+Keep the original Fetch request open. A task finishes other runnable works before waiting at `verification_required`. Query `GET /api/v1/sources/challenges` (or `node.ListFetchChallenges`) from a second authenticated connection. Each site lists its affected work count, task IDs, generation and latest retry outcome. A connectivity probe cannot confirm access to the original item.
 
 A login rejection from a registered HTTPS cookie site also keeps the original lookup pending with `lastError` set to `waiting_auth`. Use the site's registered sign-in page and retry the original item. Missing configuration and rejected API keys follow the source's credential settings and never open a cookie session.
 
-After the user completes the site's own check, send the observed `generation` to `POST /api/v1/sources/challenges/{siteID}/resolve`. A host may include a temporary `cookie` only for a site registered with `SiteAuthOptionalCookie`. `DoMetadataGET` sends it only to the registered HTTPS origin during this retry. It never updates a saved credential. A match or a definite miss completes the original lookup. On failure, refresh the list to obtain the next generation and inspect `lastError` for verification, login, rate limit, restricted access, network or parsing failures. Use `.../skip` to omit the site, or cancel an individual task. A manual pause remains in effect. After a 30-minute wait without a ready work (`verification_expired`) or an interrupted verification on restart (`verification_interrupted`), start a new Fetch for unfinished works.
+After the user completes the site's own check, send the observed `generation` to `POST /api/v1/sources/challenges/{siteID}/resolve` (`node.RecheckFetchChallenge`). A host may include a temporary `cookie` only for a site registered with `fetchcore.SiteAuthOptionalCookie`. `DoMetadataGET` sends it only to the registered HTTPS origin during this retry and never updates a saved credential. A match or a definite miss completes the original lookup. On failure, refresh the list to obtain the next generation and inspect `lastError` for verification, login, rate limit, restricted access, network or parsing failures. Use `POST /api/v1/sources/challenges/{siteID}/skip` (`node.SkipFetchChallenge`) to omit the site, or cancel an individual task. A manual pause remains in effect. After a 30-minute wait without a ready work (`verification_expired`) or an interrupted verification on restart (`verification_interrupted`), start a new Fetch for unfinished works.
 
 `ChainProvider` normally stops at the first match. A host can supply `MergeMember` to accumulate partial matches and `Catalog.NeedsMore` to decide which missing fields justify waiting. Targeted refreshes respect the requested fields. The engine retains healthy replies while waiting, checks current locks and review state on resume, then merges once under the original batch ID. An incomplete chain cannot establish a cached miss. Older ambiguous group misses are ignored while successful cached matches remain usable.
 
-## 3. Local API Server, Browsing, and Playback Streaming
+## 3. Serve the Loopback API and Stream Playback
 
-### Loopback HTTP & SSE Server (`server`)
+### Loopback HTTP and SSE Server
 
-Desktop shells and headless/container nodes expose `/api/v1/*` through `server.New` (random 256-bit token) or `server.NewWithToken` (operator-supplied `>= 32`-character printable ASCII token kept strictly in memory). Host applications can mount custom routes under the exact same bearer-token and loopback boundary:
+Desktop shells and headless or container nodes expose `/api/v1/*` and the `GET /api/v1/events` SSE stream through `server.New` (random 256-bit token) or `server.NewWithToken`. An operator-supplied token must contain at least 32 printable, non-whitespace ASCII characters, otherwise `server.ErrWeakAPIToken` is returned; tokens stay in memory and are never written to disk or logs. Host routes passed to `NewWithToken` share the same bearer-token and loopback boundary:
 
 ```go
 api, err := server.NewWithToken(node, "", func(mux *http.ServeMux) {
@@ -121,14 +131,15 @@ if err != nil {
 if err := api.Start("127.0.0.1:0"); err != nil {
 	return err
 }
+defer api.Shutdown(context.Background())
 // Pass api.Addr() and "Authorization: Bearer " + api.Token() to trusted local callers.
 ```
 
-When remote peer access is disabled (the default), `server.Server` refuses to bind non-loopback addresses.
+While remote access is disabled (the default), `Start` refuses non-loopback addresses. Playback tickets are served at `GET /stream/{ticketID}` outside the bearer check: the random 128-bit ticket is the capability, so keep stream URLs in memory and out of logs.
 
-### Querying Works and Opening Playback Sessions
+### Query Works and Open Playback Sessions
 
-`node.QueryLibrary` combines device scope, library grants, availability, codec/AV1 filters, full-text search, entity facets (`node.LibraryFacets`), and sorting (`updated`, `title`, `year`, or seeded shuffle) before pagination:
+`node.QueryLibrary` combines device scope, library grants, availability, codec and AV1 filters, full-text search, entity facets (`node.LibraryFacets`) and sorting (`updated`, `title`, `year` or a seeded shuffle) before pagination:
 
 ```go
 page, err := node.QueryLibrary(ctx, core.LibraryQuery{
@@ -138,128 +149,321 @@ page, err := node.QueryLibrary(ctx, core.LibraryQuery{
 	Page:         1,
 	PageSize:     50,
 })
+if err != nil {
+	return err
+}
+if len(page.Items) == 0 {
+	return nil
+}
+
+cands, err := node.ResolvePlaybackSourcesWithCaps(ctx, page.Items[0].MediaID, "", resolver.PolicyBestOverall, resolver.DefaultClientCaps())
+if err != nil {
+	return err
+}
+if len(cands) == 0 {
+	return streaming.ErrNoPlayableSource
+}
+sess, err := node.OpenPlaybackSession(ctx, cands[0], api.Addr())
+if err != nil {
+	return err
+}
+if sess.TicketID != "" {
+	defer node.StreamManager().Revoke(sess.TicketID)
+}
+// Play sess.StreamURL when set, otherwise the local file at sess.LocalPath.
 ```
 
-For playback, `resolver.ResolveCandidatesWithCaps` ranks local files and authorized remote peer files against the client's `resolver.ClientCaps` (hardware AV1/HEVC/H.264 decode, container support, and transcode availability), and `node.OpenPlaybackSession` issues an ephemeral loopback streaming URL backed by `streaming.Manager` (supporting HTTP `Range` direct play and on-demand FFmpeg live remux/transcode with automatic child-process cleanup on client disconnect).
+`resolver` ranks local files and authorized peer files with a routing policy (`resolver.PolicyBestOverall`, `PolicyFastestStart` or `PolicyHighestQuality`) and the player's `resolver.ClientCaps` (AV1, HEVC, H.264 and VP9 decoding plus native MKV demuxing). It assigns Direct Play, Direct Stream (remux) or Live Transcode; remote transcoding runs on the authorized source node. Use `resolver.NativeMKVClientCaps()` for players that demux Matroska natively. `node.OpenPlaybackSession` returns a local path for direct local play, or a short-lived loopback ticket backed by `streaming.Manager` for HTTP `Range` Direct Play over pinned mTLS and on-demand FFmpeg remux or transcode. Original files are never modified, and FFmpeg child processes stop when the client disconnects.
 
-`node.ResolvePlaybackSourcesWithCaps` contacts up to four sources concurrently within a shared three-second window. `node.OpenPlaybackSession` gives resume updates a separate 1.2-second window and queues the selected source first. `node.ResolveEditionProgress` checks timeline compatibility even for a preferred history entry from another edition. Once a position is known, `node.ReopenPlaybackSession` prepares the same delivery path without fetching progress.
+`node.ResolvePlaybackSourcesWithCaps` queries at most four peers at a time within a shared three-second window. `node.OpenPlaybackSession` gives resume-progress updates a separate 1.2-second window and asks the selected source first. `node.ResolveEditionProgress` checks timeline compatibility even for a preferred history entry from another edition. Once a position is known, `node.ReopenPlaybackSession` prepares the same delivery path without fetching progress. If a remote source drops mid-playback, `node.ResolveFailoverWithCaps` picks a surviving source and allows automatic resume only on the same or a timeline-compatible edition.
 
 Keep each player's ticket separate and call `node.StreamManager().Revoke(ticketID)` when replacing or closing it. This interrupts active reads and blocked writes for that ticket. Removing a pairing or deleting a library also cancels the corresponding responses at the sender.
 
-For remux and live transcode, `HEAD` checks authorization, file access and FFmpeg availability without spawning a process. Actual decoding starts with `GET`. The `startMs` query requests an input seek. Lossless remuxing starts at a source keyframe and may replay the preceding portion of a group of pictures. Re-encoding supports positions between keyframes. After a disconnect, start a new authorized request without appending bytes from an unverified version of the file.
+For remux and live transcode, `HEAD` checks authorization, file access and FFmpeg availability without spawning a process. Actual decoding starts with `GET`. The `startMs` query requests an input seek. Lossless remuxing starts at a source keyframe and may replay the preceding portion of a group of pictures. Re-encoding supports positions between keyframes. After a disconnect, start a new authorized request instead of appending bytes from an unverified version of the file.
 
-### Independent viewers
+## 4. Run Managed FFmpeg and AV1 Optimization
 
-To coordinate playback for separate users, follow [Watching together](watchparty.md). Invite each viewer separately, ask them to choose an authorized local source, and confirm timeline compatibility before offering synchronized seeks. Run `go run ./watchparty/cmd/demo` with FFmpeg on `PATH` for a three-process example. Applications using only `core.Open` start no session or listener for this feature.
+### FFmpeg Discovery and Managed Installation
 
-## 4. Managed FFmpeg and Permanent AV1 Optimization
-
-### FFmpeg Discovery and One-Click Managed Installation
-
-`ffmpegbin` resolves `ffmpeg` and `ffprobe` in priority order:
+`ffmpegbin` resolves `ffmpeg` and `ffprobe` in this order:
 
 | Priority | Source (`ProbeReport.FFmpegSource`) | Location |
 |---|---|---|
-| 1 | `custom` | Explicit binary path persisted via `node.SetFFmpegPath` |
-| 2 | `managed` | Private node runtime directory (`<dataDir>/bin`) installed via `node.InstallManagedFFmpeg` |
+| 1 | `custom` | Explicit binary path persisted with `node.SetFFmpegPath` |
+| 2 | `managed` | Private node runtime directory `<dataDir>/bin`, installed with `node.InstallManagedFFmpeg` |
 | 3 | `bundled` | Host executable directory |
-| 4 | `path` | Process `PATH` (refreshed against Windows `HKCU`/`HKLM` registry `Path` values) |
-| 5 | `system` | WinGet / Scoop / Chocolatey directories on Windows; `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/opt/local/bin` on macOS and Linux |
+| 4 | `path` | Process `PATH`, refreshed from the Windows `HKCU`/`HKLM` registry `Path` values |
+| 5 | `system` | WinGet, Scoop and Chocolatey directories on Windows; `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin` and `/usr/bin` on macOS and Linux |
 
-To install or remove the pinned, SHA-256-verified GPL-3.0 FFmpeg 9.1 runtime into `<dataDir>/bin` on Windows, macOS, or Linux (`amd64` / `arm64`):
+FFmpeg always runs as a separate child process. To install or remove the pinned, SHA-256-verified GPL-3.0 FFmpeg `9.1` build (`ffmpegbin.DesktopVersion`) in `<dataDir>/bin` on Windows, macOS or Linux (`amd64` and `arm64`):
 
 - **Go API**: `node.InstallManagedFFmpeg(ctx, onProgress)` / `node.RemoveManagedFFmpeg(ctx)`
 - **Local HTTP API**: `POST /api/v1/optimizer/ffmpeg/install` / `DELETE /api/v1/optimizer/ffmpeg`
 
-`RemoveManagedFFmpeg` deletes only binaries inside the node's private `<dataDir>/bin` and never touches custom or system installations.
+Both return a fresh `optimizer.ProbeReport`. `RemoveManagedFFmpeg` deletes only binaries inside `<dataDir>/bin` and never touches custom or system installations. Unsupported platforms return `ffmpegbin.ErrUnsupportedPlatform`.
 
-### Probing Encoders and Running Permanent AV1 Jobs
+### Probe Encoders and Run Permanent AV1 Jobs
 
-Call `node.ProbeAV1Encoders(ctx)` (or `ProbeAV1EncodersForce`) to test candidate hardware and CPU encoders (`av1_nvenc`, `av1_qsv`, `av1_amf`, `libsvtav1`, `libaom-av1`) concurrently against a synthetic `256x256` input frame (falling back from 10-bit `p010le` to 8-bit `nv12` when hardware requires it) and verify `libvmaf` / `ssim` filter availability.
+`node.ProbeAV1Encoders(ctx)` (or `ProbeAV1EncodersForce` to bypass the cache) tests candidate hardware and CPU encoders (`av1_nvenc`, `av1_qsv`, `av1_amf`, `libsvtav1`, `libaom-av1`) concurrently against a synthetic `256x256` input, falling back from 10-bit `p010le` to 8-bit `nv12` when hardware requires it, and checks `libvmaf` and `ssim` filter availability.
 
 Permanent optimization (`optimizer`) is separate from live playback transcoding:
-- Evaluates trial and full-encode savings, stream duration/audio parity, and VMAF/SSIM quality thresholds before replacement.
-- Moves replaced originals into the library's recovery area (`storage.OptimizerRecovery`) until the retention window expires or `optimizer.RestoreOriginal` rolls the file back.
-- Can dispatch eligible jobs over pinned mTLS to paired desktop peers advertising verified AV1 hardware/CPU worker capacity.
 
-## 5. Pairing Devices, Peer Sync, and Multi-Node Backups
+- Set a per-library policy with `node.UpsertOptimizerPolicy`, then run `node.OptimizeLibraryEligible` or `node.OptimizeWorkEligible`. Device limits (threads, AC power, idle time, free space) are set with `node.UpdateDeviceAV1Settings` and stay in `node.json`.
+- A job evaluates trial and full-encode savings, stream duration and audio parity, and VMAF/SSIM thresholds before it replaces a file.
+- Replaced originals move to the library's recovery area (`storage.OptimizerRecovery`) until the retention window expires or `node.RestoreOptimizedOriginal` (`optimizer.RestoreOriginal`) puts them back.
+- Eligible jobs can be dispatched over pinned mTLS to paired desktop peers that advertise verified AV1 worker capacity (`node.ListRemoteAV1Workers`).
 
-### Pairing Over Mutual TLS 1.3 and Unified `4x4` MyGo `NodeID`
+## 5. Pair Devices, Synchronize and Back Up
 
-Enable peer access with `node.SetRemoteAccess(ctx, true, config.DefaultPeerListenAddr)` for a dynamic TCP port or pass an empty address to reuse the saved preference. After opening or changing the listener, inspect `node.RemoteAccessError()` or `remoteAccessError` in `GET /api/v1/status` (omitted when empty). An empty string means no recorded failure. `bind` and `persist` preserve the previous listener, `discovery` leaves the listener available for direct connections, and `stop` reports a shutdown error. Correct the cause and retry. The 32-hex application `NodeID` and pinned certificate identify the pairing. The shared 16-hex device ID (`node.MyGoNodeIDFormatted()`) can locate multiple application instances.
+### Enable Remote Access
 
-1. On Device A, call `invite, err := node.CreatePairingInvite(ctx)` (or `POST /api/v1/peers/invite`). The returned URI carries the single-use code, pinned fingerprint, ranked endpoints, and optional `mg=` MyGo `NodeID` within the `<= 340`-byte QR budget.
-2. On Device B, pass the whole invitation to `node.PairWithPeer` to preserve its identity constraints. Manual addresses, URLs and formatted device IDs are also supported. `PairWithPeerAddrs` accepts an address list and expected pin.
-3. For a discovery card, call `card.PairingIntent()` to retain any legacy fingerprint hint. When building `peer.PairingIntent` from JSON, copy `source`, `nodeId`, `mygoNodeId`, `certSha256` and `networkId`, and put its `peerAddr` in `addresses`. LAN (`lan`) leaves the network empty. `assistant` and `easytier` require the shared network ID. Preview one address with `node.PreviewPairing` without a code. A missing or 16-hex certificate hint can be completed at preview. Confirm the application ID and full SHA-256 fingerprint with the other device. Discard the preview after any target edit.
-4. Submit the confirmed intent and code via `node.PairWithIntent`. Only read-only probes race. The code is posted once on the winning TLS connection within the shared `peer.PairingTimeout` budget. On identity mismatch select again. If submission fails, check the pairing state before requesting a fresh invitation.
+Enable the peer listener with `node.SetRemoteAccess(ctx, true, config.DefaultPeerListenAddr)` (`0.0.0.0:0`, an OS-assigned port that is persisted for later starts), or pass an empty address to reuse the saved preference. After opening or changing the listener, read `node.RemoteAccessError()` or `remoteAccessError` in `GET /api/v1/status` (omitted when empty). An empty string means no recorded failure. `bind` and `persist` failures keep the previous listener, `discovery` leaves the listener available for direct connections, and `stop` reports a shutdown error. Correct the cause and retry.
 
-`POST /api/v1/peers/pair` accepts either legacy address fields or `intent`. For preview send `intent` and `preview=true` without `code`. For submission send the returned `intent` and `code` without top-level address or fingerprint fields. Manual and legacy invite inputs may omit identity fields. Discovery selections require the application ID and full pin at submission.
+The 32-hex application `NodeID` and its pinned Ed25519 certificate identify a pairing. The shared 16-hex unified MyGo `NodeID` (`node.MyGoNodeIDFormatted()`, displayed in `4x4` groups) identifies a device and can locate several application instances on it.
 
-### Endpoint Tiers and Overlay Discovery
+### Pair over Mutual TLS 1.3
 
-Use `PUT /api/v1/peers/{nodeID}/addresses` with exactly one list. `manualAddresses` or `addresses` updates local overrides only. An empty list clears them. Only `addresses` with `replaceAll=true` replaces all paths. Keep `networkId` intact on structured endpoints. It identifies the shared network independently of the local profile. Address filtering excludes proxy interfaces, container bridges, cellular adapters, synthetic addresses and bare DNS zones.
+1. On device A, call `node.CreatePairingInvite(ctx)` (or `POST /api/v1/peers/invite`). The returned URI carries the single-use code, pinned fingerprint, ranked endpoints and optional `mg=` MyGo `NodeID` within a `340`-byte QR budget. An invitation expires with the listener or identity that issued it.
+2. On device B, pass the whole invitation URI and code to `node.PairWithPeer` to preserve its identity constraints. Manual addresses, URLs and formatted device IDs are also accepted. `node.PairWithPeerAddrs` takes an address list and an expected pin.
+3. For a discovery card, call `card.PairingIntent()` to retain any legacy fingerprint hint. When building `peer.PairingIntent` from JSON, copy `source`, `nodeId`, `mygoNodeId`, `certSha256` and `networkId` from the same observation and put its `peerAddr` in `addresses`. LAN (`lan`) leaves the network empty; `assistant` and `easytier` require the shared network ID. Preview one address with `node.PreviewPairing` without a code. A missing or 16-hex certificate hint can be completed at preview. Confirm the application ID and full SHA-256 fingerprint with the other device, and discard the preview after any target edit.
+4. Submit the confirmed intent and code with `node.PairWithIntent`. Only read-only probes race. The code is posted once on the winning TLS connection within the shared `peer.PairingTimeout` (18 seconds). On identity mismatch, select again. If submission fails, check the pairing state before requesting a fresh invitation.
+
+`POST /api/v1/peers/pair` accepts either legacy address fields or `intent`, not both. For a preview send `intent` and `preview=true` without `code`. For submission send the returned `intent` and `code` without top-level address or fingerprint fields. Manual and legacy invite inputs may omit identity fields; discovery selections require the application ID and full pin at submission.
+
+### Endpoint Tiers
+
+Use `PUT /api/v1/peers/{nodeID}/addresses` with exactly one list. `manualAddresses` or `addresses` updates local overrides only, and an empty list clears them. Only `addresses` with `replaceAll=true` replaces all paths. Keep `networkId` intact on structured endpoints: it identifies the shared network independently of the local profile. Address filtering excludes proxy interfaces, container bridges, cellular adapters, synthetic addresses such as the RFC 2544 Fake-IP range (`198.18.0.0/15`) and bare DNS zones. Dialing follows strict tier order:
 
 | Tier | Source | Behavior |
 |---|---|---|
 | **Tier 1** | Local manual override (`node.SetPeerManualAddresses` / `PUT /api/v1/peers/{nodeID}/addresses`) | Highest priority on this device; preserved across re-pairing |
-| **Tier 2** | Peer-shared manual advertise addresses (`node.SetPeerAdvertiseAddrs`) | Pushed over `POST /peer/v1/device/endpoints` when the peer's manual settings change |
-| **Tier 3** | Automatic LAN and overlay paths | `node.RefreshLocalEndpoints` (`POST /api/v1/peers/endpoints/refresh`) refreshes local advertisements. Use `node.RefreshDiscovery` for active peer discovery. |
+| **Tier 2** | Peer-shared manual advertise addresses (`node.SetPeerAdvertiseAddrs` / `PUT /api/v1/peers/advertise-addrs`) | Pushed over `POST /peer/v1/device/endpoints` when the peer's manual settings change |
+| **Tier 3** | Automatic LAN and overlay paths | `node.RefreshLocalEndpoints` (`POST /api/v1/peers/endpoints/refresh`) refreshes local advertisements; `node.RefreshDiscovery` runs active peer discovery |
 
-### Overlay Networking: App Network Assistant and Standalone EasyTier
+### Overlay Networking
 
-After `node.StartNetwork(opts)`, display `node.NetworkStatus()` (`GET /api/v1/network/status`) and `node.ListPeers().Discovered` from passive snapshots. Reading cards does not initiate DNS probes or renew observation times. Call `node.RefreshDiscovery(ctx)` on explicit foreground refresh. Hidden apps cancel routine work immediately. Authorized transfers can wake network resources independently.
+After `node.StartNetwork(opts)`, display `node.NetworkStatus()` (`GET /api/v1/network/status`) and the `Discovered` cards from `node.ListPeers(ctx)` as passive snapshots. Reading cards does not start DNS probes or renew observation times. Call `node.RefreshDiscovery(ctx)` on an explicit foreground refresh.
 
-Android automatically contacts paired computers on first visibility, resume and route readiness, including when inbound access is disabled. Other hosts embedding a mobile client can set `NetworkOptions.MobileClient`. Use `node.RefreshPairedCatalogs(ctx)` for pull-to-refresh. It joins active requests and can shorten local backoff while respecting `Retry-After`. Subscribe to `RecoveryChanged` to read `node.CatalogRecovery()` without disk access. On `PeerCatalogChanged`, refresh the visible page and grants. `node.QueryLibraryPreview` can publish local and cached rows before it requests missing summaries. Cancel the page context on navigation to discard late results.
+- **App Network Assistant**: `node.SetUseAppAssistant` (`PUT /api/v1/network/assistant`) controls registration of the live listener with the companion `EasyTier MyGo` app, discovery across shared networks and userspace SOCKS5 routing. Forwarded inbound connections still require mTLS. Direct LAN and standalone overlay paths remain available.
+- **Standalone `no_tun` EasyTier**: Manage profiles with `node.UpsertEasyTierProfile`, `node.SetEasyTierProfileEnabled` and `node.DeleteEasyTierProfile` (`/api/v1/network/easytier/profiles`). `peerdisc.FormatMeshHostname` encodes `(service, mygoNodeID, dynamicPort)` into mesh hostnames. On Windows, macOS and Linux (including headless servers), enabling a profile downloads and verifies `easytier-core` `v2.7.2` on demand through `MyGo-Network/etcores` and runs it as a child process with `--no-tun`, an ephemeral `127.0.0.1` SOCKS5 proxy, `--tcp-whitelist` forwarding and the network secret passed through `ET_NETWORK_SECRET`. On Android, enabling a profile runs the bundled 16 KB-aligned `libeasytier_ffi.so` (`v2.7.2`) in-process through `dlopen` with `no_tun = true`, `use_smoltcp = true`, an ephemeral loopback `socks5_proxy` and `tcp_whitelist` inbound forwarding, so it never competes for `VpnService` (`EasyTierCoreStatus.Bundled = true`). On every platform, write-only secrets stay in the OS `SecretStore` or a `0600` private file outside `node.json` and SQLite. Overlapping profiles can delegate to the assistant and resume after a disconnect debounce.
 
-- **App Network Assistant** — `node.SetUseAppAssistant` (`PUT /api/v1/network/assistant`) controls registration of the live listener, discovery across shared networks and userspace SOCKS5 routing. Forwarded inbound connections still require mTLS. Direct LAN and independent overlay paths remain available.
-- **Standalone `no_tun` EasyTier (`node.UpsertEasyTierProfile`, `SetEasyTierProfileEnabled`, `DeleteEasyTierProfile`, `/api/v1/network/easytier/profiles`)**: Encodes `(service, mygoNodeID, dynamicPort)` into mesh hostnames via `peerdisc.FormatMeshHostname`. On Windows, macOS, and Linux (including headless NAS), enabling a profile downloads and verifies `easytier-core v2.7.2` on demand via `MyGo-Network/etcores` and runs `--no-tun` with an ephemeral `127.0.0.1` SOCKS5 proxy, `--tcp-whitelist` forwarding, and `ET_NETWORK_SECRET` environment isolation. On Android, enabling a profile runs the bundled 16 KB-aligned `libeasytier_ffi.so` (`v2.7.2`, built by `tools/build_android_easytier.sh`) in-process via `dlopen` with `no_tun = true`, `use_smoltcp = true`, ephemeral loopback `socks5_proxy`, `tcp_whitelist` inbound forwarding, and zero `VpnService` conflict (`EasyTierCoreStatus.Bundled = true`). On all platforms, write-only secrets stay in the OS `SecretStore` or a `0600` private file outside `node.json` and SQLite. Overlapping profiles can delegate to the assistant and resume after disconnect debounce.
+### Refresh Paired Catalogs
 
-### Default Paired Grants vs. Symmetric Library Sync
+Android contacts paired computers automatically on first visibility, resume and route readiness, including when inbound access is disabled. Other hosts that embed a listener-less mobile client set `NetworkOptions.MobileClient`. Use `node.RefreshPairedCatalogs(ctx)` for pull-to-refresh: it joins active requests and can shorten local backoff while respecting `Retry-After`. Subscribe with `node.SubscribeChanges` and, on `core.RecoveryChanged`, read `node.CatalogRecovery()` without disk access. On `core.PeerCatalogChanged`, refresh the visible page and grants. `node.QueryLibraryPreview` can publish local and cached rows before it requests missing summaries. Cancel the page context on navigation to discard late results.
 
-| Capability | Granted Automatically on Pair? | Scope & Rules |
+### Paired Grants and Symmetric Library Sync
+
+| Capability | Granted on Pair? | Scope and Rules |
 |---|---|---|
-| Remote catalog browse & Direct Play / live stream (`stream`) | Yes | All regular local libraries (excludes `<dataDir>/cache/offline`) |
+| Remote catalog browse, Direct Play and live stream (`stream`) | Yes | All regular local libraries (excludes `<dataDir>/cache/offline`) |
 | Delegated download submission (`can_download`) | Yes | Regular local libraries; paused libraries reject writes with HTTP `423` |
-| Personal-data oplog sync (`can_sync_userdata`) | Yes | Favorites, ratings, watch history, and per-edition resume points |
+| Personal-data oplog sync (`can_sync_userdata`) | Yes | Favorites, ratings, watch history and per-edition resume points |
 | Remote AV1 worker assistance (`can_av1`) | Yes (desktop peers) | Temporary worker staging under `<dataDir>/cache/av1-worker` |
-| Symmetric file synchronization (`sync`) | **No — explicit two-sided opt-in** | Desktop-to-desktop only; requester calls `node.RequestPeerLibrarySync`, recipient chooses a local target library via `node.AcceptSyncLibraryRequest` |
+| Symmetric file synchronization (`sync`) | **No — explicit two-sided opt-in** | Desktop-to-desktop only; the requester calls `node.RequestPeerLibrarySync`, the recipient chooses a local target library with `node.AcceptSyncLibraryRequest` |
 
 Lifecycle guarantees for paired peers and linked libraries:
-- **Resumable sync & live progress**: Pull transfers resume from `.part` and `.meta` files, expose live `receiving`/`sending` metrics via `node.SyncProgress()` (`GET /api/v1/sync/progress`), and can be cancelled per `(libraryID, peerID)` via `node.CancelPeerLibrarySync` (`POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`).
-- **Retryable link requests**: Outgoing sync requests that fail while a peer is unreachable record `last_error` and retry automatically on reconnect or manually via `node.RetrySyncLibraryRequest` / `node.CancelSyncLibraryRequest`.
-- **Unlink and unpair** — `node.UnlinkPeerLibrary` and `node.DowngradePeerAllSyncToStream` preserve local files. `node.RevokePeer` attempts authenticated `POST /peer/v1/unpair`. Offline removal requires a fresh pinned confirmation for the current pairing. If a legacy peer only returns `403 peer_revoked`, explicitly unpair locally after confirming with the other device. Re-pairing resets earlier sync permissions, requests, cursors and deferred operations.
 
-### Multi-Node Backups and Portable Metadata Bundles
+- **Resumable sync and live progress**: Pull transfers resume from `.part` and `.meta` files, report live `receiving` and `sending` metrics through `node.SyncProgress()` (`GET /api/v1/sync/progress`, or push updates with `node.SubscribeSyncProgress`), and can be cancelled per `(libraryID, peerID)` with `node.CancelPeerLibrarySync` (`POST /api/v1/sync/libraries/{libraryID}/peers/{nodeID}/cancel`).
+- **Retryable link requests**: Outgoing requests that fail while a peer is unreachable record `last_error` and retry on reconnect, or manually with `node.RetrySyncLibraryRequest` / `node.CancelSyncLibraryRequest` using the same request ID.
+- **Unlink and unpair**: `node.UnlinkPeerLibrary` and `node.DowngradePeerAllSyncToStream` preserve local files, and downgrading notifies the peer. `node.RevokePeer` attempts an authenticated `POST /peer/v1/unpair`. Offline removal requires a fresh pinned confirmation for the current pairing. If a legacy peer only returns `403 peer_revoked`, unpair locally after confirming with the other device. Re-pairing resets earlier sync permissions, requests, cursors and deferred operations.
 
-`backup` provides five peer backup rule modes (`index_only`, `metadata_only`, `full`, `favorites`, `rule`) with SHA-256 verification before commit, non-destructive restore drills (`backup.RunRestoreDrill`), and standalone library metadata export/import bundles (`backup.ExportMetadataBundle`, `backup.ImportMetadataBundle`) with optional passphrase encryption (`backup.EncryptFile`).
+### Multi-Node Backups and Metadata Bundles
 
-## 6. Downloads, Reusable UI Panels, and Android Integration
+`backup` provides five peer backup rule modes (`index_only`, `metadata_only`, `full`, `favorites`, `rule`) with SHA-256 verification before commit. Manage rules with `node.UpsertBackupRule` and `node.RunBackupRule`, and run non-destructive restore drills with `node.RunRestoreDrill`. Per-library metadata bundles are exported and imported with `node.ExportMetadataBundle` and `node.ImportMetadataBundle`, optionally including user data and encrypted with a passphrase (`backup.EncryptFile`).
 
-### Mounting `mediagui` Views
+## 6. Mount Downloads and Reusable UI Panels
 
-`mediagui` provides reactive MyGo components that adopt the host's localization callback, theme colors, and window scroll registry:
+### Download Panels
 
-- **Separate queue and settings screens**: Mount `panel.Transfers(draft)` in your Downloads view and `panel.Preferences()` in your Settings view. Keep one `&mediagui.DownloadDraft{}` per window in memory so an unfinished link and target selection survive navigation to Settings; discard the draft when locking the app. The new transfer form opens for an empty queue. With transfers present, expand the destination summary to add another. Collapsing the form keeps the draft and selected destination. Queue feedback stays visible.
-- **Combined legacy panel**: Mount `panel.View()` if your host places transfers and engine options on a single screen.
-- **Task Center and sync warnings**: Partition tasks with `mediagui.GroupTasks`, render height-bounded path-redacted logs with `mediagui.TaskLog(scrollRegistry, colors, taskID, rawLog, maxHeight)`, and build deduplicated path-free guard banners with `mediagui.SyncWarnings` and off-thread `mediagui.ReadableRoots`.
+`mediagui` provides reactive MyGo views that take the host's localization callback, colors, window and lifetime. Build one `mediagui.DownloadPanel` per window from the node's download center and keep one `mediagui.DownloadDraft` per window in memory:
 
-For download engine configuration (managed private `aria2c`, external RPC, direct HTTP, and peer outbox delegation), see [downloads.md](downloads.md).
+```go
+panel := mediagui.DownloadPanel{
+	Center:   node.Downloads.Center,
+	Text:     translate,
+	Window:   win,
+	Lifetime: appCtx,
+	Open:     showTask,
+}
+draft := &mediagui.DownloadDraft{}
 
-### Android Native Bridges (`androidhost` & `download/transferhost`)
+// Inside the Downloads view:
+panel.Transfers(draft)
 
-Android applications integrate two `//mygo:native` Kotlin bridges:
+// Inside the Settings view:
+panel.Preferences()
+```
 
-- **`androidhost.NewHost()` & `androidhost.NewExoPlayerView()`**:
-  - Hardware AV1/HEVC/H.264 8-bit and 10-bit `MediaCodecList` detection (`Host.Decoders`) fed into `resolver.ClientCaps`.
-  - Embedded AndroidX Media3 `ExoPlayerView` with track selection, buffering/position callbacks, fullscreen immersive display-cutout control (`Host.SetImmersive`), player-local gain (`ExoPlayerView.SetVolume` 0–100%), and activity-local brightness (`Host.SystemBrightness`, `Host.SetWindowBrightness` 1–100% or negative to follow system) requiring zero extra system-settings permissions.
-  - Android 12+ Material You tonal palettes (`Host.DynamicPalette`), Jetpack Window foldable hinge posture (`Host.WatchPosture`), Keystore-wrapped 32-byte master keys (`Host.MasterKey`), biometric/device-credential prompts (`Host.AuthenticateDevice`), and ZXing camera QR scanning (`Host.ScanQRCode`).
-  - Cross-app MyGo network bridge (`androidhost.RegisterNetworkBridge(host, onNodeIDChanged)`): registers `MyGo-Network/nodeid`, `bridge`, `androidbridge.BridgeIdleSuspender`, and `netaddr` callbacks backed by `Host.ResolveNodeID`, `Host.WatchNodeID`, `Host.OpenBridgeFD`, `Host.CloseBridge`, and `Host.LinkSnapshotsJSON`. The bundled `AndroidManifest.xml` exports `${applicationId}.mygo.netid` (`MyGoIdentityProvider`, pinned to the four official signing SHA-256 fingerprints in `MyGoCertAllowlist.kt` with 10-minute cooldown caching and lock-free `Earliest-Timestamp Wins` convergence bound to local `ANDROID_ID`) and declares the required `<queries>` entries for `EasyTier MyGo` Binder IPC. Forward Activity foreground transitions to `node.SetForeground(bool)` to apply the configured idle policy. Exclude `mygo_node_id.json` and `no_backup` identity files from Android Auto Backup (`android:fullBackupContent` / `android:dataExtractionRules`) so restored devices never clone another device's `NodeID`.
-- **`transferhost.NewHost()`**:
-  - Wi-Fi transport state (`Host.WiFi`, `Host.Watch`), active-only foreground transfer notifications (`Host.Foreground`), and user-granted Storage Access Framework archiving (`Host.ChooseTree`, `Host.Archive`).
-  - Build unified full-featured Android packages bundling 16 KB-aligned Bionic PIE `libaria2c.so` (`bash tools/build_android_aria2.sh`) and 16 KB-aligned in-process `libeasytier_ffi.so` (`bash tools/build_android_easytier.sh`) into `MEDIA_JNI_LIBS` (or `MEDIA_ARIA_JNI`, defaulting to `build/full/jniLibs`).
+- **Separate queue and settings screens**: `Transfers` mounts the new-transfer form and filterable queue inside a host scroll view; `Preferences` mounts the device editor without refreshing the queue or reading credentials. The draft keeps an unfinished link and destination across navigation to Settings; discard it when the app locks. The form opens for an empty queue. With transfers present, expand the destination summary to add another. Collapsing the form keeps the draft and destination, and queue feedback stays visible.
+- **Focused and search-assisted queues**: `panel.Queue(otherDraft, item)` opens an independent queue focused on a just-approved request, with a separate draft so the original window state survives Back. `panel.TransfersWithSearch(draft, label, start)` adds a host-owned discovery action to the form. `DownloadDraft.Prefill` stages a reviewed magnet without overwriting a later edit.
+- **Combined panel**: `panel.View()` places transfers and engine options on one screen.
 
-## 7. Safe Upgrades, Snapshots, and Diagnostics
+For engine configuration (managed private `aria2c`, external RPC, direct HTTP and peer outbox delegation), staging ownership and the delegation protocol, see [downloads](downloads.md).
 
-- **Pre-upgrade snapshots**: Call `updater.PrepareSafeUpgrade(ctx, node.Store(), dataDir, currentVersion)` before applying an application update, and verify release manifests with `updater.VerifyManifest` and `updater.VerifyArtifactSHA256`. Up to 7 `upgrade-backup-*` snapshots are retained automatically.
-- **Restoring a snapshot**: Close all active `core.Node` / `storage.Store` handles first (or stage a pending restore processed by `core.ApplyPendingDBRestore` at the next startup), then call `storage.RestoreSnapshot(snapshotDir, dataDir)`.
-- **Redacted diagnostics (`GET /api/v1/diagnostics`)**: Call `node.ExportDiagnosticsBundle(ctx)` to collect protocol/database counts, local endpoint tier counts, redacted overlay network status (`network`, omitting all EasyTier secrets), path-redacted FFmpeg/FFprobe availability, probed AV1 encoder capabilities and scrubbed failure reasons, recent tasks, and recent optimizer jobs without exposing user file paths, titles, or credentials.
+### Task Center and Sync Warnings
+
+Partition a task snapshot with `mediagui.GroupTasks` (running, paused, attention, finished). Render height-bounded, path-redacted logs with `mediagui.TaskLog(scrollRegistry, colors, taskID, rawLog, maxHeight)`, passing the window's `reactive.ScrollRegistry` and a stable task ID so scroll positions survive rebuilds. `mediagui.ProgressBar` draws inline scan and import progress. Build deduplicated, path-free guard banners with `mediagui.SyncWarnings`, and call `mediagui.ReadableRoots` off the UI thread to show whether a paused root is readable again without resuming it automatically.
+
+## 7. Add Online Sources and Website Playback
+
+### Optional Adapter Contracts
+
+The `online` package defines optional interfaces for catalog channels and categories (`online.Browser`, `online.CategoryLister`), search (`online.Searcher`), playback resolution (`online.PlaybackResolver`) and magnet discovery (`online.MagnetBrowser`, `online.MagnetSearcher`). It ships no providers, registry, network client or background jobs, and importing it enables nothing. The host implements adapters, discovers capabilities with type assertions and keeps sources, credentials and preferences. Run `go test ./online` to exercise the offline examples. The [online adapter guide](online-adapters.md) covers pagination, date filters, playback expiry, magnet review and error handling.
+
+### Isolated Website Sessions
+
+`online/web` adds HTTPS sessions and playback relays for host-defined origins without GUI dependencies. It has no built-in sources. Describe each source with a `web.Site`, create a client with `web.New`, install the system browser renderer from `mediagui.NewPageRenderer` before the first request, opt in with `SetEnabled`, and read documents inside `web.Request`:
+
+```go
+client := web.New(map[string]web.Site{
+	"example": {Domain: "media.example.com", Render: true, Media: true},
+})
+client.RenderPage = mediagui.NewPageRenderer(win)
+client.SetEnabled("example", true)
+
+type listing struct {
+	root *html.Node
+	base *url.URL
+}
+got, err := web.Request(ctx, client, "example", func(ctx context.Context, _ uint64) (listing, error) {
+	root, base, err := client.Document(web.WithReadySelector(ctx, ".card"), "example", "https://media.example.com/new")
+	return listing{root, base}, err
+})
+if err != nil {
+	return err
+}
+_ = got
+```
+
+- `SetEnabled(source, false)` cancels in-flight transfers, and a later opt-in never inherits cookies or pending results. `SetDomain` retires the old origin's requests, cookies, learned paths and cursors; enable the new origin explicitly.
+- Direct requests accept only public HTTPS destinations, and every connection checks the resolved addresses. Artwork (`Client.Cover`) and streams carry no page cookies. Asset hosts must be approved through `Site.AllowAsset`.
+- `web.WithReadySelector` asks the renderer to wait briefly (at most 2.5 seconds within the caller's deadline) for asynchronously inserted content. Without a renderer, or when `NewPageRenderer` returns nil because no isolated engine is installed, documents are read directly.
+- `Client.DirectStreams` extracts direct video choices from a verified item page. `Client.ServeStream` serves direct media and supported unencrypted playlists through a temporary loopback URL, checking every target; cancel its context to close the relay.
+- Errors such as `web.ErrVerification`, `web.ErrWebsite`, `web.ErrRestricted` and `web.ErrNoRenderer` retain no URLs or site responses. `Client.Status` reports the last completed request without probing.
+
+Every page loads in a fresh, untrusted session that cannot call app methods or open popups. Windows uses WebView2, macOS uses WKWebView and Linux uses WebKitGTK 6.0 when installed. Android uses an independent WebView profile when AndroidX WebKit supports multiple profiles. See [platform notes](platform-notes.md) for engine requirements and profile cleanup.
+
+### Website Players and Verification
+
+When playback needs the website's own player or a browser check (`mediagui.NeedsWebsite(err)`), hand the page to a `mediagui.WebsitePlayer`:
+
+```go
+player := &mediagui.WebsitePlayer{Selector: "#player"}
+if err := player.Open(win, client, "example", pageURL, nil, post, func(err error) {
+	showRetry(err)
+}); err != nil {
+	return err
+}
+defer player.Close()
+// Mount player.View() with ui.WebView on desktop, or player.AndroidView() with ui.NativeView on Android.
+```
+
+Call `Open` on the UI thread; `post` schedules callbacks on the UI thread. `Selector` is a trusted CSS selector for the player container: the engine expands a unique match in place and keeps its scripts, controls and media session, while a page without a match stays usable for sign-in. Without an isolated engine, `Open` hands the address to the system browser and both views are nil. Close the player on lock, hide or exit, and render related items in the host's own navigation tree.
+
+For a user-assisted check on Android, open the approved original address with `mediagui.NewSiteVerification(target, post, failed)`, mount its `View()` and call `Cookies()` only when the user asks to recheck; this requires WebView `GET_COOKIE_INFO` support. Pass accepted records through the one-use callback from `Client.Verification`, then retry the original operation while its view is still active. Close the check on cancellation or backgrounding without submitting its records.
+
+## 8. Coordinate Independent Viewers
+
+`watchparty` coordinates separate players in an explicitly opened, temporary session. It has no dependency on libraries, pairing or user data, and an application that only calls `core.Open` starts no session or listener.
+
+```go
+party, err := watchparty.Listen("127.0.0.1:0")
+if err != nil {
+	return err
+}
+defer party.Close()
+
+inv, err := party.Invite(5 * time.Minute)
+if err != nil {
+	return err
+}
+// Deliver inv privately. The viewer confirms the sender and destination, then:
+viewer, err := watchparty.Join(ctx, inv, watchparty.Permissions{Control: true, Seek: true})
+if err != nil {
+	return err
+}
+defer viewer.Leave(context.Background())
+```
+
+`Listen` opens an independent TLS 1.3 listener on a concrete IP and port. Invitations are single-use, expire within five minutes and contain a secret, so send each one over a trusted private channel and keep it out of logs. `party.Owner` is the initiating player; `party.Grant` limits who may control playback and seek. Each viewer chooses an authorized local source and reports `Ready` with its own `Binding` before following synchronized seeks, and only `Update.SeekTo` triggers a seek. Run `go run ./watchparty/cmd/demo` with FFmpeg on `PATH` for a three-process example. [Watching together](watchparty.md) describes the full protocol, reconnection and drift correction.
+
+## 9. Wire Android Host Services
+
+Android applications integrate two `//mygo:native` Kotlin bridges. On other platforms their constructors return `errors.ErrUnsupported`.
+
+### Platform Services and Playback (`androidhost`)
+
+Register the network bridge before starting overlay networking, and derive playback capabilities from the device decoders:
+
+```go
+host, err := androidhost.NewHost()
+if err != nil {
+	return err
+}
+bridge := androidhost.RegisterNetworkBridge(host, func(id string) { node.UpdateMyGoNodeID(id) })
+defer bridge.Close()
+if err := node.StartNetwork(core.NetworkOptions{}); err != nil {
+	return err
+}
+
+caps := resolver.NativeMKVClientCaps()
+for _, d := range host.Decoders() {
+	if !d.Hardware {
+		continue
+	}
+	switch d.Codec {
+	case "av1":
+		caps.SupportsAV1 = true
+	case "hevc":
+		caps.SupportsHEVC = true
+	case "h264":
+		caps.SupportsH264 = true
+	}
+}
+```
+
+This example counts hardware decoders only; `DecoderCap.BitDepth10` reports 10-bit support.
+
+- **Media3 playback**: `androidhost.NewExoPlayerView()` embeds an AndroidX Media3 player through `ui.NativeView`, with `Load(url, startMs)`, track listing and selection, `WatchPlayback` position and buffering callbacks, and player-local gain (`SetVolume` in percent). `Host.SetImmersive` toggles fullscreen display-cutout layout and `Host.SetOrientation` requests `landscape`, `portrait` or `auto`. `Host.SystemBrightness` and `Host.SetWindowBrightness` (percent, or negative to follow the system) adjust activity-local brightness without system-settings permissions.
+- **Device services**: Android 12+ Material You palettes (`Host.DynamicPalette`), Jetpack Window hinge posture (`Host.WatchPosture`), Keystore-wrapped 32-byte master keys (`Host.MasterKey`, stored in `noBackupFilesDir`), biometric or device-credential prompts (`Host.AuthenticateDevice`) and camera QR scanning (`Host.ScanQRCode`).
+- **Cross-app MyGo network bridge**: `androidhost.RegisterNetworkBridge(host, onConverged)` registers the `MyGo-Network` `nodeid`, `bridge` (including `androidbridge.BridgeIdleSuspender`) and `netaddr` hooks backed by `Host.ResolveNodeID`, `Host.WatchNodeID`, `Host.OpenBridgeFD`, `Host.CloseBridge` and `Host.LinkSnapshotsJSON`, and returns an `io.Closer` that unregisters them. The bundled `AndroidManifest.xml` exports `${applicationId}.mygo.netid` (`MyGoIdentityProvider`, restricted to the four signing SHA-256 fingerprints in `MyGoCertAllowlist.kt`, with a 10-minute reconciliation cooldown and lock-free earliest-timestamp-wins convergence bound to the local `ANDROID_ID`) and declares the `<queries>` entries for `EasyTier MyGo` Binder IPC.
+- **Identity and lifecycle**: Forward Activity foreground transitions to `node.SetForeground(bool)` to apply the configured idle policy. The converged identity is stored in `mygo_node_id.json` under `filesDir`; exclude it from Auto Backup (`android:fullBackupContent` / `android:dataExtractionRules`) so a restored device never clones another device's `NodeID`.
+- **Website views**: `androidhost.NewSiteView()` provides the single-use, profile-isolated WebView used by `mediagui` for document reads, website players and verification.
+
+### Transfers and Storage Access (`download/transferhost`)
+
+`transferhost.NewHost()` exposes only the app's own executable directory (`Host.Binary`), Wi-Fi state without a cellular underlying network (`Host.WiFi`, `Host.Watch`, which also reports data-sync service timeouts), active-only foreground transfer notifications with host-localized copy (`Host.Foreground`), and user-granted Storage Access Framework export (`Host.ChooseTree`, `Host.Archive`, which verifies the new document without removing the private original).
+
+### Unified 16 KB JNI Builds
+
+Android packages are built as one full-featured variant. `bash tools/build_android_aria2.sh` produces a 16 KB-aligned Bionic PIE `libaria2c.so`, and `bash tools/build_android_easytier.sh` produces the 16 KB-aligned in-process `libeasytier_ffi.so` (EasyTier `v2.7.2`, LGPL-3.0-or-later, loaded with `dlopen`). Both default to `build/full/jniLibs` for `arm64-v8a`. The `download/transferhost` Gradle module packages libraries from `MEDIA_JNI_LIBS`, falling back to `MEDIA_ARIA_JNI` and then `build/full/jniLibs`. Native binaries are never committed; see [third-party notices](third-party.md) for redistribution rules.
+
+## 10. Upgrade Safely and Collect Diagnostics
+
+### Pre-Upgrade Snapshots and Rollback
+
+Verify a release and snapshot all three databases before replacing the application:
+
+```go
+if err := updater.VerifyManifest(manifest, releaseKey); err != nil {
+	return err
+}
+if err := updater.VerifyArtifactSHA256(artifactPath, manifest.SHA256); err != nil {
+	return err
+}
+snapshot, err := node.PrepareSafeUpgrade(ctx, manifest.Version)
+if err != nil {
+	return err
+}
+_ = snapshot // keep for node.RollbackUpgrade if the updated build fails its health check
+```
+
+`node.PrepareSafeUpgrade` wraps `updater.PrepareSafeUpgrade`, writing a verified `VACUUM INTO` copy of `catalog.db`, `media.db` and `userdata.db` into `<dataDir>/upgrade-backup-<version>/` through a temporary directory so an older snapshot is never removed before the new one succeeds. Opening a node keeps at most `updater.DefaultMaxBackups` (`7`) snapshots. Any pending schema migration in `storage.Open` takes its own verified snapshot first, and `db/.schema-upgrading` triggers automatic rollback from `upgrade-backup-pre-migrate` on the next open.
+
+### Restoring a Snapshot
+
+`node.RollbackUpgrade` and `storage.RestoreSnapshot(snapshotDir, dataDir)` run only after every `core.Node` and `storage.Store` handle is closed. From a running node, call `node.StageLocalDBRestore(ctx, snapshotDir)` instead: it validates the snapshot, saves the live databases to `upgrade-backup-pre-restore`, and stages the restore for `core.ApplyPendingDBRestore`, which `core.Open` runs automatically on the next start.
+
+### Redacted Diagnostics
+
+`node.ExportDiagnosticsBundle(ctx)` (`GET /api/v1/diagnostics`, or `node.WriteDiagnosticsJSON` for a `0600` file) collects protocol and database counts, local endpoint tier counts, redacted overlay network status (`network`, without EasyTier secrets), path-redacted FFmpeg and FFprobe availability, probed AV1 encoder capabilities with scrubbed failure reasons, recent tasks and recent optimizer jobs. It never includes tokens, user file paths, titles or credentials, and its `telemetry` field is always `permanently_off`.
