@@ -53,3 +53,21 @@ When testing changes across `MyGo-MediaCore`, `MyGo-UI`, and a downstream host a
 2. Never edit files inside the Go module cache and never commit a `replace` directive to `go.mod`.
 3. Land and verify shared UI changes in `MyGo-UI` first, tag and publish when authorized, and then update `go.mod` here with `GOWORK=off`.
 4. Confirm `go list -m -f '{{.Path}} {{.Version}} {{.Replace}}' github.com/YuanZhe-99/MyGo-UI` prints `<nil>` for `Replace` before running the standalone verification gate above.
+
+## CI and release verification
+
+`CI` runs on pull requests, pushes to `main` and manual dispatch. The `Result` job checks the expected jobs against the change classification. Ordinary documentation edits can omit platform jobs. An unknown base, a change to the version history or a manual check runs the full matrix. `GOWORK=off` isolates the module. CI runs `python3 -B -m unittest discover -s .github/scripts` and validates the workflow syntax with a checksum-pinned actionlint binary.
+
+Run `Release` manually for a preview without production signing keys or publication. Pull requests that change delivery scripts also get a preview. Only a pushed annotated `vX.Y.Z` tag can publish. Push the commit first, let the full `main` CI pass, then push the tag. Preflight checks the exact commit, the version and both histories. Publication verifies the remote draft and the published files. A conflicting draft or a public release is never overwritten. The `release-preview` artifact contains the bilingual page.
+
+The tag workflow calls `ci.yml` for the module matrix and creates a source release with a versioned `go get` command.
+
+The complete race suite runs in parallel with the regular matrix on each supported desktop host. The SQLite scenarios retain their extended timeout.
+
+### Runner selection
+
+Hosted runners are the default. `MYGO_MACOS_ARM64_RUNNER`, `MYGO_MACOS_X64_RUNNER` and `MYGO_LINUX_ARM64_RUNNER` select `github` or `self-hosted` for existing targets. `MYGO_MACOS_RELEASE_RUNNER` selects a separate signing Mac where applicable. Provide a read-only `MYGO_RUNNER_READ_TOKEN` for the repository runner inventory. Before dispatch, `MYGO_RUNNER_FALLBACK=github` chooses the matching hosted platform if no eligible runner is available. Set `stop` to fail instead. After dispatch, GitHub queues the selected job. Cancel and rerun it if the machine goes offline.
+
+Use isolated ephemeral workers restricted to trusted workflows. Standard self-hosted labels must include OS, architecture and `mygo-native` for tests, `mygo-release` for signing or `mygo-apple-lab` for the isolated Linux ARM64 job. Labels alone cannot restrict access. Keep untrusted pull requests on hosted runners. Configure access controls before registering a worker.
+
+`MYGO_MACOS_UNDER_LINUX` defaults to `off`. `manual` accepts a manual experiment on `main`, and `shadow` also runs alongside pushes to `main`. The experiment cross-compiles for Darwin without an Apple SDK. Only an authorized, separately provisioned Linux worker with `MYGO_APPLE_LAB_APPROVED=true` can run the optional `/opt/mygo-lab/bin/macos-under-linux` adapter. It receives `--source`, `--output` and `--commit`. No release consumes these outputs. Native checks remain required.

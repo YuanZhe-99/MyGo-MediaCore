@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/build.yml'
+      - '.github/scripts/**'
+      - '.github/distribution.json'
+      - 'packaging/**'
+      - 'scripts/build*.sh'
+      - 'tools/package*'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GOWORK: 'off'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check version, tag and main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/release.py preflight
+
+  verify:
+    name: Verify module
+    needs: preflight
+    uses: ./.github/workflows/ci.yml
+
+  preview:
+    name: Preview
+    if: github.event_name != 'push'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify packages and render release preview
+        run: python3 -B .github/scripts/release.py preview
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          if-no-files-found: error
+          name: release-preview
+          path: ${{ runner.temp }}/delivery/preview.md
+          retention-days: 7
+
+  publish:
+    name: Publish and audit
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    concurrency:
+      group: publish-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify assets, stage draft and audit publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/release.py publish
