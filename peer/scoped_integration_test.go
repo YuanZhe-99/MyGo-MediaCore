@@ -74,10 +74,15 @@ func TestLegacyPortEvidence(t *testing.T) {
 
 // TestStandalonePortRecovery checks pinned manifest and ping requests after the only saved port disappears.
 func TestStandalonePortRecovery(t *testing.T) {
+	// Each node migrates its own SQLite databases. Keep that work outside the
+	// port recovery budget, especially on instrumented Windows builds.
+	setup, stop := context.WithTimeout(t.Context(), time.Minute)
+	defer stop()
+	client := newStreamNode(t, setup, "client", net.IPv4(10, 3, 2, 1).String())
+	server := newStreamNode(t, setup, "remote", net.IPv4(10, 3, 2, 2).String())
+	stop()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	client := newStreamNode(t, ctx, "client", net.IPv4(10, 3, 2, 1).String())
-	server := newStreamNode(t, ctx, "remote", net.IPv4(10, 3, 2, 2).String())
 	if err := server.db.UpsertPairedPeer(ctx, storage.PairedPeer{NodeID: client.id.NodeID, CertSHA256: client.id.CertSHA256}); err != nil {
 		t.Fatal(err)
 	}

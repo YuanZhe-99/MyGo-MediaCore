@@ -64,7 +64,7 @@ Run `Release` manually for a preview without production signing keys or publicat
 
 The tag workflow calls `ci.yml` for the module matrix and creates a source release with a versioned `go get` command.
 
-The complete race suite runs in parallel with the regular matrix on each supported desktop host. The SQLite scenarios retain their extended timeout.
+The complete race suite runs in parallel with the regular matrix on each supported desktop host. The SQLite scenarios retain their extended timeout. Network recovery tests start their 10-second resume and shutdown checks or 15-second port recovery check after creating the test nodes and their databases.
 
 ### Runner selection
 

@@ -165,8 +165,10 @@ func TestResumeDuringCatalogRequest(t *testing.T) {
 
 // testCatalogRequestResume runs the same transition with and without inbound access.
 func testCatalogRequestResume(t *testing.T, mobile bool) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+	// The handler can run during setup. Stop it on test exit without charging
+	// database migrations to the foreground transition's deadline.
+	fixture, stop := context.WithCancel(t.Context())
+	defer stop()
 	oldCanceled := make(chan struct{})
 	next := make(chan struct{})
 	requests := make(chan string, 4)
@@ -183,21 +185,21 @@ func testCatalogRequestResume(t *testing.T, mobile bool) {
 		device := peer.DecodeMyGoNodeIDHeader(r.Header.Get(peer.HeaderMyGoNodeID()))
 		select {
 		case requests <- device:
-		case <-ctx.Done():
+		case <-fixture.Done():
 			return
 		}
 		if initial {
 			select {
 			case <-r.Context().Done():
 				close(oldCanceled)
-			case <-ctx.Done():
+			case <-fixture.Done():
 			}
 			return
 		}
 		if device != converged {
 			select {
 			case <-next:
-			case <-ctx.Done():
+			case <-fixture.Done():
 				return
 			}
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -214,6 +216,8 @@ func testCatalogRequestResume(t *testing.T, mobile bool) {
 			t.Fatal(err)
 		}
 	}
+	ctx, cancel := context.WithTimeout(fixture, 10*time.Second)
+	defer cancel()
 	receive := func() string {
 		t.Helper()
 		select {
@@ -247,8 +251,6 @@ func testCatalogRequestResume(t *testing.T, mobile bool) {
 
 // TestCloseDuringNetworkRebuild interrupts replacement while its initial arbitration is blocked.
 func TestCloseDuringNetworkRebuild(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
 	n, err := OpenWithForeground(t.Context(), t.TempDir(), nil, false)
 	if err != nil {
 		t.Fatal("open hidden node")
@@ -265,6 +267,9 @@ func TestCloseDuringNetworkRebuild(t *testing.T) {
 		t.Fatal("transfer denied")
 	}
 	old := n.networkManager().RouteContext()
+	// Measure replacement and shutdown after the initial node is ready.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	entered, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
