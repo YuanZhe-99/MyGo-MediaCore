@@ -1,5 +1,13 @@
 # Version history
 
+## v0.7.1
+
+- Hosts can reuse a successful [verification session](user-guide.md#continue-a-metadata-lookup-after-verification) for another work on the same site and HTTPS host. Idle sessions expire after 15 minutes. Each work keeps its own request and identity checks.
+- A pending connectivity check no longer replaces the first item lookup. Private views can return from approved account pages. Android supports these redirects and can unload an idle document without exporting credentials.
+- Repeated metadata proposals preserve pending and completed reviews. Background enrichment skips pending and reviewed works.
+- Desktop web views use a host timer for dynamic pages so throttled script timers cannot stall the readiness check.
+- Go `1.27.5`, MyGo `v1.0.0-beta.20`, MyGo-UI `v0.3.1`, MyGo-Network `v0.4.0` and MyGo-Helper `v0.1.2` checked, unchanged.
+
 ## v0.7.0
 
 - [Direct Play](architecture.md#streaming-playback-and-av1-optimization) limits the wait for the first media byte and prefers another authorized path after a stall. Hosts can observe read progress, interruptions and access denials. Range checks reject changes in the requested interval, file length or previously reported digest.

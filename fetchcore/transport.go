@@ -289,7 +289,7 @@ func metadataGate(body string) (challenge, login bool) {
 	if err != nil {
 		return false, false
 	}
-	var content, widget, password bool
+	var content, widget, password, interstitial bool
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if challenge {
@@ -297,6 +297,10 @@ func metadataGate(body string) (challenge, login bool) {
 		}
 		if n.Type == html.TextNode {
 			text := strings.ToLower(strings.Join(strings.Fields(n.Data), " "))
+			switch strings.TrimRight(text, ". …。") {
+			case "安全验证", "安全驗證", "人机验证", "人機驗證", "人間であることを確認してください", "security verification", "human verification", "captcha":
+				interstitial = true
+			}
 			if strings.Contains(text, "verify you are human") || strings.Contains(text, "verify you are a human") || strings.HasPrefix(text, "checking your browser") || strings.HasPrefix(text, "attention required! | cloudflare") || strings.TrimRight(text, ". …") == "just a moment" {
 				challenge = true
 			}
@@ -329,12 +333,17 @@ func metadataGate(body string) (challenge, login bool) {
 						password = true
 					}
 				case "src":
-					if n.Data == "iframe" && strings.Contains(a.Val, "captcha-delivery") {
+					if n.Data == "iframe" && (strings.Contains(a.Val, "captcha-delivery") || strings.Contains(a.Val, "/challenge-platform/") || strings.Contains(a.Val, "/recaptcha/api2/anchor")) {
 						widget = true
 					}
 				}
 			}
 			if n.Data == "script" {
+				// The challenge bootstrap also appears on localized interstitials.
+				// A passive script URL on a normal page is insufficient evidence.
+				if n.FirstChild != nil && strings.Contains(n.FirstChild.Data, "window._cf_chl_opt") {
+					widget = true
+				}
 				return
 			}
 		}
@@ -343,7 +352,7 @@ func metadataGate(body string) (challenge, login bool) {
 		}
 	}
 	walk(root)
-	return challenge || widget && !content && !password, password && !content
+	return challenge || widget && (!content || interstitial) && !password, password && !content
 }
 
 // ChainProvider returns the first valid candidate unless the host requests enrichment.
@@ -400,14 +409,13 @@ func (c *ChainProvider) lookup(ctx context.Context, q LookupQuery, work *Continu
 		if filter, ok := m.(interface{ SupportsQuery(LookupQuery) bool }); ok && !filter.SupportsQuery(q) {
 			continue
 		}
-		skip := c.ShouldSkip != nil && c.ShouldSkip(m.ID())
 		if work != nil && work.blocked(c, m, q) {
 			if work.requests[m.ID()] != nil {
 				challenge = &ChallengeError{SiteID: m.ID(), IsChallenge: true}
 			}
 			continue
 		}
-		if skip {
+		if c.ShouldSkip != nil && c.ShouldSkip(m.ID()) {
 			if work != nil {
 				work.incomplete = true
 			}

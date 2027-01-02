@@ -24,7 +24,7 @@ MyGo-MediaCore 将 **Windows、macOS、Linux 与 Android** 均作为一等目标
 - **实时读取注册表与包管理器路径**：当用户在宿主运行期间通过 WinGet、Scoop、Chocolatey 或安装包新安装了 FFmpeg 时，`ffmpegbin` 会直接读取注册表 `HKCU\Environment` 与 `HKLM\...\Session Manager\Environment` 中的最新 `Path` 以及常见包管理器安装目录，无需注销或重启系统会话即可识别。
 - **硬件 AV1 编码器并发探测**：`optimizer.ProbeEncoders` 采用 `256x256` 合成测试帧并发实测各候选编码器（满足 NVIDIA NVENC 最小宽度 145 像素与 AMD AMF 64×16 VCN 尺寸下限），在显卡不支持 10-bit `p010le` 时自动回退测试硬件原生 8-bit `nv12`，并显式传入各厂商所需的码率控制参数（`av1_nvenc` 使用 `-rc vbr -cq`，`av1_amf` 使用 `-rc cqp -qp_i -qp_p`，`av1_qsv` 使用 `-global_quality`）。
 - **跨平台相对路径合规校验**：`safefs.ValidateRelPathForTargetOS` 在本机整理与跨系统同步入库时统一拦截 Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9`）、末尾句点或空格以及非法路径字符。
-- **网站视图**：内嵌网站播放器使用系统 WebView2 运行时，沿用其自带的用户代理，并运行在不向 Go 暴露任何桥接接口的临时非受信会话中。
+- **网站视图**。内嵌网站播放器使用系统 WebView2 运行时，沿用其自带的用户代理，并运行在不向 Go 暴露任何桥接接口的临时非受信会话中。WebView2 可能降低隐藏视图中计时器的触发频率。桌面渲染器由 Go 调度内容就绪检查，避免选择器未匹配时耗尽整个页面的请求时限。
 
 ## macOS
 
@@ -42,7 +42,7 @@ MyGo-MediaCore 将 **Windows、macOS、Linux 与 Android** 均作为一等目标
 
 ## Android
 
-`PlaybackUpdate.WaitingForMedia` 结合 Media3 的播放意图、缓冲、播放抑制和结束状态，供宿主区分远端串流停顿和用户主动暂停。`SiteView.ReadVerification` 使用当前验证视图的独立配置读取指定 HTTPS 文档，核对原始主机和端口，并在页面切换或取消后丢弃迟到的快照。
+`PlaybackUpdate.WaitingForMedia` 结合 Media3 的播放意图、缓冲、播放抑制和结束状态，供宿主区分远端串流停顿和用户主动暂停。`SiteView.LoadVerification` 可放行宿主指定的登录域名。`SiteView.ReadVerification` 返回指定的 HTTPS 文档，核对原始主机和端口，并在页面切换或取消后丢弃迟到的快照。`SiteView.IdleVerification` 用空白页替换当前文档，保留隔离配置供短时复用。
 
 - **原生播放、窗口亮度与独立音量控制（`androidhost`）**：`ExoPlayerView` 通过 `ui.NativeView` 将 AndroidX Media3 `1.11.2` 原生播放器直接嵌入 MyGo 界面树，支持本机回环 mTLS HTTP Range 直连与实时转码流播放、音轨/字幕切换以及全屏刘海区沉浸延展（`Host.SetImmersive`）。`Host.SystemBrightness` 与 `Host.SetWindowBrightness` 仅调节当前窗口的 `WindowManager.LayoutParams.screenBrightness`（`1–100%`，传负值恢复跟随系统），`ExoPlayerView.SetVolume` 仅调节当前播放器实例增益（`0–100%`）；两者均在 Android 主线程执行，无需 `WRITE_SETTINGS` 权限，也不会改动系统全局亮度与媒体音量。
 - **硬解能力探测、折叠姿态与硬件密钥库**：`Host.Decoders` 枚举 `MediaCodecList` 中的 AV1、HEVC 与 H.264 8-bit/10-bit 软硬件解码器，供 `resolver` 在设备具备硬解时优先选择直连播放；`Host.WatchPosture` 接入 Jetpack Window `1.5.1` 实时推送 `FoldingFeature` 铰链区域以适配折叠屏与平板分栏；`Host.DynamicPalette` 提取 Android 12+ Material You 动态色板；`Host.MasterKey` 使用 Android Keystore 封装 32 字节主密钥；`Host.AuthenticateDevice` 调用系统生物识别与锁屏凭据验证；`Host.ScanQRCode` 提供内置 ZXing 配对扫码界面。

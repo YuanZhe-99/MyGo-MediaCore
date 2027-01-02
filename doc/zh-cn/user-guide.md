@@ -9,7 +9,7 @@
 在 Go `1.27.5+` 模块中安装当前发行标签：
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.7.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.7.1
 ```
 
 本模块基于 MyGo `v1.0.0-beta.20`、MyGo-UI `v0.3.1`、MyGo-Network `v0.4.0`、MyGo-Helper `v0.1.2` 与 `modernc.org/sqlite` `v1.64.0` 构建。无头节点、存储与传输包不引入 `mediagui` 或 MyGo-UI，其中 `storage`、`download`、`online`、`online/web` 与 `watchparty` 完全不依赖 MyGo。可复用响应式视图位于 `mediagui`，Android 系统桥接位于 `androidhost` 与 `download/transferhost` 原生模块。
@@ -105,13 +105,15 @@ _ = report
 
 ### 人工验证后继续检索元数据
 
-保持原检索请求连接不关闭。任务会先处理完其他可执行的作品，随后停在 `verification_required` 状态等待。通过第二个已认证连接请求 `GET /api/v1/sources/challenges`（或调用 `node.ListFetchChallenges`），查看各站点受影响的作品数、任务 ID、验证代次与最近一次重试结果。单纯的连通性探测无法证明原条目已可访问。
+保持原检索请求连接不关闭。任务会先处理完其他可执行的作品，随后停在 `verification_required` 状态等待。通过第二个已认证连接请求 `GET /api/v1/sources/challenges`（或调用 `node.ListFetchChallenges`），查看各站点受影响的作品数、任务 ID、验证代次与最近一次重试结果。受影响作品数为零时，可在隔离浏览器中复查连通性。这只能确认探测页面可访问。首次查询作品时会取代尚未处理的连接检查。若复查已在进行，新加入的作品会获得独立的验证代次。
 
 对于已登记的 HTTPS Cookie 站点，登录失效同样会保留原检索请求并将 `lastError` 设为 `waiting_auth`，请通过该站点登记的登录页完成登录后重试原条目；配置缺失或 API 密钥被拒则遵循对应来源的凭据设置，不会开启 Cookie 会话。
 
-使用应用内隔离浏览器时，在界面线程以原始目标地址和桌面网页获取 `SiteVerification.MetadataReader`。Android 使用正在显示的验证视图，网页参数传 nil。用户明确确认后，在工作线程将读取函数和本次验证代次传给 `Node.RecheckFetchInBrowser`。每次同源元数据读取上限为 2 MiB，限时 20 秒。调用 `DoMetadataGET` 时请传入站点限流器。调用返回匹配和未命中的条目数，实际写入和冲突情况以任务结果为准。
+对已登记的公开或可选 Cookie 的 HTTPS 站点，在界面线程以原始目标地址和桌面网页获取 `SiteVerification.MetadataReader`。Android 使用正在显示的验证视图，网页参数传 nil。用户明确确认后，在工作线程将读取函数和本次验证代次传给 `Node.RecheckFetchInBrowser`。每次同源元数据读取上限为 2 MiB，限时 20 秒。调用 `DoMetadataGET` 时请传入站点限流器。调用返回匹配和未命中的条目数，实际写入和新增冲突以任务结果为准。同一字段的相同候选值已待审核或已处理时，不会重复提醒。要为已审核的作品继续补充资料，请手动运行 Fetch。
 
 若详情页要求二次验证，请保留原视图，刷新目标地址与代次，等待用户再次确认。实现 `fetchcore.VerifiedProvider.LookupVerified` 的适配器可在重新搜索前读取刚通过验证的页面，须按原查询核对来源、路径和条目身份。取消或锁定时先取消上下文，再销毁隔离视图。
+
+如需为后续手动查询复用会话，请为每个宿主配置单独创建 `mediagui.VerificationSessions`。作品复查匹配成功或明确未命中后，隐藏视图并卸载文档，向 `Keep` 传入站点 ID、原 HTTPS 地址、视图和界面调度函数。`Take` 只允许同一站点、同一主机的一个调用方取走该视图。请使用新作品的地址和验证代次。若站点再次要求验证，显示视图并等待用户操作。视图闲置 15 分钟后自动销毁。跳过来源或更改凭据时调用 `Forget`，锁定、挂起或退出时调用 `Clear`。连接探测、手动粘贴的 Cookie 和 API 密钥均不在复用范围内。
 
 用户完成站点自身的验证后，将观测到的 `generation` 提交至 `POST /api/v1/sources/challenges/{siteID}/resolve`（`node.RecheckFetchChallenge`）。仅对以 `fetchcore.SiteAuthOptionalCookie` 注册的站点可附带临时 `cookie`；`DoMetadataGET` 仅在本次重试中将其发往已登记的 HTTPS 同源地址，绝不改写已保存的凭据。一旦匹配成功或确认未命中，原检索即告完成。若仍失败，刷新列表获取下一代次，并根据 `lastError` 区分验证、登录、限流、访问受限、网络或解析故障。调用 `POST /api/v1/sources/challenges/{siteID}/skip`（`node.SkipFetchChallenge`）可跳过该站点，也可取消单个任务；手动暂停保持有效。若等待满 30 分钟仍无就绪作品（`verification_expired`）或进程重启导致验证中断（`verification_interrupted`），请对未完成作品重新发起检索。
 

@@ -169,6 +169,10 @@ type SiteView interface {
 	WatchPage(onPage func(SiteDocument)) io.Closer
 	// Load opens an HTTPS address once. Only document reads may seed host-scoped verification cookies.
 	Load(address, script string, document bool, cookies []string) error
+	// LoadVerification opens a private check with optional first-party DNS roots for visible navigation only.
+	LoadVerification(address string, domains []string) error
+	// IdleVerification unloads the document while preserving the isolated verification profile.
+	IdleVerification() error
 	// VerificationCookies returns cookie records for the original visible page only.
 	VerificationCookies() ([]string, error)
 	// ReadVerification reads an approved metadata page within this verification's HTTPS origin.

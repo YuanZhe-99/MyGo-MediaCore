@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -448,6 +450,90 @@ func (s *Store) MarkFetchProvenanceUndone(ctx context.Context, batchID string) e
 	return err
 }
 
+// fetchProposals compares the alternatives independently of source order,
+// confidence and the current value, which can change when other fields merge.
+func fetchProposals(candidates []ReviewCandidate, field string) []string {
+	var values []string
+	for _, candidate := range candidates {
+		v := strings.ToLower(strings.TrimSpace(candidate.Fields[field]))
+		if candidate.Source == "Current" || v == "" {
+			continue
+		}
+		if field == "performers" {
+			names := strings.Split(v, ",")
+			for i := range names {
+				names[i] = strings.TrimSpace(names[i])
+			}
+			slices.Sort(names)
+			v = strings.Join(names, ",")
+		}
+		values = append(values, v)
+	}
+	slices.Sort(values)
+	return slices.Compact(values)
+}
+
+// QueueFetchReview inserts only new disagreements for a work, including when
+// older records contain a full snapshot. The immediate transaction serializes
+// concurrent fetches and review decisions. Returns true only for a new item.
+func (s *Store) QueueFetchReview(ctx context.Context, mid identity.MediaID, lib identity.LibraryID, fields []string, candidates []ReviewCandidate) (bool, error) {
+	tx, err := s.mediaDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT candidates_json FROM review_items WHERE media_id = ? AND kind = 'fetch_conflict'`, mid)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	remaining := slices.Clone(fields)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return false, err
+		}
+		var old []ReviewCandidate
+		if json.Unmarshal([]byte(raw), &old) != nil {
+			continue
+		}
+		remaining = slices.DeleteFunc(remaining, func(field string) bool {
+			return slices.Equal(fetchProposals(old, field), fetchProposals(candidates, field))
+		})
+		if len(remaining) == 0 {
+			return false, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	var proposals []ReviewCandidate
+	for _, c := range candidates {
+		c.Fields = maps.Clone(c.Fields)
+		maps.DeleteFunc(c.Fields, func(k, _ string) bool { return !slices.Contains(remaining, k) })
+		if c.Source == "Current" || len(c.Fields) > 0 {
+			proposals = append(proposals, c)
+		}
+	}
+	raw, err := json.Marshal(proposals)
+	if err != nil {
+		return false, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO review_items (review_id, media_id, library_id, kind, summary, candidates_json, status, node_id, created_at)
+		VALUES (?, ?, ?, 'fetch_conflict', ?, ?, 'pending', ?, ?)`, identity.NewFileID(), mid, lib, "Providers disagree on "+strings.Join(remaining, ", "), string(raw), s.localNode, s.nowUnix())
+	if err != nil {
+		return false, err
+	}
+	// Keep review protection for populated fields even if an empty field needs attention.
+	if _, err := tx.ExecContext(ctx, `UPDATE works SET review_state = 'pending' WHERE media_id = ? AND review_state != 'reviewed'`, mid); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // UpsertReviewItem creates or updates a pending review item for mediaID and
 // flags the work's review_state as pending.
 func (s *Store) UpsertReviewItem(ctx context.Context, item ReviewItem) (ReviewItem, error) {
@@ -594,29 +680,33 @@ func (s *Store) GetReviewItem(ctx context.Context, reviewID string) (ReviewItem,
 	return it, nil
 }
 
-// ResolveReviewItem marks reviewID as resolved or dismissed and clears the
-// work's review_state when no other pending items remain for that work.
+// ResolveReviewItem applies one decision to identical pending Fetch copies from
+// older runs and marks the work reviewed when no other pending items remain.
 func (s *Store) ResolveReviewItem(ctx context.Context, reviewID, status string) (identity.MediaID, error) {
 	if status != "dismissed" {
 		status = "resolved"
 	}
-	var mid string
-	if err := s.mediaDB.QueryRowContext(ctx, `SELECT media_id FROM review_items WHERE review_id = ?`, reviewID).Scan(&mid); err != nil {
+	tx, err := s.mediaDB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var mid, kind, raw string
+	if err := tx.QueryRowContext(ctx, `SELECT media_id, kind, candidates_json FROM review_items WHERE review_id = ?`, reviewID).Scan(&mid, &kind, &raw); err != nil {
 		return "", err
 	}
 	now := s.nowUnix()
-	if _, err := s.mediaDB.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE review_items
 		SET status = ?, resolved_at = ?, logical_rev = logical_rev + 1, node_id = ?
-		WHERE review_id = ?`, status, now, string(s.localNode), reviewID); err != nil {
+		WHERE review_id = ? OR (kind = 'fetch_conflict' AND kind = ? AND media_id = ? AND status = 'pending' AND candidates_json = ? AND json_array_length(CASE WHEN json_valid(candidates_json) THEN candidates_json END) > 1)`, status, now, string(s.localNode), reviewID, kind, mid, raw); err != nil {
 		return "", err
 	}
-	var remaining int
-	_ = s.mediaDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_items WHERE media_id = ? AND status = 'pending'`, mid).Scan(&remaining)
-	if remaining == 0 {
-		_, _ = s.mediaDB.ExecContext(ctx, `UPDATE works SET review_state = 'reviewed' WHERE media_id = ?`, mid)
+	if _, err := tx.ExecContext(ctx, `UPDATE works SET review_state = 'reviewed' WHERE media_id = ?
+		AND NOT EXISTS (SELECT 1 FROM review_items WHERE media_id = ? AND status = 'pending')`, mid, mid); err != nil {
+		return "", err
 	}
-	return identity.MediaID(mid), nil
+	return identity.MediaID(mid), tx.Commit()
 }
 
 // CreateOrganizeBatch writes the organize recovery journal header and all

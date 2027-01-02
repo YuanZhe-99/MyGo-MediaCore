@@ -82,7 +82,7 @@ func find(ctx context.Context, a online.Adapter, q online.Query) (online.Page[on
 
 在首次请求前设置 `client.RenderPage = mediagui.NewPageRenderer(window)`。此后，设置了 `Render` 的站点会通过系统内核加载文档，由内核执行网页脚本并获取子资源。每个客户端最多同时渲染两个页面。每个页面使用全新的不受信任会话，只注入 Cookie 存储中与该地址匹配的记录，屏蔽图片、媒体和字体，且只能在所请求的 HTTPS 主机内导航。返回结果是去除脚本、样式和表单字段的快照，上限 4 MiB。渲染读取的时限为 25 秒，直接读取为 18 秒。
 
-桌面端没有可用的隔离内核时，`NewPageRenderer` 返回 nil，`Document` 改为直接读取 HTML。Android 上无法创建站点视图时返回 `ErrNoRenderer`，同样回退为直接读取。对于卡片异步插入的页面，可用 `web.WithReadySelector` 包装上下文。内核在原请求时限内每 100 毫秒检查一次选择器，最多等待 2.5 秒，随后无论是否匹配都会生成快照。
+桌面端没有可用的隔离内核时，`NewPageRenderer` 返回 nil，`Document` 改为直接读取 HTML。Android 上无法创建站点视图时返回 `ErrNoRenderer`，同样回退为直接读取。对于卡片异步插入的页面，可用 `web.WithReadySelector` 包装上下文。宿主在原请求时限内每 100 毫秒检查一次选择器，最多等待 2.5 秒，随后无论是否匹配都会生成快照。桌面端由 Go 计时，避免浏览器对隐藏视图的计时器限速而延长等待。
 
 ### 直接播放源与回环中继
 
@@ -97,5 +97,7 @@ func find(ctx context.Context, a online.Adapter, q online.Query) (online.Page[on
 将 `WebsitePlayer.Selector` 设为宿主提供的可信播放器容器 CSS 选择器。内核在顶层文档中原地放大唯一匹配的容器而不移动它，网站的脚本、控件和媒体会话因此保持运行。没有匹配或匹配多个时，整个页面仍可用于登录和验证。导航始终限于目标页面的 HTTPS 主机。若宿主的页面检查拒绝跳转，嵌入式播放器随即关闭。移交系统浏览器后，后续导航由系统浏览器控制。推荐条目使用宿主自己的原生导航呈现。
 
 ### Android 验证
+
+若人工验证元数据时可能前往来源账号页，请在新实例上调用 `SiteVerification.Open`，传入获准的 HTTPS 地址和宿主配置的域名。`SiteView.LoadVerification` 允许在可见视图内跳转到这些域名及其子域名。`ReadVerification` 在同一配置中返回原请求页面。若跳转后还需用户操作，回调不会暴露跳转地址或页面内容。[短时复用](user-guide.md#人工验证后继续检索元数据)前调用 `IdleVerification` 卸载文档。普通浏览和网站播放仍限于原主机。
 
 文档读取报告 `ErrVerification` 或 `online.ErrUnauthorized` 时，`Client.Verification(err)` 返回被中断的页面和一个一次性回调，该回调仅在同一次启用期间有效。在 Android 上，用 `mediagui.NewSiteVerification(target, post, failed)` 打开该页面，挂载其 `View()`，仅在用户主动要求复查时调用 `Cookies()`。其他平台会收到 `ErrNoRenderer`。读取 Cookie 需要 AndroidX WebKit 支持 `GET_COOKIE_INFO` 特性。`Cookies()` 只保留该页面所在主机的记录。将其转换为 `http.Cookie` 后交给回调，回调会把记录限定到该主机，并只存入页面 Cookie 存储。重试原操作即可判断页面是否可访问。取消、离开页面或切到后台时关闭验证视图，不提交其中的记录。

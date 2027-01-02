@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -875,6 +876,9 @@ func (e *Engine) CheckProviders(ctx context.Context, libraryID identity.LibraryI
 						}
 						st := e.probeSite(ctx, probeCli, spec)
 						e.mu.Lock()
+						if st.Status == "ready" && len(e.waiters[spec.ID]) == 0 && !e.challenges[spec.ID].Rechecking {
+							e.clearChallengeLocked(spec.ID)
+						}
 						if e.siteStatus == nil {
 							e.siteStatus = map[string]SiteStatus{}
 						}
@@ -1292,14 +1296,20 @@ func (e *Engine) fetchWork(ctx context.Context, mediaID identity.MediaID, opts F
 		return false, false, logs, nil
 	}
 
-	// Detect field-level disagreements across enabled providers, skipping locked fields.
-	conflictFields := DetectConflicts(candidates, locked)
+	// Only ask about values this operation can change. Even a previously decided
+	// disagreement must still block automatic selection of either proposal.
+	reviewed := w.ReviewState == "reviewed"
+	overwriteAllowed := (mode == ModeFullRefresh || mode == ModeFields) && !reviewed
+	current := CurrentFieldMap(w, rel)
+	conflictFields := slices.DeleteFunc(DetectConflicts(candidates, locked), func(field string) bool {
+		return !fieldAllowed(field) || !overwriteAllowed && strings.TrimSpace(current[field]) != ""
+	})
 	if len(conflictFields) > 0 {
 		revCands := make([]storage.ReviewCandidate, 0, len(candidates)+1)
 		revCands = append(revCands, storage.ReviewCandidate{
 			Source:     "Current",
 			Confidence: 1.0,
-			Fields:     CurrentFieldMap(w, rel),
+			Fields:     current,
 		})
 		for _, c := range candidates {
 			revCands = append(revCands, storage.ReviewCandidate{
@@ -1312,15 +1322,10 @@ func (e *Engine) fetchWork(ctx context.Context, mediaID identity.MediaID, opts F
 		if reviewLibID == "" {
 			reviewLibID = primaryLibID
 		}
-		_, _ = e.store.UpsertReviewItem(ctx, storage.ReviewItem{
-			MediaID:    mediaID,
-			LibraryID:  reviewLibID,
-			Kind:       "fetch_conflict",
-			Summary:    fmt.Sprintf("Providers disagree on %s", strings.Join(conflictFields, ", ")),
-			Candidates: revCands,
-			Status:     "pending",
-		})
-		conflict = true
+		conflict, err = e.store.QueueFetchReview(ctx, mediaID, reviewLibID, conflictFields, revCands)
+		if err != nil {
+			return false, false, logs, err
+		}
 	}
 
 	// Merge non-conflicting fields in priority order, strictly respecting locks.
@@ -1373,8 +1378,6 @@ func (e *Engine) fetchWork(ctx context.Context, mediaID identity.MediaID, opts F
 		return cp
 	}
 
-	reviewed := w.ReviewState == "reviewed"
-	overwriteAllowed := (mode == ModeFullRefresh || mode == ModeFields) && !reviewed
 	pickStr := func(field, cur string, get func(Candidate) string) string {
 		canon := storage.CanonicalFieldLockName(field)
 		if !fieldAllowed(canon) || locked[field] || locked[canon] || conflictSet[field] || conflictSet[canon] {

@@ -57,7 +57,7 @@ Repository quality is enforced by `guard` (domain-neutrality scan over every pat
 Add the module to a Go `1.27.5+` project at the current published tag:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.7.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.7.1
 ```
 
 | Requirement | Pinned / Verified Version | Notes |

@@ -142,13 +142,7 @@ func NewPageRenderer(w *mygo.Window) func(context.Context, string, []*http.Cooki
 			return "", "", 0, web.ErrRestricted
 		}
 		// Ordinary reads take a single snapshot. Dynamic cards get at most 2.5 s.
-		data, err := page.EvalContext(ctx, `const read=`+documentScript(ctx)+`;
-for (let i=0; i<25; i++) {
-  const result=read(false);
-  if (result !== false) return result;
-  await new Promise(resolve=>setTimeout(resolve,100));
-}
-return read(true);`)
+		data, err := desktopDocument(ctx, page.EvalContext)
 		if err != nil || page.URL() != final {
 			return "", "", 0, web.ErrNetwork
 		}
@@ -159,6 +153,35 @@ return read(true);`)
 		}
 		status, _ := result["status"].(float64)
 		return text, final, int(status), nil
+	}
+}
+
+// desktopDocument uses the host clock because browsers throttle JavaScript
+// timers in offscreen views. Wait only for the requested elements, on the same
+// page and within the caller's deadline. A missing selector still yields HTML.
+func desktopDocument(ctx context.Context, eval func(context.Context, string) (any, error)) (any, error) {
+	script := documentScript(ctx)
+	if web.ReadySelector(ctx) == "" {
+		return eval(ctx, script+"(true)")
+	}
+	const interval = 100 * time.Millisecond
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !time.Now().Before(deadline) {
+			return eval(ctx, script+"(true)")
+		}
+		result, err := eval(ctx, script+"(false)")
+		if err != nil || result != false {
+			return result, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(min(interval, time.Until(deadline))):
+		}
 	}
 }
 

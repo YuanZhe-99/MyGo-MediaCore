@@ -145,13 +145,22 @@ func (w *Continuation) Resume() (WorkResult, error) {
 	return result, err
 }
 
-// blocked joins an existing challenge or honors an explicit skip from the same snapshot.
+// blocked joins a live item challenge or honors an explicit skip. A standalone
+// homepage probe says nothing about access to the requested item. Retire that
+// generation before the first real lookup, except during an active recheck.
 func (w *Continuation) blocked(group, member Provider, q LookupQuery) bool {
 	e := w.engine
-	e.mu.RLock()
-	ch, found := e.challenges[member.ID()]
-	skipped := e.skippedSites[member.ID()]
-	e.mu.RUnlock()
+	id := member.ID()
+	e.mu.Lock()
+	ch, found := e.challenges[id]
+	if found && w.taskID != "" && !ch.Rechecking && len(e.waiters[id]) == 0 {
+		if spec, ok := findSiteSpec(id); ok && ch.URL == spec.ProbeURL {
+			e.clearChallengeLocked(id)
+			found = false
+		}
+	}
+	skipped := e.skippedSites[id]
+	e.mu.Unlock()
 	if found {
 		w.remember(group, member, q, ch.URL)
 		w.requests[member.ID()].login = ch.LastError == "waiting_auth"
@@ -350,6 +359,7 @@ type VerifiedProvider interface {
 }
 
 // RecheckInBrowser repeats the original metadata reads in a user-approved private view.
+// A standalone probe checks reachability only and returns zero work counts.
 // The reader receives the exact HTTPS URL and the byte limit. Only the adapter can confirm a match.
 // Returns: counts of matches and definite misses, including any completed before a later failure.
 func (e *Engine) RecheckInBrowser(ctx context.Context, sid, generation string, read func(context.Context, string, int64) (string, int, error), notify func()) (int, int, error) {
@@ -369,7 +379,8 @@ func (e *Engine) recheck(ctx context.Context, sid, generation string, session re
 	}
 	e.mu.Lock()
 	ch, ok := e.challenges[sid]
-	if !ok || ch.Rechecking || len(e.waiters[sid]) == 0 || generation != "" && ch.Generation != generation {
+	probeOnly := len(e.waiters[sid]) == 0
+	if !ok || ch.Rechecking || probeOnly && session.read == nil || generation != "" && ch.Generation != generation {
 		e.mu.Unlock()
 		return 0, 0, errors.New("fetch: no matching pending lookup")
 	}
@@ -377,18 +388,50 @@ func (e *Engine) recheck(ctx context.Context, sid, generation string, session re
 		spec, ok := findSiteSpec(sid)
 		u, err := url.Parse(ch.URL)
 		probe, probeErr := url.Parse(spec.ProbeURL)
-		if !ok || spec.AuthMode != SiteAuthOptionalCookie || err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Fragment != "" || probeErr != nil || probe.User != nil || !strings.EqualFold(origin(u), origin(probe)) || strings.ContainsAny(session.cookie, "\r\n") {
+		// A registered public site can be read inside its private browser. It
+		// never accepts cookie handoff, and API keys stay out of browser retries.
+		allowed := spec.AuthMode == SiteAuthOptionalCookie || spec.AuthMode == SiteAuthNone && session.read != nil && session.cookie == ""
+		if !ok || !allowed || err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Fragment != "" || probeErr != nil || probe.User != nil || !strings.EqualFold(origin(u), origin(probe)) || strings.ContainsAny(session.cookie, "\r\n") {
 			e.mu.Unlock()
 			return 0, 0, errors.New("fetch: session not supported for this site")
 		}
 		session.origin = origin(u)
 		ctx = context.WithValue(ctx, sessionKey{}, session)
 	}
+	limiter := e.limiter
 	ch.Rechecking = true
 	e.challenges[sid] = ch
 	e.mu.Unlock()
 	notify()
 	defer notify()
+	if probeOnly {
+		// A probe never publishes metadata or saves access for future tasks. If
+		// work arrived meanwhile it needs its own confirmation and generation.
+		body, err := DoMetadataGET(ctx, nil, limiter, ch.URL, nil)
+		if err == nil && len(body) == 0 {
+			err = ErrLayoutChanged
+		}
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		current := e.challenges[sid]
+		if current.Generation != ch.Generation {
+			return 0, 0, context.Canceled
+		}
+		if err == nil && len(e.waiters[sid]) == 0 {
+			e.clearChallengeLocked(sid)
+			st := e.siteStatus[sid]
+			st.Status = "ready"
+			e.siteStatus[sid] = st
+		} else {
+			current.Rechecking = false
+			current.Generation = string(identity.NewFileID())
+			if err != nil {
+				current.LastError = lookupStatus(err)
+			}
+			e.challenges[sid] = current
+		}
+		return 0, 0, err
+	}
 	for {
 		e.mu.Lock()
 		current := e.challenges[sid]

@@ -28,6 +28,10 @@ func TestMetadataGates(t *testing.T) {
 		{"prompt", 200, `<title>Just a moment...</title><form id="challenge-form"></form>`, ErrAccessBlocked},
 		{"widget", 200, `<div class="cf-turnstile"></div>`, ErrAccessBlocked},
 		{"interstitial", 503, `<title>Checking your browser</title>`, ErrAccessBlocked},
+		{"localized", 403, `<title>请稍候…</title><script>window._cf_chl_opt = {}</script><noscript>Enable JavaScript and cookies to continue</noscript>`, ErrAccessBlocked},
+		{"captcha form", 200, `<h1>安全验证</h1><form><div class="cf-turnstile"></div></form>`, ErrAccessBlocked},
+		{"captcha frame", 200, `<iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2/"></iframe>`, ErrAccessBlocked},
+		{"passive widget", 200, `<h1>Fixture page</h1><div class="cf-turnstile"></div>`, nil},
 		{"slow", 429, `<p>Later</p>`, ErrRateLimited},
 		{"missing", 404, "", ErrNotFound},
 		{"denied", 403, "", ErrAccessBlocked},
@@ -52,6 +56,13 @@ func TestMetadataGates(t *testing.T) {
 
 // TestBrowserRecheck verifies the original member in a private session, including a second gate and a joined task.
 func TestBrowserRecheck(t *testing.T) {
+	for _, mode := range []string{SiteAuthOptionalCookie, SiteAuthNone} {
+		t.Run(mode, func(t *testing.T) { testBrowserRecheck(t, mode) })
+	}
+}
+
+// testBrowserRecheck checks both public and optional-cookie adapters with the same isolated origin.
+func testBrowserRecheck(t *testing.T, mode string) {
 	ctx := t.Context()
 	var calls atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +73,7 @@ func TestBrowserRecheck(t *testing.T) {
 	defer srv.Close()
 	prev := installed.Swap(nil)
 	t.Cleanup(func() { installed.Store(prev) })
-	InstallCatalog(Catalog{Sites: []SiteSpec{{ID: "cookie", GroupID: "group", AuthMode: SiteAuthOptionalCookie, ProbeURL: srv.URL + "/"}}})
+	InstallCatalog(Catalog{Sites: []SiteSpec{{ID: "cookie", GroupID: "group", AuthMode: mode, ProbeURL: srv.URL + "/"}}})
 	store, err := storage.Open(ctx, t.TempDir(), identity.NewNodeID(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +88,27 @@ func TestBrowserRecheck(t *testing.T) {
 	}
 	var verified atomic.Int32
 	e.Register(&ChainProvider{ProviderID: "group", Ver: "1", Members: []Provider{loginMember{Provider: LocalSidecarProvider{}, id: "cookie", server: srv, verified: &verified}}})
+	// A probe can be checked explicitly but cannot complete any work or grant a later lookup access.
+	e.RecordChallenge("cookie", srv.URL+"/")
+	probe := e.PendingChallenges()[0]
+	if probe.AffectedWorks != 0 || e.Recheck(ctx, "cookie", probe.Generation, "", nil) == nil {
+		t.Fatal("an empty probe became a work")
+	}
+	if _, _, err := e.RecheckInBrowser(ctx, "cookie", probe.Generation, func(context.Context, string, int64) (string, int, error) {
+		return `<form id="challenge-form"></form>`, 200, nil
+	}, nil); !errors.Is(err, ErrAccessBlocked) {
+		t.Fatal("unresolved gate incorrectly classified", err)
+	}
+	probe = e.PendingChallenges()[0]
+	matchedProbe, missedProbe, err := e.RecheckInBrowser(ctx, "cookie", probe.Generation, func(_ context.Context, target string, _ int64) (string, int, error) {
+		if target != srv.URL+"/" {
+			t.Fatal("wrong probe origin")
+		}
+		return `<h1>Welcome</h1>`, 200, nil
+	}, nil)
+	if err != nil || matchedProbe != 0 || missedProbe != 0 || len(e.PendingChallenges()) != 0 || e.SiteStatuses()["cookie"].LastLookup != "" {
+		t.Fatal("probe changed metadata status", err)
+	}
 	ready := make(chan *Continuation, 2)
 	for _, code := range []string{"A", "B"} {
 		item, err := store.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: identity.NewLocalMediaID(), Namespace: "sample", Code: code})
@@ -89,6 +121,9 @@ func TestBrowserRecheck(t *testing.T) {
 		}
 	}
 	ch := e.PendingChallenges()[0]
+	if mode == SiteAuthNone && e.Recheck(ctx, "cookie", ch.Generation, "sid=denied", nil) == nil {
+		t.Fatal("public site accepted a cookie")
+	}
 	read := func(ctx context.Context, target string, limit int64) (string, int, error) {
 		if !strings.HasPrefix(target, srv.URL+"/items/") || limit > 2<<20 || ctx.Err() != nil {
 			t.Fatal("unexpected browser scope")
@@ -144,6 +179,115 @@ func (m loginMember) LookupVerified(ctx context.Context, q LookupQuery, target s
 	}
 	m.verified.Add(1)
 	return m.Lookup(ctx, q)
+}
+
+// TestProbeDoesNotReplaceItem checks that an idle homepage prompt cannot hijack
+// a later item lookup, including when the item is available without a check.
+func TestProbeDoesNotReplaceItem(t *testing.T) {
+	ctx := t.Context()
+	var calls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/items/A" {
+			_, _ = w.Write([]byte("Sample A"))
+			return
+		}
+		w.Header().Set("Cf-Mitigated", "challenge")
+		w.WriteHeader(403)
+	}))
+	defer srv.Close()
+	prev := installed.Swap(nil)
+	t.Cleanup(func() { installed.Store(prev) })
+	InstallCatalog(Catalog{Sites: []SiteSpec{{ID: "site", GroupID: "group", AuthMode: SiteAuthNone, ProbeURL: srv.URL + "/"}}})
+	store, err := storage.Open(ctx, t.TempDir(), identity.NewNodeID(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	e, err := NewEngine(ctx, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertFetchProvider(ctx, storage.FetchProviderRecord{ProviderID: "group", Enabled: true, HealthStatus: "blocked"}); err != nil {
+		t.Fatal(err)
+	}
+	e.Register(&ChainProvider{ProviderID: "group", Ver: "1", ShouldSkip: e.ShouldSkipSite, Members: []Provider{loginMember{Provider: LocalSidecarProvider{}, id: "site", server: srv}}})
+	for _, code := range []string{"A", "B"} {
+		e.RecordChallenge("site", srv.URL+"/")
+		original := e.PendingChallenges()[0]
+		work, err := store.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: identity.NewLocalMediaID(), Namespace: "sample", Code: code})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.StartWork(ctx, work.MediaID, FetchOptions{}, "job", make(chan *Continuation, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Waiting != nil {
+			defer res.Waiting.Cancel()
+		}
+		if code == "A" {
+			if !res.Updated || res.Waiting != nil || len(e.PendingChallenges()) != 0 {
+				t.Fatal("reachable item was blocked by a homepage check")
+			}
+		} else if pending := e.PendingChallenges(); res.Waiting == nil || len(pending) != 1 || pending[0].URL != srv.URL+"/items/B" || pending[0].Generation == original.Generation {
+			t.Fatal("missing fresh prompt for the actual item")
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal("unexpected number of item lookups", calls.Load())
+	}
+}
+
+// TestProbeDoesNotAuthorizeNewWork keeps a task arriving during an isolated probe awaiting confirmation.
+func TestProbeDoesNotAuthorizeNewWork(t *testing.T) {
+	ctx := t.Context()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected network request") }))
+	defer srv.Close()
+	prev := installed.Swap(nil)
+	t.Cleanup(func() { installed.Store(prev) })
+	InstallCatalog(Catalog{Sites: []SiteSpec{{ID: "site", GroupID: "group", AuthMode: SiteAuthNone, ProbeURL: srv.URL + "/"}}})
+	store, err := storage.Open(ctx, t.TempDir(), identity.NewNodeID(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	e, err := NewEngine(ctx, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertFetchProvider(ctx, storage.FetchProviderRecord{ProviderID: "group", Enabled: true, HealthStatus: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	e.Register(&ChainProvider{ProviderID: "group", Ver: "1", Members: []Provider{loginMember{Provider: LocalSidecarProvider{}, id: "site", server: srv}}})
+	work, err := store.UpsertWork(ctx, storage.WorkMetadataUpdate{MediaID: identity.NewLocalMediaID(), Namespace: "sample", Code: "ITEM"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.RecordChallenge("site", srv.URL+"/")
+	probe := e.PendingChallenges()[0]
+	ready := make(chan *Continuation, 1)
+	matched, missed, err := e.RecheckInBrowser(ctx, "site", probe.Generation, func(context.Context, string, int64) (string, int, error) {
+		result, err := e.StartWork(ctx, work.MediaID, FetchOptions{}, "task", ready)
+		if err != nil || result.Waiting == nil {
+			t.Fatal("task not parked", err)
+		}
+		return "<h1>Ready</h1>", 200, nil
+	}, nil)
+	if err != nil || matched+missed != 0 || len(ready) != 0 {
+		t.Fatal("probe consumed work", err)
+	}
+	ch := e.PendingChallenges()
+	if len(ch) != 1 || ch[0].Generation == probe.Generation || ch[0].AffectedWorks != 1 || ch[0].Rechecking {
+		t.Fatal("invalid pending lookup")
+	}
+	if _, _, err := e.RecheckInBrowser(ctx, "site", probe.Generation, func(context.Context, string, int64) (string, int, error) {
+		t.Fatal("stale check executed")
+		return "", 0, nil
+	}, nil); err == nil {
+		t.Fatal("old probe authorized request")
+	}
+	e.SkipChallenge("site")
 }
 
 // loginMember exercises the real metadata transport using an isolated HTTPS catalog.

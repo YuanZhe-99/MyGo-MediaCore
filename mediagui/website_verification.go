@@ -2,10 +2,12 @@ package mediagui
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/androidhost"
 	"github.com/YuanZhe-99/MyGo-MediaCore/online/web"
@@ -50,7 +52,89 @@ func privateCookies(host string, lines []string) []mygo.Cookie {
 	return result
 }
 
-// SiteVerification owns a visible, isolated Android check until the user rechecks or cancels.
+// VerificationSessions holds idle, isolated browser views for one host profile.
+// Call its methods on the UI thread. Only retain successful item checks. A
+// connection probe, manual cookie or API key must never populate this store.
+type VerificationSessions[T io.Closer] struct {
+	idle map[string]*idleVerification[T]
+}
+
+// idleVerification identifies a single idle period, including when a view is
+// reused and returned before the previous timer's UI callback runs.
+type idleVerification[T io.Closer] struct {
+	host     string
+	view     T
+	deadline time.Time
+	timer    *time.Timer
+}
+
+// verificationHost returns only the authorized HTTPS host, without an item's
+// query or path. Login domains never expand the scope of a subsequent lookup.
+func verificationHost(target string) string {
+	u, err := url.Parse(target)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host != u.Hostname() || u.Fragment != "" || strings.Contains(target, `\`) {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+// Keep takes ownership of an unloaded view for up to fifteen idle minutes.
+// The UI dispatcher must remain valid until Clear runs on lock or shutdown.
+func (s *VerificationSessions[T]) Keep(site, target string, view T, post func(func())) {
+	host := verificationHost(target)
+	if site == "" || host == "" {
+		_ = view.Close()
+		return
+	}
+	s.Forget(site)
+	if s.idle == nil {
+		s.idle = make(map[string]*idleVerification[T])
+	}
+	const timeout = 15 * time.Minute
+	entry := &idleVerification[T]{host: host, view: view, deadline: time.Now().Add(timeout)}
+	s.idle[site] = entry
+	entry.timer = time.AfterFunc(timeout, func() {
+		post(func() {
+			if s.idle[site] == entry {
+				s.Forget(site)
+			}
+		})
+	})
+}
+
+// Take transfers exclusive ownership of the matching view, or returns zero.
+// The caller supplies a new work request, independent of the previous item.
+func (s *VerificationSessions[T]) Take(site, target string) (view T) {
+	entry := s.idle[site]
+	if entry == nil {
+		return view
+	}
+	if !time.Now().Before(entry.deadline) || verificationHost(target) != entry.host {
+		s.Forget(site)
+		return view
+	}
+	delete(s.idle, site)
+	entry.timer.Stop()
+	return entry.view
+}
+
+// Forget retires a site's idle profile on skip or changes to credentials or access.
+func (s *VerificationSessions[T]) Forget(site string) {
+	if entry := s.idle[site]; entry != nil {
+		delete(s.idle, site)
+		entry.timer.Stop()
+		_ = entry.view.Close()
+	}
+}
+
+// Clear disposes of all idle profiles, including any whose timers have fired.
+func (s *VerificationSessions[T]) Clear() {
+	for site := range s.idle {
+		s.Forget(site)
+	}
+}
+
+// SiteVerification owns an isolated Android check until its host closes it.
 type SiteVerification struct {
 	view androidhost.SiteView
 	sub  io.Closer
@@ -60,15 +144,38 @@ type SiteVerification struct {
 // NewSiteVerification opens a caller-authorized HTTPS page without any player layout or script bridge.
 // The caller supplies its UI dispatcher and must close the view on lock, navigation or suspension.
 func NewSiteVerification(target string, post func(func()), failed func()) (*SiteVerification, error) {
-	u, err := url.Parse(target)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Host != u.Hostname() || u.Fragment != "" {
-		return nil, web.ErrRestricted
+	check := new(SiteVerification)
+	if err := check.Open(target, nil, post, failed); err != nil {
+		return nil, err
+	}
+	return check, nil
+}
+
+// validVerificationDomain requires a bare public DNS root. Host adapters supply
+// these values from their own registry, never from an upstream response.
+func validVerificationDomain(value string) bool {
+	name, ok := (web.Site{Editable: true}).DomainName(value)
+	return value != "" && ok && name == value
+}
+
+// Open initializes a fresh Android verification view. The host may allow its
+// provider's sign-in domains for navigation only. Document reads and cookie
+// handoff remain bound to the original HTTPS host. Close on lock or dismissal.
+func (check *SiteVerification) Open(target string, domains []string, post func(func()), failed func()) error {
+	host := verificationHost(target)
+	if check.view != nil || host == "" {
+		return web.ErrRestricted
+	}
+	for _, domain := range domains {
+		if !validVerificationDomain(domain) {
+			return web.ErrRestricted
+		}
 	}
 	v, err := androidhost.NewSiteView()
 	if err != nil {
-		return nil, web.ErrNoRenderer
+		return web.ErrNoRenderer
 	}
-	check := &SiteVerification{view: v, host: u.Host}
+	check.view, check.host = v, host
 	check.sub = v.WatchPage(func(d androidhost.SiteDocument) {
 		if d.Failed {
 			post(func() {
@@ -78,15 +185,30 @@ func NewSiteVerification(target string, post func(func()), failed func()) (*Site
 			})
 		}
 	})
-	if v.Load(target, "", false, nil) != nil {
+	if v.LoadVerification(target, domains) != nil {
 		check.Close()
-		return nil, web.ErrNetwork
+		return web.ErrNetwork
 	}
-	return check, nil
+	return nil
 }
 
 // View returns the Android view for the host's verification surface.
 func (v *SiteVerification) View() androidhost.SiteView { return v.view }
+
+// verificationDestination accepts only the requested document. A completed
+// same-origin redirect can be another interactive check. Never pass its markup
+// to a metadata parser. A fragment changes only the position in the document.
+func verificationDestination(requested *url.URL, landed string) error {
+	address, _, _ := strings.Cut(landed, "#")
+	actual, err := url.Parse(address)
+	if err != nil || actual.Scheme != "https" || !strings.EqualFold(actual.Host, requested.Host) || actual.User != nil || strings.Contains(address, `\`) {
+		return web.ErrRestricted
+	}
+	if actual.EscapedPath() != requested.EscapedPath() || actual.RawQuery != requested.RawQuery || actual.ForceQuery != requested.ForceQuery {
+		return web.ErrVerification
+	}
+	return nil
+}
 
 // MetadataReader captures the current private surface on the UI thread for sequential rechecks.
 // Supply the visible desktop page or use the verification's own Android view. The host cancels
@@ -94,7 +216,7 @@ func (v *SiteVerification) View() androidhost.SiteView { return v.view }
 func (v *SiteVerification) MetadataReader(page *mygo.Page, target string) func(context.Context, string, int64) (string, int, error) {
 	view := v.view
 	base, err := url.Parse(target)
-	if err != nil || base.Scheme != "https" || base.User != nil || base.Host == "" || base.Hostname() != base.Host || base.Fragment != "" || page == nil && (view == nil || v.host != base.Host) {
+	if err != nil || base.Scheme != "https" || base.User != nil || base.Host == "" || base.Hostname() != base.Host || base.Fragment != "" || page == nil && (view == nil || !strings.EqualFold(v.host, base.Host)) {
 		return nil
 	}
 	return func(ctx context.Context, raw string, limit int64) (string, int, error) {
@@ -123,43 +245,56 @@ func (v *SiteVerification) MetadataReader(page *mygo.Page, target string) func(c
 				return "", 0, ctx.Err()
 			case result = <-ready:
 			}
-		} else {
-			current, err := url.Parse(page.URL())
-			if err != nil || current.Scheme != "https" || current.Host != base.Host || current.User != nil {
-				return "", 0, web.ErrRestricted
+			if result.Failed {
+				return "", 0, web.ErrNetwork
 			}
-			if current.String() != raw || page.IsLoading() {
-				ready := make(chan bool, 1)
-				finish := func(ok bool) {
+			if result.Address == "" && result.HTML == "" {
+				return "", 0, web.ErrVerification
+			}
+		} else {
+			// A user may still be on the provider's account page. Navigate back to
+			// the approved request in this profile before reading any document.
+			if verificationDestination(u, page.URL()) != nil || page.IsLoading() {
+				ready := make(chan error, 1)
+				finish := func(err error) {
 					select {
-					case ready <- ok:
+					case ready <- err:
 					default:
 					}
 				}
 				off := page.OnDidFinishLoad(func() {
-					if page.URL() == raw {
-						finish(true)
+					if landed := page.URL(); landed != "about:blank" {
+						finish(verificationDestination(u, landed))
 					}
 				})
 				defer off()
-				failed := page.OnDidFailLoad(func(*mygo.LoadError) { finish(false) })
+				failed := page.OnDidFailLoad(func(*mygo.LoadError) { finish(web.ErrNetwork) })
 				defer failed()
-				if ctx.Err() != nil || page.LoadURL(raw) != nil {
+				if ctx.Err() != nil {
+					return "", 0, ctx.Err()
+				}
+				if page.LoadURL(raw) != nil {
 					return "", 0, web.ErrNetwork
 				}
 				select {
 				case <-ctx.Done():
 					return "", 0, ctx.Err()
-				case ok := <-ready:
-					if !ok {
-						return "", 0, web.ErrNetwork
+				case err := <-ready:
+					if err != nil {
+						return "", 0, err
 					}
 				}
 			}
-			if page.URL() != raw || ctx.Err() != nil {
-				return "", 0, web.ErrRestricted
+			if err := ctx.Err(); err != nil {
+				return "", 0, err
 			}
-			value, err := page.EvalContext(ctx, verificationSnapshot+"(true)")
+			if err := verificationDestination(u, page.URL()); err != nil {
+				return "", 0, err
+			}
+			// Navigation may race the main-thread evaluation. Check again inside
+			// the page before making a copy, including the path and query.
+			address, _ := json.Marshal(raw)
+			value, err := page.EvalContext(ctx, `location.href.split("#")[0] === `+string(address)+` ? `+verificationSnapshot+`(true) : null`)
 			if err != nil {
 				return "", 0, web.ErrNetwork
 			}
@@ -168,7 +303,10 @@ func (v *SiteVerification) MetadataReader(page *mygo.Page, target string) func(c
 			status, _ := fields["status"].(float64)
 			result.Status, result.Address = int(status), page.URL()
 		}
-		if result.Failed || result.Address != raw || result.HTML == "" || int64(len(result.HTML)) > min(limit, 2<<20) {
+		if err := verificationDestination(u, result.Address); err != nil {
+			return "", 0, err
+		}
+		if result.HTML == "" || int64(len(result.HTML)) > min(limit, 2<<20) {
 			return "", 0, web.ErrLayout
 		}
 		return result.HTML, result.Status, nil

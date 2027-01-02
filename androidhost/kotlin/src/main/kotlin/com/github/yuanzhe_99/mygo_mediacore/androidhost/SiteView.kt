@@ -79,8 +79,10 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
     private var closed = false
     private var generation = 0
     private var verificationAddress: String? = null
+    private var verificationDomains = emptyList<String>()
+    private var idle = false
     private var status = 0L
-    private var pendingRead: ((String) -> Unit)? = null
+    private var pendingRead: ((String?) -> Unit)? = null
 
     override fun watchPage(onPage: (SiteDocument) -> Unit): AutoCloseable {
         receive = onPage
@@ -99,10 +101,17 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
         val target = Uri.parse(address)
         require(!closed && pendingRead == null && target.scheme == "https" &&
             target.encodedAuthority == origin.encodedAuthority && target.fragment == null)
-        val read: (String) -> Unit = { url ->
-            if (url != address) fail()
-            else snapshot(url, script, generation, status, 0, onRead)
+        val read: (String?) -> Unit = { url ->
+            // Do not read an account or confirmation page as item metadata.
+            if (url == null) {
+                onRead(SiteDocument("", "", 0, true, ""))
+            } else if (url.substringBefore('#') != address) {
+                // An allowed redirect can need another user action. Return no
+                // page content or private redirect parameters to the caller.
+                onRead(SiteDocument("", "", 0, false, ""))
+            } else snapshot(url, script, generation, status, 0, onRead)
         }
+        idle = false
         pendingRead = read
         if (browser.url == address && browser.progress == 100) read(address)
         else browser.loadUrl(address)
@@ -115,11 +124,35 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
         }
     }
 
+    /** Unloads scripts and item data without exporting any cookies to the host. */
+    override fun idleVerification() {
+        check(!closed && verificationAddress != null && pendingRead == null)
+        idle = true
+        generation++
+        browser.stopLoading()
+        browser.loadUrl("about:blank")
+    }
+
+    /** Applies first-party navigation only to the user's visible verification surface. */
+    override fun loadVerification(address: String, domains: List<String>) {
+        require(!closed && !started)
+        verificationDomains = domains.toList()
+        load(address, "", false, emptyList())
+    }
+
     override fun load(address: String, script: String, document: Boolean, cookies: List<String>) {
         val origin = Uri.parse(address)
         val host = requireNotNull(origin.host)
-        fun allowed(uri: Uri) = uri.scheme == "https" && uri.encodedAuthority == host
-        require(!closed && !started && allowed(origin))
+        fun allowed(uri: Uri): Boolean {
+            if (uri.scheme != "https") return false
+            val authority = uri.encodedAuthority ?: return false
+            if (authority == host) return true
+            if (verificationAddress == null || verificationDomains.isEmpty()) return false
+            val name = authority.removeSuffix(":443").lowercase()
+            if (name.length > 253 || !name.split('.').all { it.matches(Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")) }) return false
+            return verificationDomains.any { name == it || name.endsWith(".$it") }
+        }
+        require(!closed && !started && origin.scheme == "https" && origin.encodedAuthority == host)
         started = true
         if (!document && script.isEmpty()) verificationAddress = address
         if (document && cookies.isNotEmpty()) {
@@ -142,8 +175,12 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
         browser.setDownloadListener { _, _, _, _, _ -> }
         val preload = !document && script.isNotEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         browser.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                request.isForMainFrame && !allowed(request.url)
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (request.isForMainFrame && idle) return request.url.toString() != "about:blank"
+                if (!request.isForMainFrame || allowed(request.url)) return false
+                pendingRead?.invoke(null)
+                return true
+            }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 if (request.isForMainFrame && !allowed(request.url)) {
@@ -153,6 +190,8 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
             }
 
             override fun onPageStarted(view: WebView, url: String, icon: android.graphics.Bitmap?) {
+                if (verificationAddress != null && url == "about:blank") return
+                if (idle) { view.stopLoading(); return }
                 generation++
                 status = 0
                 if (!allowed(Uri.parse(url))) {
@@ -172,12 +211,17 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                fail()
+                if (!closed) receive?.invoke(SiteDocument("", "", 0, true, ""))
                 close()
                 return true
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (verificationAddress != null && url == "about:blank") {
+                    if (idle) view.clearHistory()
+                    return
+                }
+                if (idle) return
                 if (closed || view.url != url || !allowed(Uri.parse(url))) return
                 if (pendingRead != null) pendingRead?.invoke(url)
                 else if (document) snapshot(url, script, generation, status, 0, receive)
@@ -205,7 +249,9 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
     /** Reads the same bounded snapshot as desktop, rejecting results from a previous navigation. */
     private fun snapshot(url: String, script: String, page: Int, status: Long, attempt: Int, deliver: ((SiteDocument) -> Unit)?) {
         if (closed || generation != page || browser.url != url) return
-        browser.evaluateJavascript("$script(${attempt >= 25})") { raw ->
+        val expression = if (pendingRead == null) "$script(${attempt >= 25})"
+            else "location.href === ${JSONObject.quote(url)} ? $script(true) : null"
+        browser.evaluateJavascript(expression) { raw ->
             if (closed || generation != page || browser.url != url) return@evaluateJavascript
             if (raw == "false" && attempt < 25) {
                 handler.postDelayed({ snapshot(url, script, page, status, attempt + 1, deliver) }, 100)
@@ -222,7 +268,11 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
     }
 
     private fun fail() {
-        if (!closed) receive?.invoke(SiteDocument("", "", 0, true, ""))
+        if (closed) return
+        // A failed recheck belongs to its request. The interactive profile can
+        // still be used for a retry unless the renderer itself has gone away.
+        val read = pendingRead
+        if (read != null) read(null) else receive?.invoke(SiteDocument("", "", 0, true, ""))
     }
 
     override fun close() {

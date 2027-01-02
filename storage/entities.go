@@ -710,7 +710,7 @@ func (s *Store) ListLibraryMediaIDs(ctx context.Context, libraryID identity.Libr
 
 // ListLibraryMissingMetadataMediaIDs returns up to limit distinct MediaIDs that
 // have an available local MediaFile in libraryID (or any library when empty),
-// carry a recognized non-local catalog code, are not pending review, and still
+// carry a recognized non-local catalog code, are neither pending nor reviewed, and still
 // lack at least one core metadata field (title, cover, release date, studio, or
 // performers).
 // Inputs: ctx, optional libraryID, and limit (defaults to 100, capped at 500).
@@ -729,7 +729,7 @@ func (s *Store) ListLibraryMissingMetadataMediaIDs(ctx context.Context, libraryI
 		WHERE mf.available = 1
 		  AND w.namespace != 'local'
 		  AND TRIM(w.code) != ''
-		  AND w.review_state != 'pending'
+		  AND w.review_state NOT IN ('pending', 'reviewed')
 		  AND (
 			TRIM(w.title) = ''
 			OR TRIM(w.cover_asset) = ''
