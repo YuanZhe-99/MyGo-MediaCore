@@ -6,6 +6,37 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 )
 
+// TestDeliveryUsesSourceFFmpeg checks that installing FFmpeg on the viewer cannot start a remote encoder.
+func TestDeliveryUsesSourceFFmpeg(t *testing.T) {
+	c := Candidate{Online: true, AuthorizedPlay: true, Height: 2160, VideoCodec: "av1", Container: "mkv"}
+	for _, mode := range []string{"", ModeLiveTranscode, ModeDirectStream} {
+		c.Mode = mode
+		got := ResolveCandidatesWithCaps([]Candidate{c}, PolicyBestOverall, true, ClientCaps{SupportsH264: true})
+		if len(got) > 0 && got[0].Mode != ModeDirectPlay {
+			t.Errorf("viewer FFmpeg selected remote %s", got[0].Mode)
+		}
+	}
+	c.Mode = ""
+	c.SourceCanTranscode = true
+	got := ResolveCandidatesWithCaps([]Candidate{c}, PolicyBestOverall, false, ClientCaps{SupportsAV1: true})
+	if len(got) != 1 || got[0].Mode != ModeDirectStream {
+		t.Fatal("expected remux on the source")
+	}
+}
+
+// TestQualityRanksDeliveredPicture compares the requested output with the native source, even for explicit mode choices.
+func TestQualityRanksDeliveredPicture(t *testing.T) {
+	native := Candidate{Online: true, AuthorizedPlay: true, Height: 1080, VideoCodec: "h264", Container: "mp4", NodeID: identity.NewNodeID()}
+	converted := Candidate{Online: true, AuthorizedPlay: true, Height: 2160, VideoCodec: "av1", Container: "mkv", SourceCanTranscode: true, NodeID: identity.NewNodeID()}
+	for _, cap := range []int{0, 480, 720} {
+		converted.MaxHeight = cap
+		got := ResolveCandidatesWithCaps([]Candidate{converted, native}, PolicyHighestQuality, false, ClientCaps{SupportsH264: true})
+		if len(got) != 2 || got[0].NodeID != native.NodeID || got[1].Mode != ModeLiveTranscode || got[1].Height != 2160 {
+			t.Errorf("height limit %d: higher-resolution original lost to downsized transcode", cap)
+		}
+	}
+}
+
 func TestResolveCandidatesRankingAndPolicies(t *testing.T) {
 	mid, _ := identity.MediaIDForCode("standard", "MEDIA-104")
 	ed := identity.NewEditionID()
@@ -68,7 +99,7 @@ func TestResolveFailoverWithCapsAndBrowseOnlyExclusion(t *testing.T) {
 	// 1. MKV fallback chooses Direct Play when SupportsMKV is true, Direct Stream when false.
 	mkvCands := []Candidate{
 		{MediaID: mid, EditionID: ed.EditionID, DurationMs: ed.DurationMs, NodeID: nFailed, Online: true, AuthorizedPlay: true, Container: "mp4", VideoCodec: "h264"},
-		{MediaID: mid, EditionID: ed.EditionID, DurationMs: ed.DurationMs, NodeID: nMKV, Online: true, AuthorizedPlay: true, Container: "mkv", VideoCodec: "h264"},
+		{MediaID: mid, EditionID: ed.EditionID, DurationMs: ed.DurationMs, NodeID: nMKV, Online: true, AuthorizedPlay: true, SourceCanTranscode: true, Container: "mkv", VideoCodec: "h264"},
 	}
 	if dec := ResolveFailoverWithCaps(mkvCands, nFailed, ed, PolicyBestOverall, true, NativeMKVClientCaps()); dec.Candidate == nil || dec.Candidate.Mode != ModeDirectPlay {
 		t.Fatalf("MKV failover with NativeMKVClientCaps = %+v, want ModeDirectPlay", dec)

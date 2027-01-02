@@ -72,6 +72,8 @@ func find(ctx context.Context, a online.Adapter, q online.Query) (online.Page[on
 
 `SetEnabled(source, true)` 为本次启用创建一个空的内存 Cookie 存储。停用会取消进行中的读取和中继，之后再次启用不会继承任何 Cookie 或未完成的结果。`SetDomain` 仅对允许修改的站点接受可公开注册的 DNS 域名，空值表示恢复默认。它会撤销旧会话的请求、Cookie、已记录的路径和分页游标。更换后需再次调用 `SetEnabled` 启用新来源。
 
+首次请求前，可通过 `Client.SetPageGuard` 在 HTTPS 同源策略上增加宿主的语言检查。回调接收请求地址、目标地址和页面声明的语言（如有），只能返回安全的错误类别。直接请求的重定向和最终文档均须通过检查，页面才能提供路由。`Client.PageAddress` 只从有效的导航链接中学习路径，跳过其他语言的备选链接、规范地址元数据和未启用的模板。不同语言的路径有区别时，`Site.PathKey` 也应区分语言。
+
 每次操作都通过 `web.Request` 执行，它把 `Document` 读取绑定到当前启用状态和调用方上下文。旧操作的结果不会覆盖新操作的 `Status`，撤销后仍在进行的工作返回 `context.Canceled`。页面读取只限当前来源。直接连接只使用 443 端口，域名解析出任何私有、回环或特殊用途地址时拒绝连接，忽略环境代理，最多跟随四次重定向且不发送 `Referer`。封面（`Client.Cover`）和播放流从不携带页面 Cookie。`Cover` 接受不超过 5 MiB、单边不超过 8192 像素且总像素不超过 1200 万的 JPEG、PNG 或 WebP 图像。
 
 失败时返回 `ErrDisabled`、`ErrVerification`、`ErrRestricted`、`ErrWebsite`、`ErrLayout`、`ErrNetwork`、`ErrNoRenderer`，或 `online.ErrUnauthorized`、`online.ErrRateLimited`、`online.ErrNotFound`。这些错误均不保留网址或响应内容。
@@ -92,7 +94,7 @@ func find(ctx context.Context, a online.Adapter, q online.Query) (online.Page[on
 
 `mediagui.WebsitePlayer.Open(window, client, source, target, open, post, failed)` 打开已启用来源中获准访问的页面，须在 UI 线程调用。Android 使用隔离的 `androidhost.SiteView`，桌面端使用带临时会话的系统内核。两者都不可用时，由 `open` 交给系统浏览器（默认 `mygo.Shell.OpenExternal`），此时两个视图均为空。桌面端用 `ui.WebView` 挂载 `View()`，Android 用 `ui.NativeView` 挂载 `AndroidView()`。`post` 把加载失败的处理调度回 UI 线程，届时播放器关闭，`failed` 收到 `web.ErrNetwork`。`mediagui.NeedsWebsite(err)` 用于识别需要打开网站的 `ErrWebsite` 和 `ErrVerification`。锁定、隐藏或退出时关闭播放器。
 
-将 `WebsitePlayer.Selector` 设为宿主提供的可信播放器容器 CSS 选择器。内核在顶层文档中原地放大唯一匹配的容器而不移动它，网站的脚本、控件和媒体会话因此保持运行。没有匹配或匹配多个时，整个页面仍可用于登录和验证。导航始终限于目标页面的 HTTPS 主机。推荐条目使用宿主自己的原生导航呈现。
+将 `WebsitePlayer.Selector` 设为宿主提供的可信播放器容器 CSS 选择器。内核在顶层文档中原地放大唯一匹配的容器而不移动它，网站的脚本、控件和媒体会话因此保持运行。没有匹配或匹配多个时，整个页面仍可用于登录和验证。导航始终限于目标页面的 HTTPS 主机。若宿主的页面检查拒绝跳转，嵌入式播放器随即关闭。移交系统浏览器后，后续导航由系统浏览器控制。推荐条目使用宿主自己的原生导航呈现。
 
 ### Android 验证
 

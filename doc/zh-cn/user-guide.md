@@ -9,10 +9,10 @@
 在 Go `1.27.5+` 模块中安装当前发行标签：
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.6.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.7.0
 ```
 
-本模块基于 MyGo `v1.0.0-beta.18`、MyGo-UI `v0.3.1`、MyGo-Network `v0.4.0`、MyGo-Helper `v0.1.2` 与 `modernc.org/sqlite` `v1.64.0` 构建。无头节点、存储与传输包不引入 `mediagui` 或 MyGo-UI，其中 `storage`、`download`、`online`、`online/web` 与 `watchparty` 完全不依赖 MyGo。可复用响应式视图位于 `mediagui`，Android 系统桥接位于 `androidhost` 与 `download/transferhost` 原生模块。
+本模块基于 MyGo `v1.0.0-beta.20`、MyGo-UI `v0.3.1`、MyGo-Network `v0.4.0`、MyGo-Helper `v0.1.2` 与 `modernc.org/sqlite` `v1.64.0` 构建。无头节点、存储与传输包不引入 `mediagui` 或 MyGo-UI，其中 `storage`、`download`、`online`、`online/web` 与 `watchparty` 完全不依赖 MyGo。可复用响应式视图位于 `mediagui`，Android 系统桥接位于 `androidhost` 与 `download/transferhost` 原生模块。
 
 ### 启动顺序
 
@@ -109,6 +109,10 @@ _ = report
 
 对于已登记的 HTTPS Cookie 站点，登录失效同样会保留原检索请求并将 `lastError` 设为 `waiting_auth`，请通过该站点登记的登录页完成登录后重试原条目；配置缺失或 API 密钥被拒则遵循对应来源的凭据设置，不会开启 Cookie 会话。
 
+使用应用内隔离浏览器时，在界面线程以原始目标地址和桌面网页获取 `SiteVerification.MetadataReader`。Android 使用正在显示的验证视图，网页参数传 nil。用户明确确认后，在工作线程将读取函数和本次验证代次传给 `Node.RecheckFetchInBrowser`。每次同源元数据读取上限为 2 MiB，限时 20 秒。调用 `DoMetadataGET` 时请传入站点限流器。调用返回匹配和未命中的条目数，实际写入和冲突情况以任务结果为准。
+
+若详情页要求二次验证，请保留原视图，刷新目标地址与代次，等待用户再次确认。实现 `fetchcore.VerifiedProvider.LookupVerified` 的适配器可在重新搜索前读取刚通过验证的页面，须按原查询核对来源、路径和条目身份。取消或锁定时先取消上下文，再销毁隔离视图。
+
 用户完成站点自身的验证后，将观测到的 `generation` 提交至 `POST /api/v1/sources/challenges/{siteID}/resolve`（`node.RecheckFetchChallenge`）。仅对以 `fetchcore.SiteAuthOptionalCookie` 注册的站点可附带临时 `cookie`；`DoMetadataGET` 仅在本次重试中将其发往已登记的 HTTPS 同源地址，绝不改写已保存的凭据。一旦匹配成功或确认未命中，原检索即告完成。若仍失败，刷新列表获取下一代次，并根据 `lastError` 区分验证、登录、限流、访问受限、网络或解析故障。调用 `POST /api/v1/sources/challenges/{siteID}/skip`（`node.SkipFetchChallenge`）可跳过该站点，也可取消单个任务；手动暂停保持有效。若等待满 30 分钟仍无就绪作品（`verification_expired`）或进程重启导致验证中断（`verification_interrupted`），请对未完成作品重新发起检索。
 
 `ChainProvider` 默认在首次匹配后停止；宿主可提供 `MergeMember` 累积部分匹配字段，并通过 `Catalog.NeedsMore` 决定哪些缺失字段值得继续等待。定向字段刷新严格按所请求的字段处理。等待期间引擎会保留其他健康来源的响应，恢复时重新检查当前字段锁与审核状态，再以原批次 ID 一次性合并。未走完的提供方链不会写入未命中缓存；旧缓存中含义不明的组级未命中会被忽略，而已成功匹配的缓存保持可用。
@@ -177,7 +181,7 @@ if sess.TicketID != "" {
 
 `node.ResolvePlaybackSourcesWithCaps` 最多并发查询四个对端，共享 3 秒总时限；`node.OpenPlaybackSession` 为续播进度拉取单独分配 1.2 秒时限并优先询问已选定的源节点。即使优先采用的历史记录来自另一版本，`node.ResolveEditionProgress` 也会校验时间轴兼容性。已知播放位置时，调用 `node.ReopenPlaybackSession` 可跳过进度拉取直接准备相同传输路径。播放中途若远端源断连，`node.ResolveFailoverWithCaps` 会挑选存活候选源，并仅在相同版本或时间轴兼容版本上允许自动续播。
 
-请为每个播放器实例独立管理票据，在切换片源或关闭播放器时调用 `node.StreamManager().Revoke(ticketID)` 中断该票据的活动读取与阻塞写入；解除配对或删除媒体库同样会在发送端取消对应响应。
+请为每个播放器实例独立管理票据，在切换片源或关闭播放器时调用 `node.StreamManager().Revoke(ticketID)` 中断该票据的活动读取与阻塞写入。解除配对或删除媒体库同样会在发送端取消对应响应。`Manager.PlaybackProgress` 报告接收字节数，并区分读取中断和拒绝访问。中断后应发起新的授权请求。直接播放会校验请求的单个字节区间、返回区间、文件总长度以及同一票据下先前收到的文件摘要（如有）。
 
 对于转封装与实时转码，`HEAD` 请求只核对授权、文件可访问性与 FFmpeg 可用性而不启动子进程；实际解码随 `GET` 启动。`startMs` 查询参数请求输入端定位：无损转封装从源文件关键帧开始，可能重放同一图像组（GOP）的前置片段；重新编码则支持定位到关键帧之间。连接中断后应重新发起经授权的新请求，切勿直接拼接未核实文件版本的后续字节。
 

@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,7 @@ type Client struct {
 	Transport  http.RoundTripper
 	Now        func() time.Time
 	policies   map[string]Site
+	pageGuard  func(string, *url.URL, *url.URL, string) error
 	UserAgent  string
 }
 
@@ -89,6 +91,27 @@ type Site struct {
 // should only be replaced with a trusted, isolated test transport.
 func New(policies map[string]Site) *Client {
 	return &Client{policies: maps.Clone(policies), sites: make(map[string]*session), domains: make(map[string]string), Transport: safeTransport(), Now: time.Now, UserAgent: "MediaCore"}
+}
+
+// SetPageGuard installs optional host-specific navigation and language checks before the first request.
+// The callback reads immutable addresses, is safe for concurrent use and returns only sanitized errors.
+func (c *Client) SetPageGuard(guard func(source string, requested, actual *url.URL, language string) error) {
+	c.pageGuard = guard
+}
+
+// CheckPage checks both addresses against the active origin before applying the host page policy.
+func (c *Client) CheckPage(source, requested, actual, language string) error {
+	from, err := url.Parse(requested)
+	to, parseErr := url.Parse(actual)
+	origin := c.Name(source)
+	site := c.policies[source]
+	if err != nil || parseErr != nil || !site.Allows(origin, from, Page) || !site.Allows(origin, to, Page) {
+		return ErrRestricted
+	}
+	if c.pageGuard != nil {
+		return c.pageGuard(source, from, to, language)
+	}
+	return nil
 }
 
 var domainLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -429,6 +452,7 @@ func (c *Client) get(ctx context.Context, source, raw string, role Purpose, byte
 	if s == nil || !s.Enabled {
 		return nil, ErrDisabled
 	}
+	var rejected error
 	client := http.Client{Transport: c.Transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > 4 || !c.policies[source].Allows(origin, req.URL, role) {
 			return ErrRestricted
@@ -436,6 +460,12 @@ func (c *Client) get(ctx context.Context, source, raw string, role Purpose, byte
 		req.Header.Del("Referer")
 		if role == Page && (strings.HasPrefix(req.URL.Path, "/login") || strings.HasPrefix(req.URL.Path, "/signin")) {
 			return online.ErrUnauthorized
+		}
+		if role == Page && c.pageGuard != nil {
+			rejected = c.pageGuard(source, u, req.URL, "")
+			if rejected != nil {
+				return rejected
+			}
 		}
 		if role == Page && !c.policies[source].AllowRedirects && (strings.TrimRight(req.URL.Path, "/") != strings.TrimRight(u.Path, "/") || req.URL.Query().Encode() != u.Query().Encode()) {
 			return ErrRestricted
@@ -468,6 +498,9 @@ func (c *Client) get(ctx context.Context, source, raw string, role Purpose, byte
 		}
 		if s.ctx.Err() != nil {
 			return nil, context.Canceled
+		}
+		if rejected != nil {
+			return nil, rejected
 		}
 		if errors.Is(err, ErrRestricted) {
 			return nil, ErrRestricted
@@ -646,6 +679,18 @@ func (c *Client) Document(ctx context.Context, source, raw string) (*html.Node, 
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
+	if c.pageGuard != nil {
+		var lang string
+		for child := root.FirstChild; child != nil; child = child.NextSibling {
+			if child.Type == html.ElementNode && child.Data == "html" {
+				lang = Attr(child, "lang")
+				break
+			}
+		}
+		if err := c.CheckPage(source, raw, u.String(), lang); err != nil {
+			return nil, nil, err
+		}
+	}
 	c.rememberPaths(ctx, source, u, root)
 	return root, u, nil
 }
@@ -702,14 +747,42 @@ func (c *Client) PageAddress(source string, address *url.URL) string {
 	u := &value
 	u.Host = c.Name(source)
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	var learned string
 	if s := c.sites[source]; s != nil && c.policies[source].PathKey != nil {
-		if p := s.paths[c.policies[source].PathKey(u.Path)]; p != "" {
-			u.Path = p
-			u.RawPath = ""
+		learned = s.paths[c.policies[source].PathKey(u.Path)]
+	}
+	c.mu.Unlock()
+	if learned != "" {
+		next := *u
+		next.Path, next.RawPath = learned, ""
+		if c.pageGuard == nil || c.pageGuard(source, u, &next, "") == nil {
+			return next.String()
 		}
 	}
 	return u.String()
+}
+
+// navigableLink excludes document metadata, alternate locales and inactive markup from route learning.
+func navigableLink(el *html.Node) bool {
+	if el.Type != html.ElementNode || el.Data != "a" && el.Data != "link" || Attr(el, "hreflang") != "" {
+		return false
+	}
+	rels := strings.Fields(strings.ToLower(Attr(el, "rel")))
+	if slices.Contains(rels, "alternate") || slices.Contains(rels, "canonical") || el.Data == "link" && !slices.Contains(rels, "next") {
+		return false
+	}
+	for n := el; n != nil; n = n.Parent {
+		switch n.Data {
+		case "template", "noscript", "script", "style":
+			return false
+		}
+		for _, a := range n.Attr {
+			if a.Key == "hidden" || a.Key == "inert" || a.Key == "aria-hidden" && a.Val == "true" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // rememberPaths stores only same-origin routing paths, never query values,
@@ -721,11 +794,11 @@ func (c *Client) rememberPaths(ctx context.Context, source string, base *url.URL
 	}
 	paths := make(map[string]string)
 	for el := range root.Descendants() {
-		if el.Data != "a" && el.Data != "link" {
+		if !navigableLink(el) {
 			continue
 		}
 		u := Resolve(base, Attr(el, "href"))
-		if !c.policies[source].Allows(base.Host, u, Page) || len(u.Path) > 1024 {
+		if !c.policies[source].Allows(base.Host, u, Page) || len(u.Path) > 1024 || c.pageGuard != nil && c.pageGuard(source, base, u, "") != nil {
 			continue
 		}
 		key := c.policies[source].PathKey(u.Path)

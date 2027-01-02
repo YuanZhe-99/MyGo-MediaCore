@@ -149,6 +149,12 @@ func TestBusinessPathPreference(t *testing.T) {
 	if order[0].Addr != rec.ManualAddresses[0] || order[1].NetworkID != "b" || paths[1].NetworkID != "a" {
 		t.Fatal("lost manual override or mutated shared paths")
 	}
+	if retry := deferStalledPath(order, order[1]); retry[0] != order[0] || retry[1].NetworkID != "a" || retry[2].NetworkID != "b" || order[1].NetworkID != "b" {
+		t.Fatal("stall crossed tiers or suppressed the wrong network")
+	}
+	if retry := deferStalledPath(order, order[0]); retry[0] != order[0] {
+		t.Fatal("lost manual tier priority")
+	}
 }
 
 // TestSyncScopeNotification prevents a recovered scoped path becoming an unscoped storage hint.

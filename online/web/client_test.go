@@ -1,13 +1,54 @@
 package web
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/online"
 )
+
+// TestPageGuard rejects a different language before following redirects or learning its links.
+func TestPageGuard(t *testing.T) {
+	c := New(map[string]Site{"catalog": {Domain: "catalog.example.com", AllowRedirects: true, PathKey: func(path string) string { return strings.TrimPrefix(path, "/other") }}})
+	c.SetEnabled("catalog", true)
+	declined := errors.New("language unavailable")
+	c.SetPageGuard(func(source string, from, to *url.URL, lang string) error {
+		if strings.HasPrefix(to.Path, "/ko/") || lang == "ko" {
+			return declined
+		}
+		return nil
+	})
+	c.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		resp := &http.Response{StatusCode: 200, Request: r, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`<html lang="ko"><a href="/other/item">Fixture</a></html>`))}
+		switch r.URL.Path {
+		case "/start":
+			resp.StatusCode = 302
+			resp.Header.Set("Location", "/ko/next")
+		case "/ko/next":
+			t.Fatal("followed declined redirect")
+		}
+		return resp, nil
+	})
+	for _, page := range []string{"start", "page"} {
+		_, err := Request(t.Context(), c, "catalog", func(ctx context.Context, _ uint64) (bool, error) {
+			_, _, err := c.Document(ctx, "catalog", c.Website("catalog")+page)
+			return true, err
+		})
+		if !errors.Is(err, declined) {
+			t.Errorf("%s: %v", page, err)
+		}
+	}
+	item, _ := url.Parse(c.Website("catalog") + "item")
+	if c.PageAddress("catalog", item) != item.String() {
+		t.Fatal("rejected page influenced the session")
+	}
+}
 
 // TestBrowserDocument distinguishes denied pages from interactive checks and
 // ensures a new origin cannot supply links even after a successful navigation.

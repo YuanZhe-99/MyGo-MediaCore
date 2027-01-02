@@ -79,6 +79,8 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
     private var closed = false
     private var generation = 0
     private var verificationAddress: String? = null
+    private var status = 0L
+    private var pendingRead: ((String) -> Unit)? = null
 
     override fun watchPage(onPage: (SiteDocument) -> Unit): AutoCloseable {
         receive = onPage
@@ -89,6 +91,28 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
         val address = checkNotNull(verificationAddress)
         check(!closed && WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO))
         return CookieManagerCompat.getCookieInfo(WebViewCompat.getProfile(browser).cookieManager, address)
+    }
+
+    /** Reuses the visible profile for a single user-approved same-origin metadata request. */
+    override fun readVerification(address: String, script: String, onRead: (SiteDocument) -> Unit): AutoCloseable {
+        val origin = Uri.parse(checkNotNull(verificationAddress))
+        val target = Uri.parse(address)
+        require(!closed && pendingRead == null && target.scheme == "https" &&
+            target.encodedAuthority == origin.encodedAuthority && target.fragment == null)
+        val read: (String) -> Unit = { url ->
+            if (url != address) fail()
+            else snapshot(url, script, generation, status, 0, onRead)
+        }
+        pendingRead = read
+        if (browser.url == address && browser.progress == 100) read(address)
+        else browser.loadUrl(address)
+        return AutoCloseable {
+            if (pendingRead === read) {
+                pendingRead = null
+                generation++
+                if (!closed) browser.stopLoading()
+            }
+        }
     }
 
     override fun load(address: String, script: String, document: Boolean, cookies: List<String>) {
@@ -118,8 +142,6 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
         browser.setDownloadListener { _, _, _, _, _ -> }
         val preload = !document && script.isNotEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         browser.webViewClient = object : WebViewClient() {
-            private var status = 0L
-
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 request.isForMainFrame && !allowed(request.url)
 
@@ -136,6 +158,8 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
                 if (!allowed(Uri.parse(url))) {
                     view.stopLoading()
                     fail()
+                } else if (!document && script.isNotEmpty()) {
+                    receive?.invoke(SiteDocument(url.substringBefore('#'), "", 0, false, ""))
                 }
             }
 
@@ -155,8 +179,18 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (closed || view.url != url || !allowed(Uri.parse(url))) return
-                if (document) snapshot(url, script, generation, status, 0)
-                else if (!preload && script.isNotEmpty()) view.evaluateJavascript(script, null)
+                if (pendingRead != null) pendingRead?.invoke(url)
+                else if (document) snapshot(url, script, generation, status, 0, receive)
+                else if (script.isNotEmpty()) {
+                    if (!preload) view.evaluateJavascript(script, null)
+                    val page = generation
+                    view.evaluateJavascript("({lang:document.documentElement.lang})") { raw ->
+                        if (!closed && generation == page && view.url == url) {
+                            val language = runCatching { JSONObject(raw).optString("lang") }.getOrDefault("")
+                            receive?.invoke(SiteDocument(url.substringBefore('#'), "", status, false, language))
+                        }
+                    }
+                }
             }
         }
         if (!document) {
@@ -169,12 +203,12 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
     }
 
     /** Reads the same bounded snapshot as desktop, rejecting results from a previous navigation. */
-    private fun snapshot(url: String, script: String, page: Int, status: Long, attempt: Int) {
+    private fun snapshot(url: String, script: String, page: Int, status: Long, attempt: Int, deliver: ((SiteDocument) -> Unit)?) {
         if (closed || generation != page || browser.url != url) return
         browser.evaluateJavascript("$script(${attempt >= 25})") { raw ->
             if (closed || generation != page || browser.url != url) return@evaluateJavascript
             if (raw == "false" && attempt < 25) {
-                handler.postDelayed({ snapshot(url, script, page, status, attempt + 1) }, 100)
+                handler.postDelayed({ snapshot(url, script, page, status, attempt + 1, deliver) }, 100)
                 return@evaluateJavascript
             }
             val result = runCatching { JSONObject(raw) }.getOrNull()
@@ -183,17 +217,18 @@ private class AndroidSiteView(context: Context) : FrameLayout(context), SiteView
                 fail()
                 return@evaluateJavascript
             }
-            receive?.invoke(SiteDocument(url, html, if (status > 0) status else result.optLong("status"), false))
+            deliver?.invoke(SiteDocument(url, html, if (status > 0) status else result.optLong("status"), false, ""))
         }
     }
 
     private fun fail() {
-        if (!closed) receive?.invoke(SiteDocument("", "", 0, true))
+        if (!closed) receive?.invoke(SiteDocument("", "", 0, true, ""))
     }
 
     override fun close() {
         if (closed) return
         closed = true
+        pendingRead = null
         receive = null
         handler.removeCallbacksAndMessages(null)
         removeView(browser)

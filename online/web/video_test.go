@@ -36,6 +36,35 @@ func TestDirectStreams(t *testing.T) {
 	}
 }
 
+// TestLearnedRoutes excludes alternate language metadata and hidden templates from the active path table.
+func TestLearnedRoutes(t *testing.T) {
+	c := New(map[string]Site{"library": {Domain: "a.example.com", PathKey: func(path string) string {
+		_, tail, ok := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+		if ok {
+			return "/" + tail
+		}
+		return path
+	}}})
+	c.SetEnabled("library", true)
+	base, _ := url.Parse("https://a.example.com/item")
+	_, err := Request(t.Context(), c, "library", func(ctx context.Context, _ uint64) (bool, error) {
+		root, _ := html.Parse(strings.NewReader(`<link rel="alternate" hreflang="ko" href="/ko/item"><template><a href="/hidden/item">Hidden</a></template><a href="/live/item">Item</a>`))
+		c.rememberPaths(ctx, "library", base, root)
+		if c.PageAddress("library", base) != "https://a.example.com/live/item" {
+			t.Fatal("alternate or inert route selected")
+		}
+		root, _ = html.Parse(strings.NewReader(`<a hreflang="ko" href="/ko/item">Other</a><a hidden href="/disabled/item">Hidden</a><link rel="canonical" href="/default/item">`))
+		c.rememberPaths(ctx, "library", base, root)
+		if c.PageAddress("library", base) != "https://a.example.com/live/item" {
+			t.Fatal("non-navigation link replaced existing route")
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestSessionReplacement verifies that changing the configured domain cancels
 // older work and discards its learned routes without touching another source.
 func TestSessionReplacement(t *testing.T) {

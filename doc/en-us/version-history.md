@@ -1,5 +1,13 @@
 # Version history
 
+## v0.7.0
+
+- [Direct Play](architecture.md#streaming-playback-and-av1-optimization) limits the wait for the first media byte and prefers another authorized path after a stall. Hosts can observe read progress, interruptions and access denials. Range checks reject changes in the requested interval, file length or previously reported digest.
+- Live transcodes deliver shorter MP4 fragments. Source selection takes the sending device's conversion capabilities and the delivered video quality into account. Android reports playback intent, buffering and completion separately.
+- [Metadata verification](user-guide.md#continue-a-metadata-lookup-after-verification) can resume a pending lookup in the user's isolated browser session. Adapters can validate the checked detail before leaving it. Login forms, interactive checks and ordinary page scripts have distinct outcomes.
+- Hosts can enforce language and navigation policies on [website pages and embedded players](online-adapters.md). Alternate and inactive links no longer replace the active route.
+- Updated MyGo to `v1.0.0-beta.20`, AndroidX Media3 to `1.11.2`, WebKit to `1.18.0`, Window to `1.5.1`, ZXing Core to `3.6.0` and the optional desktop aria2 build to `1.37.0-motrix.30`. Go `1.27.5`, MyGo-UI `v0.3.1`, MyGo-Network `v0.4.0` and MyGo-Helper `v0.1.2` checked, unchanged.
+
 ## v0.6.0
 
 - Added [embedded website controls](online-adapters.md) that keep the original player and its session in place. Hosts can request a bounded wait for dynamically rendered cards before reading a document.

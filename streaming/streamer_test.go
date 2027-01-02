@@ -326,6 +326,7 @@ func TestProxyRemoteRangeMultiAddressFailoverDynamicLookupAndStartMs(t *testing.
 		gotStartMs = r.URL.Query().Get("startMs")
 		gotRange = r.Header.Get("Range")
 		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", "bytes 1024-1045/1046")
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write([]byte("recovered-stream-bytes"))
 	})

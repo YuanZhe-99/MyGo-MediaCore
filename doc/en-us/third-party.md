@@ -7,7 +7,7 @@ MyGo-MediaCore (`github.com/YuanZhe-99/MyGo-MediaCore`) is licensed under **AGPL
 | Dependency | License | Role in MyGo-MediaCore |
 |---|---|---|
 | `github.com/YuanZhe-99/MyGo-MediaCore` | AGPL-3.0-only | Core storage, scanning, streaming, mTLS peer mesh, sync, backup, AV1 optimizer, downloads, UI panels, and mobile bridges |
-| `github.com/egoist/mygo` | MIT | Native cross-platform UI runtime, OS secret store abstraction, and build/native binding toolchain |
+| `github.com/egoist/mygo` `v1.0.0-beta.20` | MIT | Native cross-platform UI runtime, OS secret store abstraction, and build/native binding toolchain |
 | `github.com/YuanZhe-99/MyGo-UI` | MIT | Window-local reactive helpers and scroll-position registry (`mediagui`) |
 | `github.com/YuanZhe-99/MyGo-Network` | MIT | Unified `4x4` `NodeID`, `mygo-netbridge/v1` App Network Assistant client, duplicate-mesh arbitration, on-demand EasyTier core cache, endpoint sanitization, overlay SOCKS5 dialing, and Android bridge helpers |
 | `github.com/YuanZhe-99/MyGo-Helper` | MIT | Atomic filesystem and authenticated local IPC utilities used by `MyGo-Network` and by this module's assistant-bridge tests (`localipc`) |

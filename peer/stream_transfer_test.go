@@ -6,12 +6,31 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/identity"
 	"github.com/YuanZhe-99/MyGo-MediaCore/resolver"
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
+
+// TestLiveTranscodeFragmentBudget requires a bounded first fragment without altering keyframe cadence or remuxing.
+func TestLiveTranscodeFragmentBudget(t *testing.T) {
+	for _, mode := range []string{resolver.ModeDirectStream, resolver.ModeLiveTranscode} {
+		args := BuildFFmpegLiveArgsAt("clip.mp4", mode, 720, 0, 1750)
+		if !slices.Contains(args, "1.750") || args[len(args)-1] != "pipe:1" {
+			t.Fatal("lost seek or output pipe")
+		}
+		i := slices.Index(args, "-frag_duration")
+		if mode == resolver.ModeDirectStream {
+			if i >= 0 || !slices.Contains(args, "copy") {
+				t.Fatal("remux should retain source keyframes")
+			}
+		} else if i < 0 || args[i+1] != "500000" || slices.Contains(args, "-g") {
+			t.Fatal("encoder output waits for an entire group of pictures")
+		}
+	}
+}
 
 // observedStream checks task ownership while writing a range response.
 type observedStream struct {

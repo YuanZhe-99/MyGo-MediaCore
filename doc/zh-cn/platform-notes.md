@@ -42,6 +42,8 @@ MyGo-MediaCore 将 **Windows、macOS、Linux 与 Android** 均作为一等目标
 
 ## Android
 
+`PlaybackUpdate.WaitingForMedia` 结合 Media3 的播放意图、缓冲、播放抑制和结束状态，供宿主区分远端串流停顿和用户主动暂停。`SiteView.ReadVerification` 使用当前验证视图的独立配置读取指定 HTTPS 文档，核对原始主机和端口，并在页面切换或取消后丢弃迟到的快照。
+
 - **原生播放、窗口亮度与独立音量控制（`androidhost`）**：`ExoPlayerView` 通过 `ui.NativeView` 将 AndroidX Media3 `1.11.2` 原生播放器直接嵌入 MyGo 界面树，支持本机回环 mTLS HTTP Range 直连与实时转码流播放、音轨/字幕切换以及全屏刘海区沉浸延展（`Host.SetImmersive`）。`Host.SystemBrightness` 与 `Host.SetWindowBrightness` 仅调节当前窗口的 `WindowManager.LayoutParams.screenBrightness`（`1–100%`，传负值恢复跟随系统），`ExoPlayerView.SetVolume` 仅调节当前播放器实例增益（`0–100%`）；两者均在 Android 主线程执行，无需 `WRITE_SETTINGS` 权限，也不会改动系统全局亮度与媒体音量。
 - **硬解能力探测、折叠姿态与硬件密钥库**：`Host.Decoders` 枚举 `MediaCodecList` 中的 AV1、HEVC 与 H.264 8-bit/10-bit 软硬件解码器，供 `resolver` 在设备具备硬解时优先选择直连播放；`Host.WatchPosture` 接入 Jetpack Window `1.5.1` 实时推送 `FoldingFeature` 铰链区域以适配折叠屏与平板分栏；`Host.DynamicPalette` 提取 Android 12+ Material You 动态色板；`Host.MasterKey` 使用 Android Keystore 封装 32 字节主密钥；`Host.AuthenticateDevice` 调用系统生物识别与锁屏凭据验证；`Host.ScanQRCode` 提供内置 ZXing 配对扫码界面。
 - **隔离网站视图（`androidhost.SiteView`）**：仅当 AndroidX WebKit `1.18.0` 报告支持 `MULTI_PROFILE` 与 `DELETE_BROWSING_DATA` 时才使用原生 WebView。每个视图只使用一次，在任何导航之前绑定一个随机命名的新配置，且不向页面暴露 JavaScript 桥接。Android 可能将配置数据写入磁盘；关闭时销毁视图、异步清空站点数据并请求删除配置。Chromium 可能要等到下次进程启动后才能删除已加载的配置，因此模块会在每个进程首次初始化浏览器时清理自身遗留的配置。宿主可以展示私密验证视图，并重试被中断的请求。
@@ -54,6 +56,6 @@ MyGo-MediaCore 将 **Windows、macOS、Linux 与 Android** 均作为一等目标
 - **持续集成（`CI` 工作流）**：`Test` 在 `ubuntu-latest`、`windows-latest` 与 `macos-latest` 上以 `GOWORK=off` 运行 `gofmt -l .`、`go mod tidy -diff`、`go mod verify`、`go vet ./...`、`go test ./...`、`CGO_ENABLED=0 go test ./...`、`go run ./tools/checkdocs`、Android 桥接模板检查与 `go tool mygo vet .`；并行的 `Race` 任务在同样三个平台上运行 `go test -race -timeout=45m ./...`（完整覆盖两项 5 万行级 SQLite 规模测试）。详见 [development.md](development.md#持续集成与发布验证)。
 - **原生 macOS 与 Linux 托管 Darwin 检查**：原生 `macos-latest` 运行器实际执行 macOS 上的 `Test` 与 `Race` 测试。可选的 **macOS under Linux** 工作流另以 `CGO_ENABLED=0` 为 Darwin ARM64 与 x86_64 交叉编译全部包、链接 `./config` 测试二进制，并使用最新稳定版 `owngoal` 验证器核对 Mach-O 结构；该路径不使用 Apple SDK 或签名密钥，也不能替代原生 macOS 测试。
 - **Go 竞态检测器（`-race`）支持范围**：支持在开启 CGO 的 `linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64` 与 `windows/amd64` 目标上运行。由于 Go 官方竞态运行时暂不支持 `windows/arm64`，在 Windows ARM64 设备上开发时可通过 WSL2 Linux 或 x64 CI 运行器执行竞态检测。
-- **Android 原生编译**：Go 测试可在所有操作系统上覆盖 `androidhost` 与 `download/transferhost` 的逻辑，而编译 Kotlin 库需要 JDK 与 Android SDK（`go tool mygo native check ./androidhost`），构建 `libaria2c.so` / `libeasytier_ffi.so` 还需要 Android NDK 与 Rust 工具链。
+- **Android 原生编译**。`go tool mygo native check ./androidhost` 重新生成绑定并检查当前主机的实现。在桌面系统上，该命令可能无需编译 Kotlin 即可通过。请用 Gradle、JDK 和 Android SDK 编译 Android 库来核验 Kotlin 实现。构建 `libaria2c.so` 和 `libeasytier_ffi.so` 还需要 Android NDK 与 Rust 工具链。
 - **多人同看示例**：[多人同看示例](watchparty.md)使用本机 FFmpeg 和合成视频，在回环网络上运行三个进程，覆盖独立解码、不同剪辑、主动跟随跳转、断线与重连。画面呈现时机、音画同步、跨网连接和移动端实际播放仍需由接入的宿主验证，无损转封装可能从前一个关键帧开始播放。
 - **依赖真实硬件或系统会话的路径**：独立显卡硬件 AV1 编码（`av1_nvenc`、`av1_qsv`、`av1_amf`）、真实桌面凭据后端（Windows 凭据管理器、macOS 钥匙串、Linux D-Bus Secret Service）、系统网站内核以及 Android 实体机 Keystore / 生物识别 / 折叠铰链传感器，需在具备对应驱动、已安装内核或系统会话的设备上实测；在无对应硬件的环境中，确定性单元测试会模拟 FFmpeg 编码器、凭据探针、网站内核可用性与移动调度边界。

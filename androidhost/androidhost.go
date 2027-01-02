@@ -77,13 +77,21 @@ type MaterialPalette struct {
 
 // PlaybackUpdate reports live playback state from Media3 ExoPlayer to Go.
 type PlaybackUpdate struct {
-	Playing     bool
-	PositionMs  int64
-	DurationMs  int64
-	BufferedMs  int64
-	VideoWidth  int
-	VideoHeight int
-	Error       string
+	Playing       bool
+	PlayWhenReady bool
+	Buffering     bool
+	Ended         bool
+	PositionMs    int64
+	DurationMs    int64
+	BufferedMs    int64
+	VideoWidth    int
+	VideoHeight   int
+	Error         string
+}
+
+// WaitingForMedia reports active playback intent while Media3 waits for more data.
+func (u PlaybackUpdate) WaitingForMedia() bool {
+	return u.PlayWhenReady && u.Buffering && !u.Ended && u.Error == ""
 }
 
 // TrackInfo describes one selectable audio or subtitle track in Media3.
@@ -143,10 +151,11 @@ type Host interface {
 
 // SiteDocument carries one bounded, same-origin document or a failed main-frame navigation.
 type SiteDocument struct {
-	Address string
-	HTML    string
-	Status  int
-	Failed  bool
+	Address  string
+	HTML     string
+	Status   int
+	Failed   bool
+	Language string
 }
 
 // SiteView owns a single-use Android WebView with a separate, disposable profile.
@@ -162,6 +171,9 @@ type SiteView interface {
 	Load(address, script string, document bool, cookies []string) error
 	// VerificationCookies returns cookie records for the original visible page only.
 	VerificationCookies() ([]string, error)
+	// ReadVerification reads an approved metadata page within this verification's HTTPS origin.
+	// Closing the subscription drops a pending navigation or snapshot.
+	ReadVerification(address, script string, onRead func(SiteDocument)) io.Closer
 }
 
 // ExoPlayerView embeds an AndroidX Media3 PlayerView backed by ExoPlayer

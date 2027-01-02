@@ -117,14 +117,11 @@ func ResolveCandidatesWithCaps(raw []Candidate, policy string, canTranscode bool
 		if !c.Online || (!c.IsLocal && !c.AuthorizedPlay) {
 			continue
 		}
-		effectiveTranscode := canTranscode
-		if !c.IsLocal && c.SourceCanTranscode {
-			effectiveTranscode = true
-		}
+		effectiveTranscode := c.SourceCanTranscode || c.IsLocal && canTranscode
 		if c.Mode == "" {
 			c.Mode = selectDeliveryModeWithCaps(c.Container, c.VideoCodec, effectiveTranscode, caps)
 		}
-		if c.Mode == ModeLiveTranscode && !effectiveTranscode {
+		if (c.Mode == ModeLiveTranscode || c.Mode == ModeDirectStream) && !effectiveTranscode {
 			continue
 		}
 		c.Score = scoreCandidate(c, policy)
@@ -302,7 +299,17 @@ func scoreCandidate(c Candidate, policy string) int {
 
 	score += fileRolePoints(c.FileRole)
 
-	qualityPts := resolutionPoints(c.Height) + codecPoints(c.VideoCodec)
+	// Score the picture the decoder receives. A high-resolution source may be
+	// converted to H.264 at a lower ceiling; the original metadata stays intact.
+	height, codec := c.Height, c.VideoCodec
+	if c.Mode == ModeLiveTranscode {
+		ceiling := c.MaxHeight
+		if ceiling <= 0 {
+			ceiling = 720
+		}
+		height, codec = min(height, max(240, min(ceiling, 2160))), "h264"
+	}
+	qualityPts := resolutionPoints(height) + codecPoints(codec)
 	switch policy {
 	case PolicyHighestQuality:
 		score += qualityPts * 3

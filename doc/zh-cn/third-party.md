@@ -7,7 +7,7 @@ MyGo-MediaCore（`github.com/YuanZhe-99/MyGo-MediaCore`）采用 **AGPL-3.0-only
 | 依赖模块 | 许可证 | 在 MyGo-MediaCore 中的职责 |
 |---|---|---|
 | `github.com/YuanZhe-99/MyGo-MediaCore` | AGPL-3.0-only | 三库存储、扫描整理、串流播放、mTLS 对等网络、双向同步、多节点备份、AV1 优化、下载服务、可复用 UI 面板与移动端桥接 |
-| `github.com/egoist/mygo` | MIT | 原生跨平台 UI 运行时、系统凭据存储抽象及构建与原生绑定工具链 |
+| `github.com/egoist/mygo` `v1.0.0-beta.20` | MIT | 原生跨平台 UI 运行时、系统凭据存储抽象及构建与原生绑定工具链 |
 | `github.com/YuanZhe-99/MyGo-UI` | MIT | 窗口级响应式辅助工具与滚动位置注册表（`mediagui`） |
 | `github.com/YuanZhe-99/MyGo-Network` | MIT | 统一 `4x4` `NodeID`、`mygo-netbridge/v1` App 组网助手客户端、去重仲裁、按需 EasyTier 核心缓存、端点净化、覆盖网 SOCKS5 拨号与 Android 桥接辅助 |
 | `github.com/YuanZhe-99/MyGo-Helper` | MIT | 原子文件系统与认证本机 IPC 工具，由 `MyGo-Network` 使用，本模块的组网助手桥接测试也会直接调用（`localipc`） |

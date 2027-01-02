@@ -89,7 +89,8 @@ func BuildFFmpegLiveArgsAt(inputPath, mode string, maxHeight, maxBitrateKbps int
 		"-bufsize", fmt.Sprintf("%dk", vbps*2),
 		"-pix_fmt", "yuv420p",
 		"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", abps),
-		"-f", "mp4", "-movflags", "frag_keyframe+empty_moov",
+		// Deliver media before the next keyframe without forcing more keyframes or reducing quality.
+		"-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "-frag_duration", "500000",
 		"pipe:1",
 	)
 }

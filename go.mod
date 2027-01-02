@@ -8,7 +8,7 @@ require (
 	github.com/YuanZhe-99/MyGo-Helper v0.1.2
 	github.com/YuanZhe-99/MyGo-Network v0.4.0
 	github.com/YuanZhe-99/MyGo-UI v0.3.1
-	github.com/egoist/mygo v1.0.0-beta.18
+	github.com/egoist/mygo v1.0.0-beta.20
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/ulikunitz/xz v0.5.18
 	golang.org/x/image v0.49.0

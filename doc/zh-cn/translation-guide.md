@@ -69,6 +69,9 @@ MyGo 系列各仓库共用的术语在所有项目中采用相同译法。引入
 | Bare overlay zone | 裸覆盖网域名后缀 |
 | Online adapter | 在线适配器 |
 | Isolated WebView profile | 独立 WebView 配置 |
+| Verification generation | 验证代次 |
+| Same-origin read | 同源读取 |
+| Playback interruption | 播放中断 |
 | Embedded website player | 内嵌网站播放器 |
 | Playback relay | 播放中继 |
 | Playback resolver | 播放源解析器 |

@@ -1,6 +1,7 @@
 package mediagui
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -10,6 +11,16 @@ import (
 	"github.com/YuanZhe-99/MyGo-MediaCore/online/web"
 	"github.com/egoist/mygo"
 )
+
+// verificationSnapshot reads public metadata from the current document without exporting form values.
+// A password field is represented only by its type so a login response remains recognizable.
+const verificationSnapshot = `(force => {
+const doc=document.documentElement.cloneNode(true);
+doc.querySelectorAll('script:not([type="application/ld+json"]):not([type="application/json"]),style,textarea,select,button,iframe,object,embed,video,audio').forEach(n=>n.remove());
+doc.querySelectorAll('input').forEach(n=>{if(n.type==='password'){const field=document.createElement('input');field.type='password';n.replaceWith(field)}else n.remove()});
+const html=doc.outerHTML;
+return {html:html.length<=2097152?html:null,status:performance.getEntriesByType('navigation')[0]?.responseStatus||0};
+})`
 
 // documentCookies narrows the jar's matching cookies to the requested path in an empty profile.
 func documentCookies(path string, cookies []*http.Cookie) []string {
@@ -76,6 +87,93 @@ func NewSiteVerification(target string, post func(func()), failed func()) (*Site
 
 // View returns the Android view for the host's verification surface.
 func (v *SiteVerification) View() androidhost.SiteView { return v.view }
+
+// MetadataReader captures the current private surface on the UI thread for sequential rechecks.
+// Supply the visible desktop page or use the verification's own Android view. The host cancels
+// the reader's context before closing the surface; neither cookies nor page scripts are returned.
+func (v *SiteVerification) MetadataReader(page *mygo.Page, target string) func(context.Context, string, int64) (string, int, error) {
+	view := v.view
+	base, err := url.Parse(target)
+	if err != nil || base.Scheme != "https" || base.User != nil || base.Host == "" || base.Hostname() != base.Host || base.Fragment != "" || page == nil && (view == nil || v.host != base.Host) {
+		return nil
+	}
+	return func(ctx context.Context, raw string, limit int64) (string, int, error) {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" || u.Host != base.Host || u.User != nil || u.Fragment != "" || strings.Contains(raw, `\`) || limit <= 0 {
+			return "", 0, web.ErrRestricted
+		}
+		var result androidhost.SiteDocument
+		if view != nil {
+			ready := make(chan androidhost.SiteDocument, 1)
+			sub := view.ReadVerification(raw, verificationSnapshot, func(d androidhost.SiteDocument) {
+				select {
+				case ready <- d:
+				default:
+				}
+			})
+			if sub == nil {
+				return "", 0, web.ErrNetwork
+			}
+			defer sub.Close()
+			select {
+			case <-ctx.Done():
+				return "", 0, ctx.Err()
+			case result = <-ready:
+			}
+		} else {
+			current, err := url.Parse(page.URL())
+			if err != nil || current.Scheme != "https" || current.Host != base.Host || current.User != nil {
+				return "", 0, web.ErrRestricted
+			}
+			if current.String() != raw || page.IsLoading() {
+				ready := make(chan bool, 1)
+				finish := func(ok bool) {
+					select {
+					case ready <- ok:
+					default:
+					}
+				}
+				off := page.OnDidFinishLoad(func() {
+					if page.URL() == raw {
+						finish(true)
+					}
+				})
+				defer off()
+				failed := page.OnDidFailLoad(func(*mygo.LoadError) { finish(false) })
+				defer failed()
+				if ctx.Err() != nil || page.LoadURL(raw) != nil {
+					return "", 0, web.ErrNetwork
+				}
+				select {
+				case <-ctx.Done():
+					return "", 0, ctx.Err()
+				case ok := <-ready:
+					if !ok {
+						return "", 0, web.ErrNetwork
+					}
+				}
+			}
+			if page.URL() != raw || ctx.Err() != nil {
+				return "", 0, web.ErrRestricted
+			}
+			value, err := page.EvalContext(ctx, verificationSnapshot+"(true)")
+			if err != nil {
+				return "", 0, web.ErrNetwork
+			}
+			fields, _ := value.(map[string]any)
+			result.HTML, _ = fields["html"].(string)
+			status, _ := fields["status"].(float64)
+			result.Status, result.Address = int(status), page.URL()
+		}
+		if result.Failed || result.Address != raw || result.HTML == "" || int64(len(result.HTML)) > min(limit, 2<<20) {
+			return "", 0, web.ErrLayout
+		}
+		return result.HTML, result.Status, nil
+	}
+}
 
 // Cookies returns the original host's cookie records for a user-initiated recheck.
 func (v *SiteVerification) Cookies() ([]mygo.Cookie, error) {

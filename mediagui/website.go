@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/androidhost"
 	"github.com/YuanZhe-99/MyGo-MediaCore/online/web"
@@ -239,17 +240,26 @@ func (p *WebsitePlayer) Open(w *mygo.Window, client *web.Client, source, target 
 	if !client.Enabled(source) || !client.AllowedPage(source, target) {
 		return web.ErrRestricted
 	}
+	if err := client.CheckPage(source, target, target, ""); err != nil {
+		return err
+	}
 	p.Close()
 	script := playerScript(p.Selector)
 	if runtime.GOOS == "android" {
 		if v, err := androidhost.NewSiteView(); err == nil {
 			p.android = v
 			p.sub = v.WatchPage(func(d androidhost.SiteDocument) {
+				var reason error
 				if d.Failed {
+					reason = web.ErrNetwork
+				} else if d.Address != "" {
+					reason = client.CheckPage(source, target, d.Address, d.Language)
+				}
+				if reason != nil {
 					post(func() {
 						if p.android == v {
 							p.Close()
-							failed(web.ErrNetwork)
+							failed(reason)
 						}
 					})
 				}
@@ -265,6 +275,40 @@ func (p *WebsitePlayer) Open(w *mygo.Window, client *web.Client, source, target 
 		v, err := siteView(w, target, mygo.NewEphemeralSession(), script)
 		if err == nil && v != nil {
 			p.view = v
+			page := v.Page()
+			check := func(actual, lang string) bool {
+				actual, _, _ = strings.Cut(actual, "#")
+				if err := client.CheckPage(source, target, actual, lang); err != nil {
+					post(func() {
+						if p.view == v {
+							p.Close()
+							failed(err)
+						}
+					})
+					return false
+				}
+				return true
+			}
+			page.OnWillNavigate(func(e *mygo.NavigateEvent) {
+				if !check(e.URL, "") {
+					e.PreventDefault()
+				}
+			})
+			page.OnDidNavigate(func(raw string) { check(raw, "") })
+			page.OnDOMReady(func() {
+				raw := page.URL()
+				if !check(raw, "") {
+					return
+				}
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					if value, err := page.EvalContext(ctx, `document.documentElement.lang`); err == nil && page.URL() == raw {
+						lang, _ := value.(string)
+						check(raw, lang)
+					}
+				}()
+			})
 			v.Page().OnDidFailLoad(func(*mygo.LoadError) {
 				post(func() {
 					if p.view == v {

@@ -464,6 +464,9 @@ private class AndroidExoPlayerView(context: Context) : FrameLayout(context), Exo
         }
         val upd = PlaybackUpdate(
             playing = player.isPlaying,
+            playWhenReady = player.playWhenReady && player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+            buffering = player.playbackState == Player.STATE_BUFFERING,
+            ended = player.playbackState == Player.STATE_ENDED,
             positionMs = player.currentPosition.coerceAtLeast(0L),
             durationMs = player.duration.coerceAtLeast(0L),
             bufferedMs = player.bufferedPosition.coerceAtLeast(0L),

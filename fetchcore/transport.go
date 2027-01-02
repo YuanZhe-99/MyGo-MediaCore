@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
+	"golang.org/x/net/html"
 )
 
 // NewSafeHTTPClient returns an HTTP client configured for compliant metadata
@@ -153,11 +154,37 @@ func DoMetadataGETWithLimit(ctx context.Context, cli *http.Client, lim *HostRate
 		maxBytes = defaultMetadataMaxBytes
 	}
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return nil, ErrNotFound
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return nil, ErrLayoutChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if err := lim.Wait(ctx, strings.ToLower(u.Host)); err != nil {
 		return nil, err
+	}
+	auth, temporary := ctx.Value(sessionKey{}).(retrySession)
+	if temporary && auth.read != nil {
+		if !strings.EqualFold(origin(u), auth.origin) || u.Fragment != "" {
+			return nil, ErrAccessBlocked
+		}
+		maxBytes = min(maxBytes, defaultMetadataMaxBytes)
+		readCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		text, status, err := auth.read(readCtx, rawURL, maxBytes)
+		if readCtx.Err() != nil {
+			return nil, readCtx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(text)) > maxBytes {
+			return nil, ErrLayoutChanged
+		}
+		if status == 0 {
+			status = http.StatusOK
+		}
+		return classifyMetadata(rawURL, status, []byte(text))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -170,7 +197,7 @@ func DoMetadataGETWithLimit(ctx context.Context, cli *http.Client, lim *HostRate
 			req.Header.Set(k, v)
 		}
 	}
-	if auth, ok := ctx.Value(sessionKey{}).(retrySession); ok && strings.EqualFold(origin(u), auth.origin) {
+	if temporary && strings.EqualFold(origin(u), auth.origin) {
 		req.Header.Set("Cookie", auth.cookie)
 		// A host-supplied client may have a less restrictive redirect policy.
 		copy := *cli
@@ -202,40 +229,121 @@ func readMetadata(cli *http.Client, req *http.Request, rawURL string, maxBytes i
 	if strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge") {
 		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: true}
 	}
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		return nil, ErrUnauthorized
-	case http.StatusForbidden:
-		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		isChal := IsChallengePage(string(peek))
-		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: isChal}
-	case http.StatusUnavailableForLegalReasons:
-		return nil, &ChallengeError{URL: rawURL, Status: resp.StatusCode, IsChallenge: false}
-	case http.StatusNotFound:
-		return nil, ErrNotFound
-	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		return nil, ErrRateLimited
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("fetch: http %d", resp.StatusCode)
+		maxBytes = min(maxBytes, 64<<10)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, ErrLayoutChanged
+		}
+	}
+	return classifyMetadata(rawURL, resp.StatusCode, data)
 }
 
+// classifyMetadata applies the same access rules to the HTTP client and a user-approved browser.
+func classifyMetadata(rawURL string, status int, data []byte) ([]byte, error) {
+	switch status {
+	case http.StatusUnauthorized:
+		return nil, ErrUnauthorized
+	case http.StatusForbidden, http.StatusServiceUnavailable:
+		challenge := IsChallengePage(string(data))
+		if !challenge && status == http.StatusServiceUnavailable {
+			return nil, ErrRateLimited
+		}
+		return nil, &ChallengeError{URL: rawURL, Status: status, IsChallenge: challenge}
+	case http.StatusUnavailableForLegalReasons:
+		return nil, &ChallengeError{URL: rawURL, Status: status, IsChallenge: false}
+	case http.StatusNotFound, http.StatusGone:
+		return nil, ErrNotFound
+	case http.StatusTooManyRequests:
+		return nil, ErrRateLimited
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("fetch: http %d", status)
+	}
+	if len(data) > 0 && strings.HasPrefix(strings.TrimSpace(string(data[:min(len(data), 256)])), "<") {
+		challenge, login := metadataGate(string(data))
+		if challenge {
+			return nil, &ChallengeError{URL: rawURL, Status: status, IsChallenge: true}
+		}
+		if login {
+			return nil, ErrUnauthorized
+		}
+	}
+	return data, nil
+}
+
+// IsChallengePage recognizes an interactive page independently of passive script references.
 func IsChallengePage(body string) bool {
-	low := strings.ToLower(body)
-	return strings.Contains(low, "cf-browser-verification") ||
-		strings.Contains(low, "challenge-platform") ||
-		strings.Contains(low, "just a moment...") ||
-		strings.Contains(low, "attention required! | cloudflare") ||
-		strings.Contains(low, "checking your browser") ||
-		strings.Contains(low, "verify you are human") ||
-		strings.Contains(low, "please verify you are a human") ||
-		strings.Contains(low, "cf-turnstile") ||
-		strings.Contains(low, "captcha-delivery") ||
-		strings.Contains(low, "g-recaptcha") ||
-		strings.Contains(low, "h-captcha") ||
-		strings.Contains(low, "turnstile")
+	challenge, _ := metadataGate(body)
+	return challenge
+}
+
+// metadataGate ignores hidden templates, scripts and incidental widgets on an otherwise usable page.
+func metadataGate(body string) (challenge, login bool) {
+	root, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return false, false
+	}
+	var content, widget, password bool
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if challenge {
+			return
+		}
+		if n.Type == html.TextNode {
+			text := strings.ToLower(strings.Join(strings.Fields(n.Data), " "))
+			if strings.Contains(text, "verify you are human") || strings.Contains(text, "verify you are a human") || strings.HasPrefix(text, "checking your browser") || strings.HasPrefix(text, "attention required! | cloudflare") || strings.TrimRight(text, ". …") == "just a moment" {
+				challenge = true
+			}
+			if n.Parent != nil && n.Parent.Data == "h1" && text != "" && text != "sign in" && text != "login" && text != "log in" && text != "ログイン" && text != "登录" && text != "登入" {
+				content = true
+			}
+			return
+		}
+		if n.Type == html.ElementNode {
+			switch n.Data {
+			case "template", "style", "footer", "nav", "noscript":
+				return
+			}
+			for _, a := range n.Attr {
+				if a.Key == "hidden" || a.Key == "aria-hidden" && a.Val == "true" {
+					return
+				}
+				switch a.Key {
+				case "id", "class":
+					for _, name := range strings.Fields(strings.ToLower(a.Val)) {
+						switch name {
+						case "challenge-form", "cf-browser-verification", "cf-challenge-running":
+							challenge = true
+						case "cf-turnstile", "g-recaptcha", "h-captcha":
+							widget = true
+						}
+					}
+				case "type":
+					if n.Data == "input" && strings.EqualFold(a.Val, "password") {
+						password = true
+					}
+				case "src":
+					if n.Data == "iframe" && strings.Contains(a.Val, "captcha-delivery") {
+						widget = true
+					}
+				}
+			}
+			if n.Data == "script" {
+				return
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(root)
+	return challenge || widget && !content && !password, password && !content
 }
 
 // ChainProvider returns the first valid candidate unless the host requests enrichment.
@@ -286,6 +394,10 @@ func (c *ChainProvider) lookup(ctx context.Context, q LookupQuery, work *Continu
 			return Candidate{}, ctx.Err()
 		}
 		if !m.SupportsNamespace(q.Namespace) {
+			continue
+		}
+		// A narrower host rule must run before joining an unrelated interactive wait.
+		if filter, ok := m.(interface{ SupportsQuery(LookupQuery) bool }); ok && !filter.SupportsQuery(q) {
 			continue
 		}
 		skip := c.ShouldSkip != nil && c.ShouldSkip(m.ID())

@@ -122,6 +122,12 @@ func (n *Node) RecheckFetchChallenge(ctx context.Context, siteID, generation, co
 	return n.fetchEng.Recheck(ctx, strings.TrimSpace(siteID), generation, strings.TrimSpace(cookie), n.notify)
 }
 
+// RecheckFetchInBrowser resumes a pending site generation with a temporary same-origin reader.
+// A match is counted before the task reapplies field locks and checks for conflicts.
+func (n *Node) RecheckFetchInBrowser(ctx context.Context, siteID, generation string, read func(context.Context, string, int64) (string, int, error)) (int, int, error) {
+	return n.fetchEng.RecheckInBrowser(ctx, strings.TrimSpace(siteID), generation, read, n.notify)
+}
+
 // SkipFetchChallenge dismisses a pending verification prompt for siteID,
 // leaving unrelated sites and manual task pauses untouched.
 func (n *Node) SkipFetchChallenge(ctx context.Context, siteID string) error {

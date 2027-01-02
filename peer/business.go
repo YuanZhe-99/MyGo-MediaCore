@@ -1,8 +1,10 @@
 package peer
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptrace"
 	"slices"
@@ -13,6 +15,38 @@ import (
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/storage"
 )
+
+// directPlayKey identifies interactive byte reads without imposing playback deadlines on file transfers.
+type directPlayKey struct{}
+
+// WithDirectPlay bounds connection, headers and the first media byte for a direct playback request.
+// A previously stalled path moves behind its own tier's other candidates. It never adds an address.
+func WithDirectPlay(ctx context.Context, stalled storage.PeerEndpoint) context.Context {
+	return context.WithValue(ctx, directPlayKey{}, stalled)
+}
+
+// deferStalledPath retains tier priority and distinguishes sockets on different networks.
+func deferStalledPath(paths []storage.PeerEndpoint, stalled storage.PeerEndpoint) []storage.PeerEndpoint {
+	if stalled.Addr == "" {
+		return paths
+	}
+	for i, ep := range paths {
+		if ep.NetworkID != stalled.NetworkID || !strings.EqualFold(ep.Addr, stalled.Addr) {
+			continue
+		}
+		end := i + 1
+		for end < len(paths) && candidateTier(paths[end]) == candidateTier(ep) {
+			end++
+		}
+		if end > i+1 {
+			paths = slices.Clone(paths)
+			copy(paths[i:end-1], paths[i+1:end])
+			paths[end-1] = ep
+		}
+		break
+	}
+	return paths
+}
 
 // NewPeerHTTPClient binds one paired identity to ranked paths and a total RPC timeout.
 // A nil manager uses the request route or the sole registered manager.
@@ -152,6 +186,8 @@ func (p *pairedTransport) roundTrip(req *http.Request, resolve func(*NetworkMana
 		m = onlyNetworkManager()
 	}
 	read := (req.Method == http.MethodGet || req.Method == http.MethodHead) && (req.Body == nil || req.Body == http.NoBody)
+	stalled, direct := ctx.Value(directPlayKey{}).(storage.PeerEndpoint)
+	direct = direct && read
 	last := errors.New("peer: missing HTTPS endpoint")
 	generation := routeGeneration(m)
 	key := newRecoveryKey(generation, p.device, p.pin)
@@ -178,10 +214,16 @@ func (p *pairedTransport) roundTrip(req *http.Request, resolve func(*NetworkMana
 	if recoverable && !explicitNetwork {
 		known = preferPath(known, m.recentRoute(key, known))
 	}
+	if direct && !explicitNetwork {
+		known = deferStalledPath(known, stalled)
+	}
 	paths := known
 	// Bound all streaming setup attempts together without limiting the body.
 	setupEnd := time.Now().Add(8*time.Second + p.template.ResponseHeaderTimeout)
-	if deadline, ok := ctx.Deadline(); ok && (deadline.Before(setupEnd) || p.template.ResponseHeaderTimeout == 0) {
+	if direct {
+		setupEnd = time.Now().Add(4 * time.Second)
+	}
+	if deadline, ok := ctx.Deadline(); ok && (deadline.Before(setupEnd) || !direct && p.template.ResponseHeaderTimeout == 0) {
 		setupEnd = deadline
 	}
 	for round := 0; round < 2; round++ {
@@ -220,6 +262,9 @@ func (p *pairedTransport) roundTrip(req *http.Request, resolve func(*NetworkMana
 				if read {
 					headerBudget = remaining / 2
 				}
+				if direct && left > 1 {
+					headerBudget = min(headerBudget, time.Second)
+				}
 			}
 			timer := time.AfterFunc(budget, cancel)
 			headerTimer := time.AfterFunc(headerBudget, cancel)
@@ -241,7 +286,23 @@ func (p *pairedTransport) roundTrip(req *http.Request, resolve func(*NetworkMana
 			}
 			resp, err := p.pool(m, ep).RoundTrip(r)
 			timer.Stop()
-			headerTimer.Stop()
+			// A flushed 206 header alone is not evidence of a working media path.
+			// Until the first byte arrives we can still try another authorized path.
+			if err == nil && direct && req.Method == http.MethodGet && (resp.StatusCode == 200 || resp.StatusCode == 206) && resp.ContentLength != 0 {
+				buf := bufio.NewReader(resp.Body)
+				if _, err = buf.Peek(1); err != nil {
+					resp.Body.Close()
+				} else {
+					resp.Body = struct {
+						io.Reader
+						io.Closer
+					}{buf, resp.Body}
+				}
+			}
+			if !headerTimer.Stop() && err == nil && direct && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				resp.Body.Close()
+				err = context.DeadlineExceeded
+			}
 			if err == nil {
 				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 					p.mu.Lock()

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/YuanZhe-99/MyGo-MediaCore/domain"
@@ -46,7 +47,72 @@ type Ticket struct {
 // activeTicket tracks path notifications separately from the immutable ticket candidates.
 type activeTicket struct {
 	Ticket
-	matched storage.PeerEndpoint
+	matched  storage.PeerEndpoint
+	progress *playbackRead
+}
+
+// playbackRead aggregates concurrent Range reads for a single player without locking each block.
+type playbackRead struct {
+	received    atomic.Int64
+	interrupted atomic.Bool
+	denied      atomic.Bool
+	mu          sync.Mutex
+	size        int64
+	digest      string
+}
+
+// acceptRange binds all byte reads on one ticket to a consistent size and optional
+// sender digest. Only the requested single interval, clipped at EOF, can reach the decoder.
+func (p *playbackRead) acceptRange(requested string, resp *http.Response) bool {
+	size := resp.ContentLength
+	if requested == "" {
+		if resp.StatusCode != 200 || resp.Header.Get("Content-Range") != "" {
+			return false
+		}
+	} else {
+		interval, total, ok := strings.Cut(resp.Header.Get("Content-Range"), "/")
+		if resp.StatusCode != 206 || !ok || !strings.HasPrefix(requested, "bytes=") || !strings.HasPrefix(interval, "bytes ") {
+			return false
+		}
+		first, last, ok := strings.Cut(strings.TrimPrefix(requested, "bytes="), "-")
+		var err error
+		size, err = strconv.ParseInt(total, 10, 64)
+		if !ok || err != nil || size <= 0 {
+			return false
+		}
+		var start int64
+		end := size - 1
+		if first == "" {
+			suffix, err := strconv.ParseInt(last, 10, 64)
+			if err != nil || suffix <= 0 {
+				return false
+			}
+			start = max(0, size-suffix)
+		} else {
+			start, err = strconv.ParseInt(first, 10, 64)
+			if err != nil || start < 0 {
+				return false
+			}
+			if last != "" {
+				n, err := strconv.ParseInt(last, 10, 64)
+				if err != nil {
+					return false
+				}
+				end = min(end, n)
+			}
+		}
+		if end < start || interval != "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10) || resp.ContentLength != end-start+1 {
+			return false
+		}
+	}
+	digest := resp.Header.Get(domain.Header("SHA256"))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.size > 0 && size != p.size || p.digest != "" && !strings.EqualFold(p.digest, digest) {
+		return false
+	}
+	p.size, p.digest = size, digest
+	return true
 }
 
 // activeStream identifies one in-flight request, even after ticket expiry.
@@ -84,6 +150,8 @@ type peerHTTPClient struct {
 	manager    *peer.NetworkManager
 	paths      []storage.PeerEndpoint
 	client     *http.Client
+	stalled    storage.PeerEndpoint
+	avoidUntil time.Time
 }
 
 // NewManager constructs a stream ticket Manager bound to localID.
@@ -156,7 +224,7 @@ func (m *Manager) Issue(t Ticket, ttl time.Duration) string {
 	now := time.Now().UTC()
 	t.ID = string(identity.NewFileID())
 	t.ExpiresAt = now.Add(ttl)
-	entry := activeTicket{Ticket: t}
+	entry := activeTicket{Ticket: t, progress: &playbackRead{}}
 	entry.matched.Addr = t.Peer.Address
 	for _, ep := range peer.PeerCandidates(t.Peer) {
 		if strings.EqualFold(ep.Addr, t.Peer.Address) {
@@ -173,6 +241,18 @@ func (m *Manager) Issue(t Ticket, ttl time.Duration) string {
 	m.tickets[t.ID] = entry
 	m.mu.Unlock()
 	return t.ID
+}
+
+// PlaybackProgress returns cumulative media bytes, a read interruption and an access denial.
+// Retired tickets have no observation. Reopening still requires a current grant.
+func (m *Manager) PlaybackProgress(ticketID string) (received int64, interrupted, denied bool) {
+	m.mu.RLock()
+	p := m.tickets[ticketID].progress
+	m.mu.RUnlock()
+	if p == nil {
+		return 0, false, false
+	}
+	return p.received.Load(), p.interrupted.Load(), p.denied.Load()
 }
 
 // TicketCount returns the number of currently active (non-expired) tickets.
@@ -429,10 +509,12 @@ func sameStreamPath(a, b storage.PeerEndpoint) bool {
 
 // idleWatchdogReader bounds each upstream read independently of downstream write time.
 type idleWatchdogReader struct {
-	r       io.Reader
-	timeout time.Duration
-	onIdle  func()
-	timer   *time.Timer
+	progress *playbackRead
+	r        io.Reader
+	timeout  time.Duration
+	onIdle   func()
+	timer    *time.Timer
+	failed   bool
 }
 
 // Read reuses one timer per response and disarms it during player backpressure.
@@ -447,6 +529,10 @@ func (ir *idleWatchdogReader) Read(p []byte) (int, error) {
 	}
 	n, err := ir.r.Read(p)
 	ir.timer.Stop()
+	if ir.progress != nil && n > 0 {
+		ir.progress.received.Add(int64(n))
+	}
+	ir.failed = err != nil && err != io.EOF
 	return n, err
 }
 
@@ -492,8 +578,16 @@ func (m *Manager) recordMatchedTicketAddr(ctx context.Context, ticketID string, 
 
 // proxyRemoteRange submits one logical request and lets the paired transport select a path.
 func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r *http.Request, t Ticket) {
+	m.mu.RLock()
+	progress := m.tickets[t.ID].progress
+	m.mu.RUnlock()
+	if progress == nil {
+		http.Error(w, "stream ticket revoked", http.StatusUnauthorized)
+		return
+	}
 	peerRec, ok := m.resolveTicketPeer(ctx, t)
 	if !ok {
+		progress.denied.Store(true)
 		http.Error(w, "stream ticket revoked", http.StatusUnauthorized)
 		return
 	}
@@ -544,10 +638,23 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 
 	reqCtx, reqCancel := context.WithCancel(ctx)
 	defer reqCancel()
+	direct := t.Mode == resolver.ModeDirectPlay
+	if direct {
+		var stalled storage.PeerEndpoint
+		m.mu.RLock()
+		if entry := m.clients[peerRec.NodeID]; entry.client == cli && time.Now().Before(entry.avoidUntil) {
+			stalled = entry.stalled
+		}
+		m.mu.RUnlock()
+		reqCtx = peer.WithDirectPlay(reqCtx, stalled)
+	}
 
 	resp, err := attemptAddr(reqCtx, paths[0].Addr)
 
 	if err != nil || resp == nil {
+		if ctx.Err() == nil {
+			progress.interrupted.Store(true)
+		}
 		if ctx.Err() != nil && r.Context().Err() == nil {
 			http.Error(w, "stream ticket revoked", http.StatusUnauthorized)
 			return
@@ -563,7 +670,14 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 		return
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if direct && r.Method != http.MethodHead && !progress.acceptRange(r.Header.Get("Range"), resp) {
+			progress.interrupted.Store(true)
+			http.Error(w, "invalid media response", http.StatusBadGateway)
+			return
+		}
 		m.recordMatchedTicketAddr(ctx, t.ID, peerRec.NodeID, peer.PeerResponseEndpoint(resp))
+	} else if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		progress.denied.Store(true)
 	}
 
 	for _, hdr := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", domain.Header("Delivery-Mode"), domain.Header("Transcode-Height")} {
@@ -580,7 +694,29 @@ func (m *Manager) proxyRemoteRange(ctx context.Context, w http.ResponseWriter, r
 		timeout: m.idleTimeout(),
 		onIdle:  reqCancel,
 	}
-	_, _ = io.Copy(w, reader)
+	if resp.StatusCode == 200 || resp.StatusCode == 206 {
+		reader.progress = progress
+		progress.interrupted.Store(false)
+	}
+	if direct && len(paths) > 1 {
+		reader.timeout = min(reader.timeout, 1500*time.Millisecond)
+	}
+	_, copyErr := io.Copy(w, reader)
+	// A decoder seek or a blocked downstream write says nothing about the peer.
+	// Never append replacement data to a response the decoder has already seen.
+	if copyErr != nil && reader.failed && ctx.Err() == nil && reader.progress != nil {
+		progress.interrupted.Store(true)
+		if !direct {
+			return
+		}
+		m.mu.Lock()
+		if entry := m.clients[peerRec.NodeID]; entry.client == cli {
+			entry.stalled = peer.PeerResponseEndpoint(resp)
+			entry.avoidUntil = time.Now().Add(10 * time.Second)
+			m.clients[peerRec.NodeID] = entry
+		}
+		m.mu.Unlock()
+	}
 }
 
 func (m *Manager) serveFFmpegPipe(ctx context.Context, w http.ResponseWriter, r *http.Request, t Ticket) {

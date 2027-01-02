@@ -5,7 +5,7 @@
 ## 前置条件
 
 - **Go `1.27.5`**（与 `go.mod` 保持一致）。
-- **MyGo `v1.0.0-beta.18`**（已在 `go.mod` 中声明为 `tool` 依赖，通过 `go tool mygo` 直接调用）。
+- **MyGo `v1.0.0-beta.20`**（已在 `go.mod` 中声明为 `tool` 依赖，通过 `go tool mygo` 直接调用）。
 - **MyGo-UI `v0.3.1`**、**MyGo-Network `v0.4.0`** 与 **MyGo-Helper `v0.1.2`**（由 `go.mod` 自动解析）。
 - **支持 CGO 的 C 工具链**：用于运行 `go test -race`（支持 `linux/amd64`、`linux/arm64`、`darwin/arm64`、`darwin/amd64` 与 `windows/amd64`）。若当前开发主机暂不支持 Go 原生竞态检测（如 `windows/arm64`），请在 Linux 环境（如 WSL2）或 CI 运行器上执行 `-race`。
 - **可选外部媒体与下载工具**：用于实测实时转码、编码器探测及托管 RPC 下载流程的 `ffmpeg` / `ffprobe` 与 `aria2c`。

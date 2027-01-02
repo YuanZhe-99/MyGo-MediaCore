@@ -5,7 +5,7 @@ This document covers toolchain prerequisites, iterative and standalone verificat
 ## Prerequisites
 
 - **Go `1.27.5`** (matching `go.mod`).
-- **MyGo `v1.0.0-beta.18`** (declared as a Go tool dependency in `go.mod` and invoked via `go tool mygo`).
+- **MyGo `v1.0.0-beta.20`** (declared as a Go tool dependency in `go.mod` and invoked via `go tool mygo`).
 - **MyGo-UI `v0.3.1`**, **MyGo-Network `v0.4.0`**, and **MyGo-Helper `v0.1.2`** (resolved automatically via `go.mod`).
 - **CGO-capable C toolchain** on targets running `go test -race` (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, or `windows/amd64`). When developing on a host without native Go race-detector support (such as `windows/arm64`), run `-race` inside Linux (for example WSL2) or on CI runners.
 - **Optional external media & transfer tools**: `ffmpeg` / `ffprobe` and `aria2c` for live transcoding, encoder probing, and managed RPC integration tests.

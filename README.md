@@ -57,13 +57,13 @@ Repository quality is enforced by `guard` (domain-neutrality scan over every pat
 Add the module to a Go `1.27.5+` project at the current published tag:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.6.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.7.0
 ```
 
 | Requirement | Pinned / Verified Version | Notes |
 |---|---|---|
 | Go toolchain | `1.27.5+` | Matches `go.mod`; `mygo` runs through `go tool mygo` |
-| `github.com/egoist/mygo` | `v1.0.0-beta.18` | UI runtime, native bindings, secret store abstraction, web views |
+| `github.com/egoist/mygo` | `v1.0.0-beta.20` | UI runtime, native bindings, secret store abstraction, web views |
 | `github.com/YuanZhe-99/MyGo-UI` | `v0.3.1` | Window-local reactive helpers used only by `mediagui` |
 | `github.com/YuanZhe-99/MyGo-Network` | `v0.4.0` | `4x4` `NodeID`, App Network Assistant client, arbitration, EasyTier core cache, overlay dialing, Android bridge templates |
 | `github.com/YuanZhe-99/MyGo-Helper` | `v0.1.2` | Atomic filesystem and authenticated IPC utilities |

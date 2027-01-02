@@ -9,10 +9,10 @@ For system boundaries and invariants read [architecture](architecture.md). Packa
 Add the module to a Go `1.27.5+` module:
 
 ```bash
-go get github.com/YuanZhe-99/MyGo-MediaCore@v0.6.0
+go get github.com/YuanZhe-99/MyGo-MediaCore@v0.7.0
 ```
 
-The module builds against MyGo `v1.0.0-beta.18`, MyGo-UI `v0.3.1`, MyGo-Network `v0.4.0`, MyGo-Helper `v0.1.2` and `modernc.org/sqlite` `v1.64.0`. The headless node, storage and transfer packages never import `mediagui` or MyGo-UI, and `storage`, `download`, `online`, `online/web` and `watchparty` do not depend on MyGo at all. Reactive views live in `mediagui`; Android services live in the `androidhost` and `download/transferhost` native modules.
+The module builds against MyGo `v1.0.0-beta.20`, MyGo-UI `v0.3.1`, MyGo-Network `v0.4.0`, MyGo-Helper `v0.1.2` and `modernc.org/sqlite` `v1.64.0`. The headless node, storage and transfer packages never import `mediagui` or MyGo-UI, and `storage`, `download`, `online`, `online/web` and `watchparty` do not depend on MyGo at all. Reactive views live in `mediagui`; Android services live in the `androidhost` and `download/transferhost` native modules.
 
 ### Startup Order
 
@@ -109,6 +109,10 @@ Keep the original Fetch request open. A task finishes other runnable works befor
 
 A login rejection from a registered HTTPS cookie site also keeps the original lookup pending with `lastError` set to `waiting_auth`. Use the site's registered sign-in page and retry the original item. Missing configuration and rejected API keys follow the source's credential settings and never open a cookie session.
 
+For a private in-app browser, capture `SiteVerification.MetadataReader` on the UI thread with the original target and the desktop page, or the live Android verification view and a nil page. After explicit user confirmation, pass that reader and the observed generation to `Node.RecheckFetchInBrowser` on a worker. Each same-origin metadata read is limited to 2 MiB and 20 seconds. Use the site's rate limiter with `DoMetadataGET`. The call returns counts of matched and missing items. Check the task for committed changes and conflicts.
+
+If a detail page requires a second check, keep the same view open, refresh the target and generation and wait for the user to confirm again. An adapter implementing `fetchcore.VerifiedProvider.LookupVerified` can validate the approved page before repeating a search. Check the origin, route and item identity against the original query. Cancel the context on dismissal or lock, then dispose of the private view.
+
 After the user completes the site's own check, send the observed `generation` to `POST /api/v1/sources/challenges/{siteID}/resolve` (`node.RecheckFetchChallenge`). A host may include a temporary `cookie` only for a site registered with `fetchcore.SiteAuthOptionalCookie`. `DoMetadataGET` sends it only to the registered HTTPS origin during this retry and never updates a saved credential. A match or a definite miss completes the original lookup. On failure, refresh the list to obtain the next generation and inspect `lastError` for verification, login, rate limit, restricted access, network or parsing failures. Use `POST /api/v1/sources/challenges/{siteID}/skip` (`node.SkipFetchChallenge`) to omit the site, or cancel an individual task. A manual pause remains in effect. After a 30-minute wait without a ready work (`verification_expired`) or an interrupted verification on restart (`verification_interrupted`), start a new Fetch for unfinished works.
 
 `ChainProvider` normally stops at the first match. A host can supply `MergeMember` to accumulate partial matches and `Catalog.NeedsMore` to decide which missing fields justify waiting. Targeted refreshes respect the requested fields. The engine retains healthy replies while waiting, checks current locks and review state on resume, then merges once under the original batch ID. An incomplete chain cannot establish a cached miss. Older ambiguous group misses are ignored while successful cached matches remain usable.
@@ -177,7 +181,7 @@ if sess.TicketID != "" {
 
 `node.ResolvePlaybackSourcesWithCaps` queries at most four peers at a time within a shared three-second window. `node.OpenPlaybackSession` gives resume-progress updates a separate 1.2-second window and asks the selected source first. `node.ResolveEditionProgress` checks timeline compatibility even for a preferred history entry from another edition. Once a position is known, `node.ReopenPlaybackSession` prepares the same delivery path without fetching progress. If a remote source drops mid-playback, `node.ResolveFailoverWithCaps` picks a surviving source and allows automatic resume only on the same or a timeline-compatible edition.
 
-Keep each player's ticket separate and call `node.StreamManager().Revoke(ticketID)` when replacing or closing it. This interrupts active reads and blocked writes for that ticket. Removing a pairing or deleting a library also cancels the corresponding responses at the sender.
+Keep each player's ticket separate and call `node.StreamManager().Revoke(ticketID)` when replacing or closing it. This interrupts active reads and blocked writes for that ticket. Removing a pairing or deleting a library also cancels the corresponding responses at the sender. `Manager.PlaybackProgress` reports received bytes and distinguishes interruptions from access denials. Use a new authorized request after an interruption. Direct Play validates a single requested range against the returned byte interval, total size and any previously supplied file digest for that ticket.
 
 For remux and live transcode, `HEAD` checks authorization, file access and FFmpeg availability without spawning a process. Actual decoding starts with `GET`. The `startMs` query requests an input seek. Lossless remuxing starts at a source keyframe and may replay the preceding portion of a group of pictures. Re-encoding supports positions between keyframes. After a disconnect, start a new authorized request instead of appending bytes from an unverified version of the file.
 

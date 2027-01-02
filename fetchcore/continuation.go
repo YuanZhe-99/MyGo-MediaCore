@@ -54,8 +54,11 @@ type blockedLookup struct {
 // sessionKey scopes a temporary credential to a single adapter call.
 type sessionKey struct{}
 
-// retrySession restricts a user-authorized cookie to the exact origin of the verification.
-type retrySession struct{ origin, cookie string }
+// retrySession restricts user-authorized reads to the exact origin of a single verification.
+type retrySession struct {
+	origin, cookie string
+	read           func(context.Context, string, int64) (string, int, error)
+}
 
 // origin includes the scheme and port when comparing authorized HTTP destinations.
 func origin(u *url.URL) string { return u.Scheme + "://" + u.Host }
@@ -334,8 +337,32 @@ func (e *Engine) DropProvider(group string, library identity.LibraryID) {
 // Recheck repeats original lookups for one generation. Each valid response is consumed once.
 // Side effects: failed requests remain queued and notify reports state changes outside the mutex.
 func (e *Engine) Recheck(ctx context.Context, sid, generation, cookie string, notify func()) error {
+	_, _, err := e.recheck(ctx, sid, generation, retrySession{cookie: cookie}, notify)
+	return err
+}
+
+// VerifiedProvider can resume from a specific page in a user-approved browser session.
+// LookupVerified must validate the page against q and use DoMetadataGET for reads.
+// The URL is ephemeral and must never be logged, cached or treated as proof of identity.
+type VerifiedProvider interface {
+	Provider
+	LookupVerified(ctx context.Context, q LookupQuery, target string) (Candidate, error)
+}
+
+// RecheckInBrowser repeats the original metadata reads in a user-approved private view.
+// The reader receives the exact HTTPS URL and the byte limit. Only the adapter can confirm a match.
+// Returns: counts of matches and definite misses, including any completed before a later failure.
+func (e *Engine) RecheckInBrowser(ctx context.Context, sid, generation string, read func(context.Context, string, int64) (string, int, error), notify func()) (int, int, error) {
+	if generation == "" || read == nil {
+		return 0, 0, ErrUnauthorized
+	}
+	return e.recheck(ctx, sid, generation, retrySession{read: read}, notify)
+}
+
+// recheck serializes a site's pending lookups, starting with the page the user just checked.
+func (e *Engine) recheck(ctx context.Context, sid, generation string, session retrySession, notify func()) (matched, missed int, result error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, 0, err
 	}
 	if notify == nil {
 		notify = func() {}
@@ -344,40 +371,42 @@ func (e *Engine) Recheck(ctx context.Context, sid, generation, cookie string, no
 	ch, ok := e.challenges[sid]
 	if !ok || ch.Rechecking || len(e.waiters[sid]) == 0 || generation != "" && ch.Generation != generation {
 		e.mu.Unlock()
-		return errors.New("fetch: no matching pending lookup")
+		return 0, 0, errors.New("fetch: no matching pending lookup")
 	}
-	if cookie != "" {
+	if session.cookie != "" || session.read != nil {
 		spec, ok := findSiteSpec(sid)
 		u, err := url.Parse(ch.URL)
 		probe, probeErr := url.Parse(spec.ProbeURL)
-		if !ok || spec.AuthMode != SiteAuthOptionalCookie || err != nil || u.Scheme != "https" || probeErr != nil || !strings.EqualFold(origin(u), origin(probe)) || strings.ContainsAny(cookie, "\r\n") {
+		if !ok || spec.AuthMode != SiteAuthOptionalCookie || err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Fragment != "" || probeErr != nil || probe.User != nil || !strings.EqualFold(origin(u), origin(probe)) || strings.ContainsAny(session.cookie, "\r\n") {
 			e.mu.Unlock()
-			return errors.New("fetch: session not supported for this site")
+			return 0, 0, errors.New("fetch: session not supported for this site")
 		}
-		ctx = context.WithValue(ctx, sessionKey{}, retrySession{origin(u), cookie})
+		session.origin = origin(u)
+		ctx = context.WithValue(ctx, sessionKey{}, session)
 	}
 	ch.Rechecking = true
 	e.challenges[sid] = ch
 	e.mu.Unlock()
 	notify()
 	defer notify()
-	checked := false
 	for {
 		e.mu.Lock()
 		current := e.challenges[sid]
-		if current.Generation != ch.Generation {
+		if current.Generation != ch.Generation || len(e.waiters[sid]) == 0 {
 			e.mu.Unlock()
-			if !checked {
-				return context.Canceled
+			if matched+missed == 0 {
+				return 0, 0, context.Canceled
 			}
-			return nil
+			return matched, missed, nil
 		}
 		var work *Continuation
 		var op *blockedLookup
 		for w, req := range e.waiters[sid] {
-			work, op = w, req
-			// Verify the original gate before issuing requests that joined it later.
-			if checked || req.original {
+			if op == nil || req.original && !op.original {
+				work, op = w, req
+			}
+			if req.original && req.url == current.URL {
+				work, op = w, req
 				break
 			}
 		}
@@ -389,9 +418,18 @@ func (e *Engine) Recheck(ctx context.Context, sid, generation, cookie string, no
 		requestCtx, cancel := context.WithCancel(ctx)
 		op.cancel = cancel
 		stop := context.AfterFunc(work.ctx, cancel)
+		// A joined request can share the session, but it never inherits another item's page.
+		verified, canResume := op.member.(VerifiedProvider)
+		resumePage := session.read != nil && canResume && op.original && op.url == current.URL && current.LastError == "verification_required"
 		e.mu.Unlock()
 		start := time.Now()
-		cand, err := op.member.Lookup(requestCtx, op.query)
+		var cand Candidate
+		var err error
+		if resumePage {
+			cand, err = verified.LookupVerified(requestCtx, op.query, current.URL)
+		} else {
+			cand, err = op.member.Lookup(requestCtx, op.query)
+		}
 		stop()
 		cancel()
 		e.mu.Lock()
@@ -408,6 +446,18 @@ func (e *Engine) Recheck(ctx context.Context, sid, generation, cookie string, no
 			err = ctx.Err()
 		}
 		if err != nil && !errors.Is(err, ErrNotFound) {
+			var gate *ChallengeError
+			if errors.As(err, &gate) && gate.IsChallenge && isValidHTTPURL(gate.URL) {
+				next, _ := url.Parse(gate.URL)
+				base, parseErr := url.Parse(current.URL)
+				if parseErr == nil && next.Fragment == "" && strings.EqualFold(origin(next), origin(base)) {
+					current.URL, op.url, op.original = gate.URL, gate.URL, true
+				}
+			} else if errors.Is(err, ErrUnauthorized) {
+				if spec, ok := findSiteSpec(sid); ok && spec.AuthMode == SiteAuthOptionalCookie && isValidHTTPURL(spec.ProbeURL) {
+					current.URL = spec.ProbeURL
+				}
+			}
 			current.Rechecking = false
 			current.Generation = string(identity.NewFileID())
 			current.LastError = lookupStatus(err)
@@ -416,12 +466,16 @@ func (e *Engine) Recheck(ctx context.Context, sid, generation, cookie string, no
 			e.recordLookup(sid, int(time.Since(start).Milliseconds()), err, false)
 			for _, kind := range []error{ErrAccessBlocked, ErrUnauthorized, ErrRateLimited, ErrLayoutChanged, context.Canceled, context.DeadlineExceeded} {
 				if errors.Is(err, kind) {
-					return kind
+					return matched, missed, kind
 				}
 			}
-			return errors.New("fetch: network error")
+			return matched, missed, errors.New("fetch: network error")
 		}
-		checked = true
+		if err == nil {
+			matched++
+		} else {
+			missed++
+		}
 		cache := err == nil
 		if err == nil {
 			groupID := op.group.ID()
