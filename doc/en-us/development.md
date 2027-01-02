@@ -37,7 +37,7 @@ When changing `androidhost`, also run `go tool mygo native check ./androidhost` 
 
 `storage` includes two 50,000-row SQLite scale scenarios that execute within the same `storage` package test binary and share its package timeout. Under race instrumentation (`-race`), pass `-timeout=45m` so both 50,000-row scenarios run to completion without timing out on slower machines or shared CI runners.
 
-Network recovery tests start their deadlines only after the test nodes and their SQLite databases exist: resume and shutdown checks allow 10 seconds and port recovery allows 15 seconds, so slow fixture setup on shared runners never consumes the recovery budget.
+Network tests start their operation deadlines after the test nodes and their SQLite databases exist. Resume and shutdown checks allow 10 seconds, the pairing commit check allows 12 seconds and port recovery allows 15 seconds. The pairing commit check gives the two nodes a separate minute to initialize on instrumented runners.
 
 ### Host localization catalog check
 

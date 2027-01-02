@@ -18,20 +18,23 @@ import (
 // TestPairCommitWindow holds the initiator's storage gate after the receiver has
 // saved its peer. An independent reverse probe must not revoke the new pairing.
 func TestPairCommitWindow(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
+	// Instrumented SQLite migrations for both nodes can outlast the pairing window.
+	setup, stop := context.WithTimeout(t.Context(), time.Minute)
+	defer stop()
 	open := func() *Node {
-		n, err := Open(ctx, t.TempDir(), nil)
+		n, err := Open(setup, t.TempDir(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = n.Close() })
-		if err := n.SetRemoteAccess(ctx, true, "127.0.0.1:0"); err != nil {
+		if err := n.SetRemoteAccess(setup, true, "127.0.0.1:0"); err != nil {
 			t.Fatal(err)
 		}
 		return n
 	}
 	a, b := open(), open()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
 	inv, err := a.CreatePairingInvite(ctx)
 	if err != nil {
 		t.Fatal(err)
